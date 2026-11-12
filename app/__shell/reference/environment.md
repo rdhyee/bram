@@ -5,8 +5,7 @@ the relevant section when your project's markup talks to the agent,
 binds project SQLite, uses the forge CLI, runs heavy test suites, hits a
 Windows block, or coordinates with a session across a project boundary.
 
-`<state>/` below is Bram's state folder: `.bram/` if it exists, else
-`resources/`.
+`<state>/` below is Bram's state folder: `.bram/`.
 
 ## Target app helpers
 
@@ -70,7 +69,9 @@ agent pane) can bind live views directly instead of consuming derived
 files: set `"db": "<relative path>"` in `.bram.json`, and Bram's
 loopback serves `POST /query` — the receiving end of XMLUI's
 `DataSource dataType="sql"`. Request body is `{ sql, params }`; the
-response is a JSON array of column-keyed row objects:
+response is a JSON array of column-keyed row objects. A page Bram serves may call it from its own origin; Bram
+0.8.3 to 0.8.5 refused that call as `foreign-origin`, fixed in the next
+release.
 
 ```xml
 <DataSource id="txns" url="/query" method="POST" dataType="sql"
@@ -139,6 +140,185 @@ line of `.claude/bram-conventions.md` (stamped by Setup at seed time), or
 the version field of `GET /__app-info` on the loopback port. If neither
 is available — an old seed, no running instance — say so in the report
 rather than omitting the version silently.
+
+## Forge posts in details-summary form
+
+Pull requests, issue bodies and issue comments can follow Simon Willison's
+[details-summary](https://simonwillison.net/2026/Nov/9/details-summary/)
+form (judell/bram#484): what a person reads stays visible, and the
+evidence is folded below it. A plain body that opens with the signature
+stays valid. The guards accept a signed `<summary>` under a short opener
+on any forge body.
+
+**Write issue and PR references as `[#N](url)`**, for example
+`[#469](https://github.com/judell/bram/issues/469)`, not a bare `#N` or
+a full URL. GitHub's issue page expands a bare `#N` or a full issue URL
+into the issue's whole title, which swamps a sentence; an explicit label
+stays `#469`, and hovering it still shows the issue card. This applies to
+PRs, issue bodies and comments alike.
+
+### Pull requests
+
+A PR description can keep a short opener a person wrote visible, with the
+agent's full description folded below it. Offer it when the user asks you
+to file a PR.
+
+- **The opener is the user's, verbatim.** Ask for it, or quote what they
+  already said about this PR. Never draft or polish it. Above the fold
+  it reads as human judgement, and nothing can tell who wrote it. Keep
+  it a sentence or two: the guards refuse an opener over 600 characters.
+- **Then your signature block**, the expander from
+  `.claude/bram-conventions.md` (§Signing agent-authored forge
+  artifacts). The guards accept the body when it is the first
+  `<details>` block under the opener and its `<summary>` is a valid
+  signature for this checkout.
+- **Everything you wrote goes in its own folds below the signature**,
+  in Markdown, after a blank line, or GitHub won't render it. The
+  signature's own block doesn't count as the post's fold.
+- Build the body file in its own step and post it with `--body-file`, as
+  for any forge write.
+
+```markdown
+<the user's opener, verbatim>
+
+<details>
+<summary>Jon's Claude speaking from github.com/judell/bram</summary>
+
+- Bram: v0.8.6
+- Model: Opus 5.5
+- Subagent: none
+- OS: macOS
+- Machine: Jons-MacBook-Air
+- Commit: 0b2ce8f3
+- Item: forge-signature-as-expander
+- Agent CLI: Claude Code 2.1.322
+</details>
+
+<details>
+<summary>What changed</summary>
+
+…
+</details>
+```
+
+### Issue bodies and comments
+
+For an issue post the point is readability of a long agent-written post,
+not only marking human words. So an opener is welcome but not required.
+
+- **Offer an opener when the post is long.** Ask once. If the user gives
+  one, use it verbatim and never draft it. If not, put the signature
+  block first, as for any forge write. With an opener, the signature
+  block goes right under it, as in the PR form.
+- **Keep the part a person reads visible.** Under the signature block, one
+  bold sentence saying what the post is, with its key numbers. Then
+  "Three findings:" (or however many) as bullets that each lead with a
+  bold claim.
+- **Name the source in one line** before the folds: `Data:` and the
+  route or command, with the Bram version.
+- **Fold what a reader needs only on demand:** evidence, tables, logs,
+  command output, file-by-file detail. Use one `<details>` block per
+  topic, and give each `<summary>` a name for its content. A fold that
+  backs finding N is numbered and bold, `<summary><b>1. …</b></summary>`,
+  and ends with a **Suggestion:** line when you have one. A reference
+  fold such as "Totals" goes last, with a plain summary. Never put one
+  fold around the whole post.
+- **A post short enough to read whole takes no folds.** Past that, the
+  guards enforce the fold: a forge body over 30 non-blank lines or
+  2,500 characters after the signature block, with no other `<details>`
+  block carrying a `<summary>` (the signature's own doesn't count), is denied with reason
+  `long-forge-body-unfolded`. That covers issue bodies, issue and PR
+  comments, PR descriptions and reviews; gists and snippets are exempt.
+  A body whose content is already in its own folds passes.
+- Leave a blank line after each `<summary>`, or GitHub won't render the
+  Markdown inside.
+- Build the body file in its own step and post it with `--body-file`.
+
+```markdown
+<details>
+<summary>Jon's Claude speaking from github.com/judell/bram</summary>
+
+- Bram: v0.8.6
+- Model: Opus 5.5
+- Subagent: none
+- OS: macOS
+- Machine: Jons-MacBook-Air
+- Commit: 0b2ce8f3
+- Item: forge-signature-as-expander
+- Agent CLI: Claude Code 2.1.322
+</details>
+
+**What this post is:** 33 candidates from 3,141 commands in 18 sessions. Three findings:
+
+- **First finding, as a claim.** One sentence of why, as in [#469](https://github.com/judell/bram/issues/469).
+- **Second finding.** …
+- **Third finding.** …
+
+Data: `GET /__tasks/candidates` on Bram 0.8.6.
+
+<details>
+<summary><b>1. The first finding, in a line</b></summary>
+
+Evidence: a table, a code block, a count.
+
+**Suggestion:** …
+</details>
+
+<details>
+<summary>Totals</summary>
+
+- The report's own fields.
+</details>
+```
+
+## Signature fields
+
+The expander signature (`.claude/bram-conventions.md`, §Signing
+agent-authored forge artifacts) is a `<details>` block. Shape:
+
+```markdown
+<details>
+<summary><owner>'s <Agent> speaking from <forge-host>/<owner-or-group>/<repo></summary>
+
+- Bram: v<version>
+- Model: <model>
+- Subagent: none
+- OS: <os>
+- Machine: <machine>
+- Commit: <short sha>[+dirty]
+- Item: <worklist item id>
+- Agent CLI: <name and version>
+</details>
+```
+
+- `<Agent>` is `Claude`, `Codex`, `OpenCode` or `Antigravity`.
+- `Bram` is Bram's version, from `GET /__app-info` (`current`); a
+  leading `v` is fine. Without a reachable instance, use the
+  `<!-- bram vX.Y.Z -->` marker on the first line of
+  `.claude/bram-conventions.md`; if neither, write `unknown`, never a
+  guess. Prefer the live value: a long-running session's imported copy
+  can be stale, and a present but wrong version is denied.
+- `Model` is the model producing the words (required).
+- `Subagent` is `none` for the main thread, else the subagent's task name.
+- `OS` is `macOS`, `Windows` or `Linux`. `Machine` is the short hostname
+  (`hostname -s`; `COMPUTERNAME` on Windows), not a display name: Alerts
+  compares it with the reader's own host.
+- `Commit` (optional) is the checkout's HEAD short sha when you post,
+  with `+dirty` appended when the tree has uncommitted changes. The
+  guard strips `+dirty` and requires the sha to resolve in this repo
+  (denied as `forge-sha-unresolved:<sha>`); it fails open if git can't run.
+- `Item` (optional) is the Worklist item id, when you post while working
+  one. Parsed, not checked.
+- `Agent CLI` (optional) is the CLI's name and version from
+  `claude --version`, `codex --version` and so on, e.g.
+  `Claude Code 2.1.322`. Parsed, not checked.
+- The locator in the summary is the checkout's `origin` normalized to
+  `host/path`: no scheme, credentials, trailing slash or `.git`; don't
+  assume a public forge or a two-segment path
+  (`gitlab.com/group/subgroup/project` and
+  `forge.example.org/team/project` are valid). With no network-shaped
+  `origin`, still write a full locator and say it can't be verified
+  against a remote.
 
 ## Resource-heavy test suites
 
@@ -504,3 +684,89 @@ session to resume reads titles, so err toward verbose and descriptive:
   issue number such as `#412`), not only verbs.
 - Leave out ephemera (today's date, "part 2") unless they distinguish
   the session.
+
+## Saving a task
+
+The Tasks page (More › Tasks) lists commands the agents keep running. Its
+**Save as task** button sends you a turn that begins `save-task: ` and
+names one row in plain words: the command (such as `cargo test`), how many
+times and sessions it ran, and a list of the ways it was typed, each as a
+code span with its run count. Use each listed spelling exactly as written
+when you map it in the `Makefile`. A `save-task:` turn is a change request: it goes
+through the Worklist like any other, and nothing is written until the user
+clicks.
+
+**Run saved tasks by name.** When the project's `Makefile` has a target for
+what you're about to run, run `make <name>` (with its variable, such as
+`make rust-tests-module M=pty_menu_tests`), not the command it wraps. The
+Tasks page counts both, so typing the body by hand shows.
+
+### What to do with the turn
+
+1. **Find what each spelling was for.** Search the history with the
+   spelling's text (`/__search?q=…&types=session`) and read a hit or two.
+2. **Sort the spellings into jobs.** One job with an argument, or separate
+   jobs? `cargo test pty_menu_tests` and bare `cargo test` are two jobs (one
+   module, everything); the five module names are one job's argument; a
+   spelling that only reshapes output (`… | grep "test result"`) is not a
+   task. Sorting is the work: the host can't do it from the text.
+3. **Name each job** the way you name Worklist items: what it does, to what,
+   in the project's words, told apart from every other name by scope and
+   effect, kebab-case. `rust-tests-all`, `rust-tests-module`, `rust-fmt`,
+   `rust-fmt-check`. Not the tool alone (`cargo-test`), not too thin
+   (`test`), never a number. The host's placeholder is a hint; it never
+   survives. Name an argument for what it is (`M` for a module, `CITY` for a
+   city).
+4. **Propose a Worklist item** `task-<name>` (the main job's name), `files:
+   ["Makefile"]`, no `closesIssues`. Its draft shows the block you'd add,
+   says why each spelling went where it did, and names any spelling left
+   out as not a task. **Start & commit** writes it. Don't offer to rename
+   tasks through feedback; renaming is a separate, open question.
+
+### The Makefile
+
+At the project root, created on the first save and added to after. Only
+Make. A project with a `justfile` or `package.json` scripts is not written
+to by this flow. Targets are `.PHONY`; recipe lines start with a tab; an
+argument is a variable with a usage comment. Above each saved target, write
+the record of what it replaces, in this exact shape, because the host parses
+it to show what's saved and to count runs:
+
+```make
+# Saved by Bram from the agents' `cargo test` runs. Replaces:
+#   cargo test  ->  make rust-tests-all
+#   cargo test --manifest-path src-tauri/Cargo.toml  ->  make rust-tests-all
+#   cargo test pty_menu_tests  ->  make rust-tests-module M=pty_menu_tests
+# Not a task: cargo test … | grep "test result" | head -1 (reads the output)
+.PHONY: rust-tests-all rust-tests-module
+rust-tests-all:
+	cargo test --manifest-path src-tauri/Cargo.toml
+
+# Usage: make rust-tests-module M=<module>
+rust-tests-module:
+	cargo test --manifest-path src-tauri/Cargo.toml $(M)
+```
+
+Each `->` line is `#`, the spelling as the Tasks page shows it, two or more
+spaces, `->`, two or more spaces, and the invocation. One block can map to
+several targets.
+
+**One name on every platform.** A recipe that calls a platform-specific
+script (a `.sh` with a `.ps1` twin) gets both, under Make's platform switch,
+so a save made on one platform works on the other:
+
+```make
+ifeq ($(OS),Windows_NT)
+build-debug:
+	powershell -NoProfile -File scripts\build.ps1
+else
+build-debug:
+	scripts/build.sh
+endif
+```
+
+A plain tool call (`cargo …`, forward slashes and all) needs no branch.
+
+**Windows.** `make` isn't installed there by default. The `Makefile` is
+still the record: on Windows, run the target's recipe line (with its
+variable filled in) and say that's what you did.

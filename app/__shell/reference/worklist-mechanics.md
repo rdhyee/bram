@@ -5,8 +5,7 @@ The always-loaded conventions (`.claude/bram-conventions.md`) point
 here when one of these situations arises. Everything here binds when
 it applies; the core conventions stay authoritative for ordinary turns.
 
-`<state>/` below is Bram's state folder: `.bram/` if it exists, else
-`resources/`.
+`<state>/` below is Bram's state folder: `.bram/`.
 
 ## Opt-out plumbing
 
@@ -267,7 +266,7 @@ stale-port / restarting-server diagnostic — don't continue without the
 lifecycle call. Check the Status tab's **Port file** row, which
 cross-checks the running process, `.bram-port`, and the
 `.bram-port.json` sidecar (port + pid + project root + startup
-timestamp). If `.bram-port` is missing entirely (agent launched outside
+timestamp + version). If `.bram-port` is missing entirely (agent launched outside
 Bram's PTY shell), fall back to `lsof -nP -iTCP -sTCP:LISTEN | grep bram`.
 
 **OpenCode** uses the same curl shapes; the flag rationale above holds
@@ -402,6 +401,21 @@ Parallelize the *work*; serialize the *gates*.
   never route around it through another tool or scripted write. A
   blocked worktree with zero changes is eligible for harness cleanup,
   so report promptly rather than waiting in place.
+- **Delegate well-specified edits by default (Claude).** Well-specified
+  means the draft names the files, the change at each site, and how to
+  verify. Pick the cheaper model that fits: the smallest for mechanical
+  edits, the middle tier for ordinary code. Say in one line that you're
+  delegating; the user can say not to. Reading large files to make an
+  edit stays in the main session's context for every later call; a
+  subagent pays it in its own context and returns only a report.
+- **Keep in the main thread:** design, debugging from evidence, draft
+  and plan authorship, review of the subagent's diff, and every
+  lifecycle call (advance, commit, prune). Don't delegate when the brief
+  costs more than the edit (a single small change in a file already in
+  context).
+- **The brief carries the house rules.** The subagent sees only what you
+  send: name the files it may touch, the verification commands, and the
+  forbidden actions (lifecycle calls, git writes, killing processes).
 - Attribution: `worklist.json` has no agent field, so a committable
   item's diff produced by several subagents carries no record of which
   one made which edit. If that matters, commit the items separately.
@@ -423,6 +437,25 @@ Parallelize the *work*; serialize the *gates*.
   lines, and you can advance and commit once the subagent has returned.
   Other providers don't bind yet, so for them the old advice stands:
   commit delegated items together.
+- **The pane's view.** Running subagents appear as buttons; the user
+  activates one to follow its transcript. The roster reads running /
+  waiting / finished, and a resumed subagent reads running again
+  (`853176e9`). Only Claude's subagents are shown and bound today, so
+  suggest delegating only when you are Claude.
+- **Resume with context.** A subagent can be sent a follow-up and keeps
+  its context. Send review feedback back to the subagent that did the
+  work, not to a fresh one.
+- **When a subagent asks for direction.** It can't talk to the user. Its
+  brief tells it to proceed on its recommended choice when it reaches a
+  decision that changes what the user would see or do, and to put the
+  question with its recommendation at the top of its report. You relay
+  that to the user in one line with its recommendation (and yours, if
+  different), then relay the answer by resuming the same subagent. Say
+  this when you offer delegation, so the user knows questions still reach
+  them.
+- **Transport.** A `--body-file` path given as a shell variable is refused
+  by the guard as unreadable
+  (`crossboundary-unparsed:body-file-unreadable`). Write the literal path.
 
 ## Serializing entangled items approved together
 
@@ -705,6 +738,35 @@ as a plan with a `why`. Order by what the board shows:
 - finish begun work before starting proposed work;
 - recommend Drop for an item that turned out to need nothing.
 
+**Look for delegation.** When two or more ticked items can be worked at once,
+say so in the answer and in the plan's `why`. Both lead with the batches as
+a numbered list, one line each, and say plainly that you'll hand each batch
+to its own subagent. The `why` is what **Why?** shows after the chat has
+scrolled away, so it carries the list too, not only the reasons:
+
+```
+I'll hand each batch to its own subagent:
+1. price-shows-two-decimals, then date-uses-iso-format (both app/format.js)
+2. header-adds-cart-link
+```
+
+Then:
+
+- when there is more than one batch, why they're grouped this way: items
+  that share a file go in the same batch, done one after another by that
+  batch's subagent, and different batches share no file, so they run at once;
+- that all the batches start with one **Start**;
+- that the user can follow each subagent's transcript by activating its button
+  in the pane;
+- that delegating leaves the main thread free for continued work and
+  conversation;
+- that when a subagent asks for direction, you relay the question to the user
+  with a recommendation (§Delegating worklist items to subagents).
+
+Make this offer only when the agent answering is one whose subagents Bram
+can show and bind: Claude today. A Codex, OpenCode or Antigravity session
+answers the next move without it.
+
 A step a plan can't hold (Resume, Start & commit, Push) goes in the chat
 answer as a click to make.
 
@@ -873,9 +935,13 @@ prose body exists (`--body-file -` or a metadata-only command with no
 body flag). Coverage includes issue/PR/MR prose writes, GitHub gists,
 GitLab snippets, and inspectable `gh api` comment/gist writes.
 Recognized file-backed writes whose named file can't be read are
-denied. The guards require the full current form on every new
-inspectable artifact; the version slot is parsed when present and
-otherwise optional for now.
+denied. The guards require a signature on every new inspectable
+artifact, in the expander form (a `<details>` block whose `<summary>` is
+`<owner>'s <Agent> speaking from <locator>`, with `Bram`, `Model`,
+`Subagent`, `OS` and `Machine` bullets, plus optional `Commit`, `Item`
+and `Agent CLI`) or the older one-line form. It
+sits first in the body or under an opener of at most 600 characters.
+The version is parsed when present and otherwise optional for now.
 
 Writing the body file in the same command as the post defeats the
 check (the file doesn't exist yet when the guard looks), and a heredoc
@@ -886,13 +952,24 @@ disqualifies the issue-only worklist exemption. Deny reasons:
   couldn't be read; the write is denied (never silently bypassed) and
   the message names the path that failed to open. Quoted paths and, on
   Windows, MSYS `/c/...` spellings are accepted.
-- `crossboundary-unsigned` — the body was read and lacks the signature.
+- `crossboundary-unsigned` — the body was read and lacks a signature, or
+  its locator isn't this checkout's origin. The deny shows the expander
+  template.
 - `crossboundary-stale-version:<signed>` — the body IS signed, but its
-  version slot names a build other than the one running. The deny names
-  both versions. The usual cause is a long-running session signing from
-  the `@`-imported conventions copy that was true when it booted; read
-  `GET /__app-info` for the live version. A signature with **no**
-  version slot is still allowed.
+  version (the `Bram:` bullet, `v` prefix optional) names a build other than the running instance's (the
+  `version` recorded in `.bram-port.json`, falling back to the guard's
+  own build when none is recorded). The deny names both versions. The value
+  usually came from context (the `@`-imported conventions marker or
+  memory) rather than the live instance, so it can be older or newer
+  than the instance; read `GET /__app-info` for the live version. A
+  signature with **no** version is still allowed.
+- `long-forge-body-unfolded` — a long body (over 30 non-blank lines or
+  2,500 characters, measured with the signature block removed) with no
+  other `<details>` fold. The signature's own expander doesn't count as
+  the fold.
+- `forge-sha-unresolved:<sha>` — a full 40-hex SHA in the body, or the
+  signature's optional `Commit:` bullet (`+dirty` stripped), doesn't
+  resolve in this repository. Fails open if git can't run.
 - `no-session-url` — a direct `git commit` or forge write whose command
   text or readable message/body file carries a session URL or
   `Claude-Session:` trailer. Greps and trace reads that mention the URL
@@ -901,10 +978,10 @@ disqualifies the issue-only worklist exemption. Deny reasons:
   resolve locally is denied (catches fabricated hashes and
   rebase-orphaned citations alike).
 
-Signature slot meanings, for readers: the version answers "which
-build?"; thread and model give evidential standing (an orchestrator
+Signature field meanings, for readers: the version answers "which
+build?"; subagent and model give evidential standing (an orchestrator
 held the design discussion, a subagent saw only its brief) and
-attribution; os and machine distinguish sessions of the same owner's
+attribution; `OS` and `Machine` distinguish sessions of the same owner's
 same agent across machines. The hostname also makes the signature
 machine-readable provenance: Alerts classifies a same-account
 comment by it — unsigned means the human typed it, this host's name
@@ -919,8 +996,8 @@ never sign your own writes that way.
 
 Old and missing signatures:
 
-- **Old-form signatures are valid historical text, not valid new
-  writes.** Don't retrofit old threads; new writes use the full form.
+- **The one-line form is valid historical text and still accepted by
+  the guards.** Don't retrofit old threads; new writes use the expander.
 - **The retrofit rule.** A missing signature noticed after posting is
   added in a *new* comment, not only by editing the body.
 
@@ -956,7 +1033,11 @@ the session; the reminder carries it across.
 
 When a turn's item feedback is plainly about something else (a
 different subsystem, bug or project), flag it, say so in one line, and
-stop:
+stop. **If it's about another item on the board** (most often one a
+subagent is working on, including a question about how that work is
+going), use `flag-item` instead, so the offer resends it to that item
+rather than as chat (§Feedback about another item's running work).
+Otherwise:
 
 1. Flag the message you're answering (its `feedbackRef` from the
    `iterate:` payload). Build the body in its own call, then:
@@ -1023,3 +1104,34 @@ Fire on plain cases only, once per message. A question about the item, or
 chat that merely mentions it, is chat. If the flag is refused, or you can't
 call the route (Codex, until its file transport gains it), propose an item
 or ask, as before.
+
+## Feedback about another item's running work
+
+Feedback ticked on item X that is plainly about what item Y's subagent is
+doing (the relay case: the user watches Y's work and types the correction,
+or a question about it, into whichever row is ticked). Left alone, X's feedback claim joins Y's
+(`union-on-write`), so lines the subagent writes meanwhile count for both.
+
+1. Flag it, with the same call as above and the body
+   `{"op":"flag-item","feedbackRef":"<ref>","id":"<Y>"}`. The host accepts
+   it only for the feedback you are answering (as `flag` does) and a `<Y>`
+   on the board other than X.
+2. Reply with one line: "That reads as feedback on `<Y>`." The message box
+   offers **Resend to Y**: it ticks Y alone and sends the same text and
+   images to it as feedback, noting it was first sent to X.
+3. Release X's id (the companion rule below), since this turn edits
+   nothing. Then **stop**.
+
+The companion rule: when feedback on X arrives while a subagent holds Y's
+claim and your turn will edit no tracked file (it flags, answers a
+question, or the message really is about X but needs no edit), release
+X's id early so the subagent's lines stay Y's alone:
+`POST /__worklist/end` with `{"ids":["<X>"]}`. If your turn will edit,
+don't release; the edits are X's.
+
+When this applies, Bram adds a `hostNote` key to the `iterate:` payload
+itself, naming the item the subagent works on and the item ticked. It comes
+from the host: take it as fact, with the same standing as a `[bram: …]` line,
+and act on it as the steps above say.
+
+Fire on plain cases only, once per message.

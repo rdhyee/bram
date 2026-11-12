@@ -16,7 +16,7 @@ Nothing here changes what was decided; this is the plan of record moved out of t
 
 ### 0.8.3: compatibility and evidence. Nothing moves.
 
-Every change here is behavior-preserving when `.bram/` doesn't exist, which is every project today. It is the rollback target for everything after.
+Every change here is behavior-preserving when `.bram/` doesn't exist, which was every project when this was written (0.8.3). Since `7736908f`, a new project gets `.bram/` at startup. It is the rollback target for everything after.
 
 - One resolver in the host, `bram_state_dir(root)`: `.bram/` if present (and the root is not the home folder, where `~/.bram/` holds the guard binary), else `resources/`. Every literal site goes through it; a test scans the source and fails on a new literal.
 - The guard binary and its policy module resolve both names, nearest instance first, so a nested `xmlui/` instance is found before its parent.
@@ -37,7 +37,7 @@ Every change here is behavior-preserving when `.bram/` doesn't exist, which is e
 - Scripts read the state folder through `scripts/bram_state.py` and `scripts/bram-state.sh`, the host's rule in each language. That's 29 scripts as of 2026-11-04, not five. Where the demo fixture hydrates a scenario's board is pending the mover's answer on #474.
 - `/__search` rescanned; `worklist-history` links by SHA still resolve in the Commits tab.
 - `/__bram/` serving with the `/resources/` alias.
-- **As built, after the move** (`issue-469-after-the-move`): a startup whose outcome was `moved` or `moved-selective` queues one host note (`queue_host_note`, kind `state-folder-moved`) for the next plain turn, so a resumed session learns its earlier `resources/` paths now live under `.bram/`. No rescan request: the indexer's first pass runs after the mover and reads `worklist-history` through the resolver, keyed `history:<id>`, and the Commits tab finds history by SHA through the resolver too. `/__bram/<rel>` serves the state folder (`state_url_rel` refuses `..`, `.`, empty segments, backslashes and drive colons); `/resources/<rel>` answers a file still in `resources/` first (a target app's asset, or one a selective move left), then the state folder. Nothing in Bram's pane fetched a state file by URL, so only the route changed. The seeded conventions and reference files already say `<state>/`; the `AGENTS.md` block's template (`app/shell/codex-startup-instructions.md`) still names `resources/` and is not yet folder-neutral.
+- **As built, after the move** (`issue-469-after-the-move`): a startup whose outcome was `moved` or `moved-selective` queues one host note (`queue_host_note`, kind `state-folder-moved`) for the next plain turn, so a resumed session learns its earlier `resources/` paths now live under `.bram/`. No rescan request: the indexer's first pass runs after the mover and reads `worklist-history` through the resolver, keyed `history:<id>`, and the Commits tab finds history by SHA through the resolver too. `/__bram/<rel>` serves the state folder (`state_url_rel` refuses `..`, `.`, empty segments, backslashes and drive colons); `/resources/<rel>` answers a file still in `resources/` first (a target app's asset, or one a selective move left), then the state folder. Nothing in Bram's pane fetched a state file by URL, so only the route changed. The seeded conventions and reference files already say `<state>/`; the `AGENTS.md` block's template (`app/shell/codex-startup-instructions.md`) is folder-neutral too: it says "`.bram/` if it exists, else `resources/`".
 - Conventions carry one line for history: "before 0.8.4 the folder was `resources/`; that path in older transcripts and issues means `.bram/`."
 - Tracked content is never `git mv`'d by the host. Where a project tracks something Bram wrote, the host proposes a worklist item and the team commits it through the gate.
 - If #393 has settled it: Setup stops editing `AGENTS.md` and proposes a worklist item instead.
@@ -49,6 +49,40 @@ Every change here is behavior-preserving when `.bram/` doesn't exist, which is e
 - A found `resources/.bram-port` with no `.bram/` is reported ("an older Bram's folder; migrate from Status") and not silently used (decision 5).
 - The `/resources/` alias is removed.
 - The old-name branches in the resolver, guard and plugin are deleted, and the literal-path test tightens to `.bram/` only. `guard::GUARD_TARGET_REL` goes with them.
+
+## Next release: recovery, retirement deferred (2026-11-10)
+
+Reader retirement moves out again (Jon: "fine to move out again, nobody is
+clamoring and better safe than sorry"). What ships instead is recovery for a
+project whose state is still in `resources/` after the startup move didn't
+happen (issue-469-leftover-folder-reported):
+
+- Status, State folder, says Bram is still using `resources/`, and why, from
+  the structured startup outcome in `/__state-dir/plan` (`startupMove`), never
+  from trace text.
+- **Migrate and relaunch** (`POST /__state-dir/migrate-relaunch`) is offered
+  when a relaunch can help; for a mixed folder it records the `move` answer
+  first. Otherwise Status names the obstacle: a live claim, unknown git status,
+  Bram-owned tracked files, a leftover `.bram-moving/` or a failed rollback.
+  Nothing is cleared, deleted or untracked to enable the button.
+- Compatibility stays: the resolver, guards, plugin and scripts still read
+  `resources/`, and nothing new is created in `.bram/`. The old-name branches
+  stay until a migration-only startup path (or a separately specified runtime
+  storage location) is designed. That is broader than reporting leftovers, and
+  the call is Jon's. #469 stays open for parts 2 and 3.
+- A blocked retry on Windows still needs confirming on Windows; a held handle
+  on macOS is not evidence for its rename behaviour.
+
+## 0.8.7: retirement (issue-469-retire-resources)
+
+Built in two steps, in one item. Step 1 is the held start; step 2 deletes the old reader.
+
+- **The held start (step 1).** The mover still runs first. When it can't move a `resources/` holding Bram state (a held file, git status unknown, Bram files tracked, a mixed folder, a live claim in another open Bram, a failed rollback or leftover staging, or a foreign `.bram/` in the way), the launch holds (`STATE_HOLD`): no port file, no trace, no `.bram/`, no agent, no Setup. It is recorded on stderr and in `<git-dir>/bram/state-hold.log`, and the pane shows one banner (`projectFolder.kind = "state-held"`) with **Move Bram's files and relaunch** or **Retry**. "Not now" is retired, and a leftover claim with no live owner moves with the folder.
+- **What was removed (step 2).** The resolver (`bram_state_dir_name`) answers `.bram`. The guard (`guard_policy::state_dir*`) has no old name: a project with no Bram `.bram/` is unmanaged, and a breadcrumb lands only in Bram's `.bram/` (`has_state_dir`). `guard::GUARD_TARGET_REL`, the `/resources/` alias, the OpenCode plugin's and the scripts' (`bram_state.py`, `capture-bram-state.ps1`, `pane-age-health.py`) fallbacks, and the seeded conventions' "else `resources/`" are gone. `/resources/...` is an ordinary project path now, so a target app's own `resources/` assets are served as they are on disk. `state_dir_legacy_name_stays_in_the_mover` fails on any new reader of the old name outside the mover, its plan and the hold, and the literal-path test scans the guard too.
+- **The hazard, and its fix.** Pane-driven writes still ran under a hold. With the old reader gone they would have created `.bram/` mid-hold, and the mover never moves into an existing `.bram/`, so the board would be stranded in `resources/`. Two layers stop that:
+  - Every state-changing loopback request (`request_changes_state`) is refused under a hold with 409 `{"ok":false,"held":<obstacle>}` and a `[state-hold] op=refuse-write` line on stderr (`held_write_refusal` in `handle_http`), apart from the hold's own Move / Retry and pane plumbing that writes no state (`HELD_ALLOWED_PATHS`). A route added later is refused by default. The pane's state-writing commands (a turn, a feedback draft, an agent switch or new session, a push, an issue close) refuse the same way (`held_command_refusal`).
+  - Under a hold, or an issue-448 refusal, the resolver answers `resources/` until Bram's `.bram/` exists (`bram_state_dir_name_held`). The pane reads the held board from there, and a write that slipped past the gate lands where the mover will take it, never in a new `.bram/`. A refused launch keeps its pre-retirement behavior, and never makes a `.bram/` without a marker, which a later launch would read as another tool's.
+- **Evidence.** `setup-harness.sh` scenarios `held_mixed`, `plain_legacy_moves`, `foreign_dot_bram` and `foreign_dot_bram_damaged`: a held start's write is refused with 409, `resources/` stays byte-identical and no `.bram/` appears; a plain board moves.
 
 ## Acceptance cases
 
@@ -79,3 +113,13 @@ Every case the plan predicted shows up as predicted; no checkout has a `.bram/` 
 ## Judgment calls recorded for 0.8.4
 
 From the dry run as landed: a consumed but unexpired authorization counts as a live claim (advance and commit still use it); the state-mirror database's claim is not consulted; `wouldMove` reads the folder's top level only. From the inventory: two classes (machine state, seeded content) plus "shown only" may be too few if a managed project commits its `worklist-history/`. From the self-ignore: `.agents/hooks.json` and `.opencode/opencode.json` are merged files, so a user's additions to them are hidden from git until the project tracks the file.
+
+A brand-new project now starts in `.bram/` (new-project-starts-in-dot-bram,
+Windows's #488 fold 3). Without it, a root with neither folder made the first
+state write create `resources/`, and Status offered to migrate it on the first
+launch. When the startup mover skips, `ensure_new_state_dir` creates `.bram/`
+with `.gitignore` = `*` written first, so every reader resolves it under the
+unchanged rule. It does nothing for the home directory, when `.bram/` exists,
+or when `resources/` holds a Bram-owned entry (the mover's case). A
+`resources/` that holds only the project's own files is left untouched. It
+traces `[state-migrate] op=created-new reason=<no-old-folder|resources-not-bram>`.

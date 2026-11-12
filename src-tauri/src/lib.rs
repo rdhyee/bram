@@ -820,6 +820,26 @@ fn parse_cli_flags() {
             );
             std::process::exit(0);
         }
+        // issue-483-task-candidates-report: the same report as
+        // GET /__tasks/candidates, headless (Claude and Codex sessions by
+        // root; the route also reads OpenCode and Antigravity).
+        "--task-candidates" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("bram: --task-candidates requires a project root path");
+                std::process::exit(1);
+            };
+            let root = Path::new(dir);
+            if !root.is_dir() {
+                eprintln!("bram: {} is not a directory", dir);
+                std::process::exit(1);
+            }
+            let report = task_candidates_for_cli(root);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
+            );
+            std::process::exit(0);
+        }
         s if is_launch_flag(s) => {}
         s if s.starts_with('-') => {
             eprintln!("bram: unknown option '{}'", s);
@@ -2408,7 +2428,9 @@ fn bram_trace_log_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf>
     // exists to prevent. Returning None silences both the startup
     // prepare/archive pass and every append_bram_trace_line call.
     // issue-448: likewise anywhere that isn't a project folder.
-    if !project_folder().is_ok() {
+    // issue-469-retire-resources: and under a held start (state still in
+    // resources/), whose record is stderr and <git-dir>/bram/state-hold.log.
+    if !project_writable() {
         return None;
     }
     project_resource_path(app, "bram-traces/bram-trace.log")
@@ -2837,6 +2859,40 @@ fn story_changed_soon<R: tauri::Runtime>(app: &AppHandle<R>) {
 mod story_index_tests {
     use super::*;
 
+    // A skip-worklist turn's text is found by time for the Log's preview:
+    // the nearest `<ms>-turn.json` within 3 s of the direct-edit line.
+    #[test]
+    fn outbound_turns_match_direct_edit_lines_by_time() {
+        let d = std::env::temp_dir().join(format!(
+            "bram-story-outbound-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // 2026-11-10T20:47:04.408Z
+        std::fs::write(
+            d.join("1794343624408-turn.json"),
+            r#"{"text":"link to the search i did"}"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("1794343000000-turn.json"), r#"{"text":"too early"}"#).unwrap();
+        let lines = vec![
+            serde_json::json!({ "ts": "2026-11-10T20:47:04.409Z", "cat": "auth-record",
+                "text": "op=write kind=direct-edit ids=[] source=host-skip-worklist-prefix" }),
+            serde_json::json!({ "ts": "2026-11-10T20:47:04.500Z", "cat": "auth-record",
+                "text": "op=write kind=approved ids=[\"x\"]" }),
+            serde_json::json!({ "ts": "2026-11-10T21:00:00.000Z", "cat": "auth-record",
+                "text": "op=write kind=direct-edit ids=[]" }),
+        ];
+        let got = story_outbound_turns(&d, &lines);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["createdAtMs"], 1794343624408i64);
+        assert_eq!(got[0]["ts"], "2026-11-10T20:47:04.409Z");
+        assert_eq!(got[0]["text"], "link to the search i did");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     // log-reads-across-trace-rotation: the window spans a rotation, an
     // archive older than the window is skipped, a refetch with nothing new
     // reads nothing, and an append is read alone.
@@ -3067,6 +3123,9 @@ fn story_lines<R: tauri::Runtime>(app: &AppHandle<R>, since: &str, kinds: &[Stri
     let drafts = project_resource_path(app, ".bram-queue.json")
         .and_then(|p| p.parent().map(|s| story_queue_drafts(s, &lines)))
         .unwrap_or_default();
+    let outbound_turns = outbound_turns_dir(app)
+        .map(|d| story_outbound_turns(&d, &lines))
+        .unwrap_or_default();
     // log-shows-start-commit-push-search: what an entry's expanded detail
     // needs beside the lines. The session in force before the window's
     // first live-session-set line is unknown to the tail; when the tail has
@@ -3121,6 +3180,7 @@ fn story_lines<R: tauri::Runtime>(app: &AppHandle<R>, since: &str, kinds: &[Stri
     let body = serde_json::to_vec(&serde_json::json!({
         "lines": lines,
         "queueDrafts": drafts,
+        "outboundTurns": outbound_turns,
         "currentSession": current_session,
         "sessionTitles": session_titles,
         "commitUrlBase": commit_url_base,
@@ -3272,6 +3332,61 @@ fn queue_draft_lookup(state: &Path, id: &str) -> serde_json::Value {
         Some(entry) => serde_json::json!({ "active": false, "entry": entry }),
         None => serde_json::json!({ "missing": true }),
     }
+}
+
+/// The text of each skip-worklist turn in the window, for the Log's expanded
+/// preview. The trace never carries message text, and the send line truncates
+/// the turn file's name, so the turn is found by time: its file is
+/// `outbound-turns/<created ms>-turn.json`, written just before the host's
+/// `[auth-record] op=write kind=direct-edit` line. The nearest file within
+/// 3 s wins. Text is capped at 4,000 characters.
+fn story_outbound_turns(dir: &Path, lines: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let wanted: Vec<(String, i64)> = lines
+        .iter()
+        .filter(|l| l["cat"] == "auth-record")
+        .filter(|l| {
+            let t = l["text"].as_str().unwrap_or("");
+            t.contains("op=write") && t.contains("kind=direct-edit")
+        })
+        .filter_map(|l| {
+            let ts = l["ts"].as_str()?;
+            Some((ts.to_string(), parse_iso_to_epoch_ms(ts)?))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let files: Vec<i64> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    name.strip_suffix("-turn.json")?.parse::<i64>().ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (ts, ms) in wanted {
+        let Some(best) = files
+            .iter()
+            .filter(|f| (**f - ms).abs() <= 3000)
+            .min_by_key(|f| (**f - ms).abs())
+        else {
+            continue;
+        };
+        let text = std::fs::read_to_string(dir.join(format!("{}-turn.json", best)))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["text"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if text.is_empty() {
+            continue;
+        }
+        let text: String = text.chars().take(4000).collect();
+        out.push(serde_json::json!({ "ts": ts, "createdAtMs": best, "text": text }));
+    }
+    out
 }
 
 fn story_queue_drafts(
@@ -13316,6 +13431,17 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
                     notifications_skipped = notifications_skipped.saturating_add(1);
                     continue;
                 }
+                // A local slash command (`/model`, `/config`, `/clear`) writes
+                // a caveat, the command frame and its stdout as user records.
+                // The user ran a local command; nobody asked the model
+                // anything, so no turn starts here. Same rule as the
+                // transcript parse (issue-377).
+                if claude_jsonl_user_text(&rec)
+                    .map(|t| st_is_local_command_text(&t))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let ts = rec
                     .get("timestamp")
                     .and_then(|v| v.as_str())
@@ -17680,9 +17806,40 @@ fn handle_self_update_relaunch<R: tauri::Runtime>(
             br#"{"ok":false,"error":"no relaunch target"}"#.to_vec(),
         );
     };
-    let mut cmd = std::process::Command::new(&target);
+    match relaunch_self(app, &target) {
+        Ok(detach) => {
+            append_bram_trace_line(
+                app,
+                "self-update",
+                &format!("op=relaunch target={} detach={}", target.display(), detach),
+            );
+        }
+        Err(e) => {
+            return (
+                500,
+                JSON,
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", e).into_bytes(),
+            );
+        }
+    }
+    (200, JSON, br#"{"ok":true,"relaunching":true}"#.to_vec())
+}
+
+// Spawn `target` against the current project root, detached, then exit this
+// process after the HTTP response has flushed. Returns the detach method.
+fn relaunch_self<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    target: &Path,
+) -> Result<&'static str, String> {
+    let mut cmd = std::process::Command::new(target);
     if let Some(root) = project_root(Some(app)) {
         cmd.arg(root);
+    }
+    // issue-469-retire-resources: this process still answers on its port for
+    // a moment after the spawn; the child's startup mover must not take it for
+    // another live Bram (startup_live_owner).
+    if let Some(port) = LOOPBACK_PORT.get() {
+        cmd.env(RELAUNCH_PARENT_PORT_ENV, port.to_string());
     }
     // issue-361: detach the child from this dying process. A bare spawn
     // inherits the controlling terminal, process group, and stdio; for a
@@ -17701,32 +17858,30 @@ fn handle_self_update_relaunch<R: tauri::Runtime>(
         cmd.process_group(0);
         "process-group"
     };
+    // issue-469-relaunch-hidden-console: not DETACHED_PROCESS, which left the
+    // relaunched Bram with no console, so every console child it spawns
+    // without CREATE_NO_WINDOW (nearly every `git`) opened its own window:
+    // a stream of them on Windows (judell/bram#488, Windows acceptance of
+    // 7cfbc863). CREATE_NO_WINDOW gives a console-subsystem Bram (every debug
+    // build) its own hidden console, which its children inherit, and still
+    // not the dying parent's. The two can't be combined: CREATE_NO_WINDOW is
+    // ignored with DETACHED_PROCESS. A GUI-subsystem release build gets no
+    // console either way; whether its relaunch pops windows is open on #488.
     #[cfg(windows)]
     let detach = {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        "windows-flags"
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        "windows-hidden-console"
     };
-    if let Err(e) = cmd.spawn() {
-        return (
-            500,
-            JSON,
-            format!("{{\"ok\":false,\"error\":\"spawn: {}\"}}", e).into_bytes(),
-        );
-    }
-    append_bram_trace_line(
-        app,
-        "self-update",
-        &format!("op=relaunch target={} detach={}", target.display(), detach),
-    );
+    cmd.spawn().map_err(|e| format!("spawn: {}", e))?;
     // Let the HTTP response flush before this process exits.
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(400));
         std::process::exit(0);
     });
-    (200, JSON, br#"{"ok":true,"relaunching":true}"#.to_vec())
+    Ok(detach)
 }
 
 // Memoizes the `gh api /user` login lookup (git_log_recent) for the life of
@@ -22348,6 +22503,16 @@ fn pty_spawn(
         );
         return Ok(());
     }
+    // issue-469-retire-resources: a held start (Bram's state still in
+    // resources/) starts nothing either; the pane's banner names the obstacle.
+    if let Some(obstacle) = state_hold() {
+        eprintln!(
+            "[bram] op=autostart-held reason=state-held obstacle={} root={}",
+            obstacle,
+            determine_project_root().display()
+        );
+        return Ok(());
+    }
     let first_unmanaged_launch = arm_repo_startup_greeting_if_needed(&app);
     // first-run-sequence-greeting-vs-setup: Setup runs here, AFTER the
     // greeting is armed (arming checks project_is_managed, which auto-setup
@@ -22537,6 +22702,7 @@ fn run_startup_autostart(
             // marker and keeps typing ahead, as before.
             gate: !cfg!(windows),
             first_command: true,
+            fresh: !launch.resume || resume_without_session,
             hook: Box::new(move |app, phase| {
                 // issue-429-digest-publish-watermark: autostart no longer
                 // marks the session it enters; digests advance their own
@@ -22719,6 +22885,7 @@ fn clear_pending_startup_agent_choice(app: &AppHandle, reason: &str) {
 // launches; the error comes back for the pane to show.
 #[tauri::command]
 fn choose_startup_agent(app: AppHandle, provider: String) -> Result<(), String> {
+    held_command_refusal("choose_startup_agent")?;
     let requested = provider.trim().to_ascii_lowercase();
     let chosen = SessionProvider::from_str(&requested)
         .ok_or_else(|| format!("unknown agent provider: {}", requested))?;
@@ -23113,6 +23280,7 @@ fn queue_feedback_draft<R: tauri::Runtime>(
     app: AppHandle<R>,
     payload: serde_json::Value,
 ) -> Result<(), String> {
+    held_command_refusal("queue_feedback_draft")?;
     let feedback_id = payload
         .get("feedback_id")
         .and_then(|v| v.as_str())
@@ -23154,6 +23322,7 @@ fn queue_pty_intent(
     payload: serde_json::Value,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    held_command_refusal("queue_pty_intent")?;
     queue_pty_intent_inner(&app, payload, &state)
 }
 
@@ -24369,32 +24538,116 @@ fn host_notes_without(notes: Vec<HostNote>, delivered: &[String]) -> Vec<HostNot
         .collect()
 }
 
+// Kinds that state a FACT about the world as of now: a newer one says
+// everything an older pending one did, so queuing replaces. Events (a
+// withdrawn close, one per issue and sha) each carry news and must each be
+// delivered, so they append.
+//   state-folder-moved    fact: where Bram's state lives now
+//   tracked-settings-dirty fact: the settings file's current state
+//   issue-close-withdrawn  event: one per withdrawn close; never merged
+fn host_note_kind_replaces(kind: &str) -> bool {
+    matches!(kind, STATE_MOVED_NOTE_KIND | SETTINGS_NOTE_KIND)
+}
+
+// Pure: the note list after queuing `note`. For a fact kind, pending notes of
+// that kind are removed first; their ids come back so the caller can trace
+// the replacement.
+fn host_notes_with_queued(notes: Vec<HostNote>, note: HostNote) -> (Vec<HostNote>, Vec<String>) {
+    let mut replaced = Vec::new();
+    let mut out: Vec<HostNote> = Vec::with_capacity(notes.len() + 1);
+    for n in notes {
+        if n.kind == note.kind && host_note_kind_replaces(&note.kind) {
+            replaced.push(n.id);
+        } else {
+            out.push(n);
+        }
+    }
+    out.push(note);
+    (out, replaced)
+}
+
+// Pure: the notes left after dropping every one of `kind`, and the ids dropped.
+fn host_notes_dropping_kind(notes: Vec<HostNote>, kind: &str) -> (Vec<HostNote>, Vec<String>) {
+    let mut dropped = Vec::new();
+    let mut kept = Vec::with_capacity(notes.len());
+    for n in notes {
+        if n.kind == kind {
+            dropped.push(n.id);
+        } else {
+            kept.push(n);
+        }
+    }
+    (kept, dropped)
+}
+
+// A brand-new session has no earlier turns to correct and reads the current
+// conventions, so a pending state-folder-moved note is dropped, not delivered.
+fn drop_state_moved_notes_for_new_session<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let Some(path) = host_notes_file(app) else {
+        return;
+    };
+    let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let (kept, dropped) = host_notes_dropping_kind(read_host_notes(&path), STATE_MOVED_NOTE_KIND);
+    if dropped.is_empty() {
+        return;
+    }
+    if write_host_notes(&path, &kept).is_ok() {
+        append_bram_trace_line(
+            app,
+            "host-note",
+            &format!(
+                "op=dropped kind={} reason=new-session ids={}",
+                STATE_MOVED_NOTE_KIND,
+                dropped.join(",")
+            ),
+        );
+    }
+}
+
 fn queue_host_note<R: tauri::Runtime>(app: &AppHandle<R>, kind: &str, text: String) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(path) = host_notes_file(app) else {
         return;
     };
     let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut notes = read_host_notes(&path);
     let now = unix_now_ms();
     let id = format!(
         "{}-{}",
         now,
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    notes.push(HostNote {
-        id: id.clone(),
-        kind: kind.to_string(),
-        text,
-        created_at_ms: now,
-    });
+    let (notes, replaced) = host_notes_with_queued(
+        read_host_notes(&path),
+        HostNote {
+            id: id.clone(),
+            kind: kind.to_string(),
+            text,
+            created_at_ms: now,
+        },
+    );
     let pending = notes.len();
     match write_host_notes(&path, &notes) {
-        Ok(()) => append_bram_trace_line(
-            app,
-            "host-note",
-            &format!("op=queued id={} kind={} pending={}", id, kind, pending),
-        ),
+        // op=queued still means "a note was added"; a replacement adds op=replaced
+        // naming what it superseded, so the trace never loses the queue event.
+        Ok(()) => {
+            append_bram_trace_line(
+                app,
+                "host-note",
+                &format!("op=queued id={} kind={} pending={}", id, kind, pending),
+            );
+            if !replaced.is_empty() {
+                append_bram_trace_line(
+                    app,
+                    "host-note",
+                    &format!(
+                        "op=replaced id={} kind={} old={}",
+                        id,
+                        kind,
+                        replaced.join(",")
+                    ),
+                );
+            }
+        }
         Err(e) => append_bram_trace_line(
             app,
             "host-note",
@@ -24430,6 +24683,37 @@ fn clear_delivered_host_notes<R: tauri::Runtime>(app: &AppHandle<R>, delivered: 
     );
 }
 
+// footer-selection-label-follows-selection: an `iterate:` turn for X sent
+// while a subagent is bound to Y (Y not among the turn's items) carries a
+// `hostNote` key INSIDE the payload JSON. Structured turns are
+// start-anchored, so nothing may precede or follow; `item_turn_ids` and the
+// transcript projection parse the JSON and ignore unknown keys. None when
+// the text isn't an `iterate:` turn, doesn't parse, or nothing else is bound.
+fn iterate_turn_with_delegation_note(turn_text: &str, bound: &[String]) -> Option<String> {
+    let rest = turn_text.trim_start().strip_prefix("iterate:")?;
+    let mut value = serde_json::from_str::<serde_json::Value>(rest.trim_start()).ok()?;
+    let items = item_turn_ids(turn_text);
+    let others: Vec<&String> = bound.iter().filter(|b| !items.contains(b)).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let obj = value.as_object_mut()?;
+    let other_list = others
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let item_list = items.join(", ");
+    let note = format!(
+        "[bram: a subagent is working on {other}. If this feedback is about that work, flag it with flag-item (.claude/bram-reference/worklist-mechanics.md, Feedback about another item's running work). If this turn edits no tracked file, release {item} with POST /__worklist/end {{\"ids\":{ids}}} so the subagent's lines stay {other}'s.]",
+        other = other_list,
+        item = item_list,
+        ids = ids_json_str(&items),
+    );
+    obj.insert("hostNote".to_string(), serde_json::Value::String(note));
+    Some(format!("iterate: {}", serde_json::to_string(&value).ok()?))
+}
+
 fn write_pty_turn_intent<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &State<'_, AppState>,
@@ -24458,6 +24742,26 @@ fn write_pty_turn_intent<R: tauri::Runtime>(
     } else {
         with_notes = prepend_host_notes(data, &pending_notes);
         &with_notes
+    };
+    // footer-selection-label-follows-selection: tell the agent, inside the
+    // `iterate:` JSON, that a subagent is working on a different item.
+    let bound_now = delegated_bound_ids_union(app);
+    let with_delegation;
+    let data: &str = match iterate_turn_with_delegation_note(data, &bound_now) {
+        Some(t) => {
+            append_bram_trace_line(
+                app,
+                "delegated",
+                &format!(
+                    "op=iterate-note items={} bound={}",
+                    ids_json_str(&item_turn_ids(data)),
+                    ids_json_str(&bound_now)
+                ),
+            );
+            with_delegation = t;
+            &with_delegation
+        }
+        None => data,
     };
     // Envelope switch (docs/turn-transport-redesign.md step 6): substantial,
     // image-bearing or multi-line typed sends are persisted as an
@@ -25021,6 +25325,8 @@ struct AgentLaunch<R: tauri::Runtime> {
     caller_hint: &'static str,
     gate: bool,
     first_command: bool,
+    // True when the launch starts a brand-new session (nothing resumed).
+    fresh: bool,
     // The site's own work around the write (pins, refreshes, the boot hold).
     hook: Box<dyn Fn(&AppHandle<R>, LaunchPhase) + Send>,
 }
@@ -25110,6 +25416,11 @@ fn opencode_instance_launch_command(command: &str, supported: bool) -> String {
 }
 
 fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
+    // The one funnel every launch passes: a brand-new session never gets the
+    // state-folder-moved correction (it has no earlier turns to correct).
+    if launch.fresh {
+        drop_state_moved_notes_for_new_session(&launch.app);
+    }
     std::thread::spawn(move || {
         // A shared Codex server inherits another launch's environment. Hooks
         // then lack this Bram instance's menu token (Windows 0.165.0, #455).
@@ -25541,6 +25852,7 @@ fn switch_agent(
     provider: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    held_command_refusal("switch_agent")?;
     let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
         "codex" => "codex",
         "claude" | "claud" => "claude",
@@ -25987,6 +26299,10 @@ fn switch_agent(
         caller_hint: "agent-switch-launch",
         gate: true,
         first_command: true,
+        fresh: matches!(
+            resume_reason,
+            "fresh" | "fresh-for-new-session" | "restart-pending"
+        ),
         hook: Box::new(move |app, phase| {
             if phase == LaunchPhase::Confirmed {
                 // Pairs are explicit only (the draft's decided answer): a
@@ -28366,6 +28682,7 @@ fn reload_agent_session(
     session: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    held_command_refusal("reload_agent_session")?;
     let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
         "codex" => "codex",
         "claude" | "claud" => "claude",
@@ -28456,6 +28773,7 @@ fn reload_agent_session(
         caller_hint: "agent-reload-launch",
         gate: true,
         first_command: false,
+        fresh: !session_exists,
         hook: Box::new(move |app, phase| {
             if phase == LaunchPhase::Confirmed {
                 // session-groups: a resume across agents no longer joins
@@ -28505,6 +28823,7 @@ fn start_agent_fresh(
     provider: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    held_command_refusal("start_agent_fresh")?;
     let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
         "codex" => "codex",
         "claude" | "claud" => "claude",
@@ -28554,6 +28873,7 @@ fn start_agent_fresh(
         caller_hint: "agent-fresh-launch",
         gate: true,
         first_command: true,
+        fresh: true,
         hook: Box::new(move |app, phase| {
             if phase != LaunchPhase::Written {
                 return;
@@ -29485,6 +29805,7 @@ fn create_new_session(
     pair_with_session: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    held_command_refusal("create_new_session")?;
     let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
         "codex" => "codex",
         "claude" | "claud" => "claude",
@@ -29599,6 +29920,7 @@ fn create_new_session(
         caller_hint: "agent-new-launch",
         gate: true,
         first_command: false,
+        fresh: true,
         hook: Box::new(move |app, phase| match phase {
             // A manual launch is now the only way on; let its boot bytes
             // release the hold.
@@ -29686,7 +30008,7 @@ fn merged_project_config(root: &Path) -> Option<(PathBuf, serde_json::Value, u64
             break;
         }
     }
-    let settings_bytes = (bram_state_dir_name(root) == BRAM_STATE_DIR_NEW)
+    let settings_bytes = bram_state_dir_exists(root)
         .then(|| std::fs::read(bram_state_dir(root).join("settings.json")).ok())
         .flatten();
     if root_bytes.is_none() && settings_bytes.is_none() {
@@ -30263,6 +30585,7 @@ mod agent_startup_policy_tests {
     fn project_config_merges_settings_json_over_root_file() {
         let root = split_settings_root("merge");
         std::fs::create_dir_all(root.join(".bram")).unwrap();
+        std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
         std::fs::write(
             root.join(".bram.json"),
             r#"{"server":{"command":"npm start","port":4000},"shell":{"agent":"claude","args":"--x"}}"#,
@@ -30288,6 +30611,7 @@ mod agent_startup_policy_tests {
     fn settings_write_after_move_leaves_root_file_bytes_alone() {
         let root = split_settings_root("after");
         std::fs::create_dir_all(root.join(".bram")).unwrap();
+        std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
         let original = "{\n  \"shell\": {\"agent\": \"claude\"},\n  \"server\": {\"port\": 1},\n  \"forge\": \"github\"\n}\n";
         std::fs::write(root.join(".bram.json"), original).unwrap();
         let update = serde_json::json!({ "shell": { "agent": "codex" } });
@@ -30387,7 +30711,7 @@ mod agent_startup_policy_tests {
                 "continueLast": true
             },
             "worklist": { "batchCommitActions": false, "enforcement": "on" },
-            "ui": { "showTargetApp": false, "toolsPaneHotReload": false, "paneIdleFlush": false },
+            "ui": { "showTargetApp": false, "toolsPaneHotReload": false, "paneIdleFlush": true },
             "sessions": {
                 "suggestOnNewItem": true,
                 "suggestOnNewIssue": true,
@@ -30629,8 +30953,9 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
                 ui.as_ref()
                     .and_then(|u| u.tools_pane_hot_reload)
                     .unwrap_or(false),
-                // pane-idle-flush-when-degraded: default OFF, opt-in workaround.
-                ui.and_then(|u| u.pane_idle_flush).unwrap_or(false),
+                // pane-idle-flush-when-degraded: default ON — only an
+                // explicit `false` turns the workaround off.
+                ui.and_then(|u| u.pane_idle_flush).unwrap_or(true),
                 // Default ON — tracing is the observability backbone; an
                 // explicit `false` (or BRAM_TRACE=0) turns it off.
                 traces.as_ref().and_then(|t| t.enabled).unwrap_or(true),
@@ -30656,7 +30981,7 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
             false,
             false,
             false,
-            false,
+            true, // pane_idle_flush: default ON
             true,
             false,
             DEFAULT_TRACE_ARCHIVE_AFTER_DAYS,
@@ -30766,7 +31091,7 @@ fn merge_settings_into_config(
 fn settings_target_path(root: &Path) -> PathBuf {
     // Once `.bram/` exists, writes go to its settings.json and the root file
     // is never rewritten (#469 finding 4). Never creates `.bram/` itself.
-    if bram_state_dir_name(root) == BRAM_STATE_DIR_NEW {
+    if bram_state_dir_exists(root) {
         return bram_state_dir(root).join("settings.json");
     }
     let bram = root.join(".bram.json");
@@ -30880,6 +31205,7 @@ fn write_bram_port_files(proj: &Path, port: u16, started_at_ms: i64) -> Result<(
         "projectRoot": proj.to_string_lossy().to_string(),
         "startedAtMs": started_at_ms,
         "startedAt": format_iso_utc_ms(started_at_ms),
+        "version": env!("CARGO_PKG_VERSION"),
     });
     let metadata_text = serde_json::to_string_pretty(&metadata)
         .map_err(|e| format!("serialize port metadata: {}", e))?;
@@ -30940,6 +31266,34 @@ fn bram_port_serves_project(port: u16, proj: &Path) -> Result<bool, String> {
         .is_some_and(|(owner, project)| owner == project))
 }
 
+// The port this project's port files record (the plain file, else the
+// metadata's), or None. The owner the publisher probes. The startup mover's
+// live-owner check reads the folder on disk instead (startup_recorded_port).
+fn recorded_bram_port(proj: &Path) -> Option<u16> {
+    recorded_bram_port_at(&resource_relative_path(proj, ".bram-port"))
+}
+
+// The `port` field of a `.bram-port.json` metadata file.
+#[derive(serde::Deserialize)]
+struct BramPortMeta {
+    #[serde(default)]
+    port: u64,
+}
+
+// The port recorded at one `.bram-port` path: the plain file, else its
+// metadata's, or None.
+fn recorded_bram_port_at(port_path: &Path) -> Option<u16> {
+    std::fs::read_to_string(port_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .or_else(|| {
+            let raw = std::fs::read(bram_port_metadata_path(port_path)).ok()?;
+            let meta: BramPortMeta = serde_json::from_slice(&raw).ok()?;
+            u16::try_from(meta.port).ok()
+        })
+        .filter(|p| *p != 0)
+}
+
 // Returns the preserved owner's port, or None when this instance publishes.
 // Keep the lock in this worktree's git directory: it is local runtime state,
 // and separate worktrees must not share the lock. Never unlink a lock file;
@@ -30960,17 +31314,7 @@ fn publish_bram_port_files(
         .map_err(|e| format!("open {}: {}", lock_path.display(), e))?;
     lock.lock()
         .map_err(|e| format!("lock {}: {}", lock_path.display(), e))?;
-    let port_path = resource_relative_path(proj, ".bram-port");
-    let recorded_port = std::fs::read_to_string(&port_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .or_else(|| {
-            let raw = std::fs::read(bram_port_metadata_path(&port_path)).ok()?;
-            let meta: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-            u16::try_from(meta.get("port")?.as_u64()?).ok()
-        })
-        .filter(|p| *p != 0);
-    if let Some(previous) = recorded_port {
+    if let Some(previous) = recorded_bram_port(proj) {
         if previous != port && bram_port_serves_project(previous, proj)? {
             return Ok(Some(previous));
         }
@@ -31092,6 +31436,7 @@ mod bram_port_publication_tests {
         assert_eq!(meta["port"], new.port);
         assert_eq!(meta["pid"], std::process::id());
         assert_eq!(meta["startedAtMs"], 123);
+        assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(project.publish(new.port).unwrap(), None);
     }
 
@@ -32570,6 +32915,7 @@ async fn issue_close_manual(
     number: u64,
     comment: Option<String>,
 ) -> Result<(), String> {
+    held_command_refusal("issue_close_manual")?;
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         {
@@ -32623,6 +32969,7 @@ fn describe_stranded_closes<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
 // still awaits the same Result<(), String>-shaped promise.
 #[tauri::command]
 async fn git_push(app: AppHandle, branch: Option<String>) -> Result<(), String> {
+    held_command_refusal("git_push")?;
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = forge_action_cell().lock();
@@ -33216,13 +33563,81 @@ fn repo_has_origin<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     git_run(app, &["remote", "get-url", "origin"]).is_ok()
 }
 
+// issue-399-status-fetch-non-fatal: the status route's `git fetch origin`,
+// bounded and non-fatal. A hung SSH agent used to hold /__git/status for as
+// long as git waited, and a failed fetch turned the route into a 500, though
+// every status field is a local fact. Kills the child at `timeout`; sets
+// GIT_TERMINAL_PROMPT=0 on this fetch only. Err is "timed out" or git's
+// first non-empty stderr line. Pull and Push keep their own blocking fetches.
+fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<(), String> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(root)
+        .args(["fetch", "origin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    // issue-399: git's transport child (ssh) must die with git at the timeout.
+    // Unix: lead a process group and signal it. Windows: taskkill /T the tree.
+    // Same pattern as the issue-341 server spawn (kill_server_group).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Drain stderr on a thread so a chatty fetch can't block on a full pipe.
+    // It is never joined: a killed ssh grandchild may hold the pipe open.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if let Some(mut err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let text = rx
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .unwrap_or_default();
+                let line = text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("git fetch failed");
+                return Err(line.to_string());
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if started.elapsed() >= timeout {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            taskkill_tree(child.id(), true);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("timed out".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
-    // pull-rebase-stash-safety: wait for an in-flight Pull/Push rebase
-    // rather than race it (see git_rebase_exclusive_cell).
-    let _exclusive = match git_rebase_exclusive_cell().lock() {
-        Ok(guard) => guard,
-        Err(error) => error.into_inner(),
-    };
     // local-repo-no-origin-first-class: without an origin the fetch (and
     // the whole route with it, via `?`) used to fatal — the exact error a
     // local-only repo showed for merely opening the Commits tab. ahead /
@@ -33232,10 +33647,38 @@ fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, 
     let has_origin = repo_has_origin(app);
     // Refresh the remote-tracking ref first; otherwise "behind" only
     // reflects the last fetch and the Pull button can be dimmed while
-    // origin has new commits.
+    // origin has new commits. issue-399: bounded, non-fatal, and run BEFORE
+    // taking the rebase lock, so a hung fetch cannot block Pull or Push.
+    // A fetch only updates remote-tracking refs, which a rebase doesn't use.
+    let mut fetch_error: Option<String> = None;
     if has_origin {
-        git_run(app, &["fetch", "origin"])?;
+        if let Some(root) = project_root(Some(app)) {
+            let started = std::time::Instant::now();
+            if let Err(reason) = status_fetch(&root, std::time::Duration::from_secs(10)) {
+                append_bram_trace_line(
+                    app,
+                    "git-status",
+                    &format!(
+                        "op=fetch-failed reason={} ms={}",
+                        if reason == "timed out" {
+                            "timeout"
+                        } else {
+                            "error"
+                        },
+                        started.elapsed().as_millis()
+                    ),
+                );
+                fetch_error = Some(reason);
+            }
+        }
     }
+    // pull-rebase-stash-safety: wait for an in-flight Pull/Push rebase
+    // before reading local refs rather than race it (see
+    // git_rebase_exclusive_cell).
+    let _exclusive = match git_rebase_exclusive_cell().lock() {
+        Ok(guard) => guard,
+        Err(error) => error.into_inner(),
+    };
     let ahead = git_run(app, &["rev-list", "--count", "@{u}..HEAD"])
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -33262,6 +33705,7 @@ fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, 
         "branch": branch,
         "upstream": upstream,
         "hasOrigin": has_origin,
+        "fetchError": fetch_error,
     }))
     .map_err(|e| e.to_string())
 }
@@ -37950,6 +38394,30 @@ fn handle_agent_session<R: tauri::Runtime>(
         set_named_session(provider, Some(session))
     };
     if previous.as_deref() == Some(session) {
+        // last-active-follows-unchanged-session-report: switching back to a
+        // provider resumes the session Bram still has named for it, so the
+        // report is "unchanged" here, yet the last-active record may name the
+        // other provider's session. It's the same token-checked evidence the
+        // changed branch trusts, so the record follows it. Before this, a
+        // switch Codex -> Claude left last active on Codex and every launch
+        // under startupPolicy lastActive resumed Codex (2026-11-10, 369
+        // remember-last-active-skipped lines between 05:20 and 07:00).
+        let label = session_provider_label(provider);
+        let stale = read_last_active_session(app)
+            .map_or(true, |r| r.session_id != session || r.provider != label);
+        if stale {
+            remember_last_active_session(app, provider, session);
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "agent-switch",
+                    &format!(
+                        "op=remember-last-active-from-report provider={} session={} source=unchanged-report",
+                        label, session
+                    ),
+                );
+            }
+        }
         return (200, JSON, b"{\"ok\":true,\"changed\":false}".to_vec());
     }
     remember_last_active_session(app, provider, session);
@@ -47789,6 +48257,17 @@ fn st_command_frame_value(text: &str, tag: &str) -> Option<String> {
     Some(text[start..end].trim().to_string())
 }
 
+// Local slash-command records: the caveat, the command frame, and its
+// stdout/stderr. Start-anchored so prose that merely mentions a tag is
+// untouched. Shared by the transcript parse and `compute_claude_turn_stats`.
+fn st_is_local_command_text(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("<command-name>")
+        || t.starts_with("<local-command-stdout>")
+        || t.starts_with("<local-command-stderr>")
+        || t.starts_with("<local-command-caveat>")
+}
+
 fn st_slash_command_turn(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim_start();
     if !trimmed.starts_with("<command-name>") {
@@ -49102,6 +49581,31 @@ fn st_subagent_finished(jsonl_path: &Path) -> bool {
 // shapes (the `queue-operation` enqueue record and the delivered `user`
 // turn), and it's proven directly against real transcripts under
 // ~/.claude/projects/-Users-jonudell-bram/ (issue-244 investigation).
+//
+// subagent-waiting-on-background-reads-finished: a subagent that ends its
+// turn to wait on its own background work is announced with
+// `<status>completed</status>` too, but its text says it may resume (Claude
+// Code 2.1.322 specimen):
+//   <summary>Agent "…" is waiting on its own background work</summary>
+//   <note>This agent stopped with background work of its own still running.
+//   It may resume on its own … the result below may be interim.</note>
+// Such a notice is not a finish; the same task-id notifies again later.
+const ST_INTERIM_NOTICE_MARKERS: [&str; 2] = [
+    "is waiting on its own background work",
+    "stopped with background work of its own still running",
+];
+
+fn st_task_notification_is_interim(block: &str) -> bool {
+    ST_INTERIM_NOTICE_MARKERS.iter().any(|m| block.contains(m))
+}
+
+// The roster's finished verdict: an agent Bram holds a live delegated
+// binding for (its stop deferred on pending background work) is not
+// finished, whatever the notification says.
+fn st_roster_parent_finished(bound: bool, notice_finished: bool) -> bool {
+    !bound && notice_finished
+}
+
 fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
     if agent_id.is_empty() {
         return false;
@@ -49124,7 +49628,9 @@ fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
             let open_abs = back_start + open_rel;
             if let Some(close_rel) = session_text[open_abs..].find("</task-notification>") {
                 let close_abs = open_abs + close_rel + "</task-notification>".len();
-                if close_abs > abs {
+                if close_abs > abs
+                    && !st_task_notification_is_interim(&session_text[open_abs..close_abs])
+                {
                     return true;
                 }
             }
@@ -49132,6 +49638,58 @@ fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
         idx = abs + marker.len();
     }
     false
+}
+
+// roster-resumed-subagent-reads-finished: a resumed subagent (message-to-agent
+// continues the same transcript) leaves its round-one completion notice in
+// the parent session forever, so the one-way scan above reads it finished for
+// life. The notice only counts when it is not older than the agent's latest
+// start (SubagentStart, recorded by the host). The notice appears twice per
+// completion (queue-operation + delivered turn) with the same record
+// timestamp; the latest one wins. A record that merely repeats the notice
+// text and has no timestamp of its own (an api-request-blob) never counts as
+// a delivery. With no recorded start (host restarted mid-run), or when no
+// notice record carries a timestamp, the old rule stands.
+fn st_parent_task_finished_after(
+    session_text: &str,
+    agent_id: &str,
+    last_start_ms: Option<i64>,
+) -> bool {
+    if !st_parent_agent_task_finished(session_text, agent_id) {
+        return false;
+    }
+    let Some(start) = last_start_ms else {
+        return true;
+    };
+    let marker = format!("<task-id>{}</task-id>", agent_id);
+    let mut latest: Option<i64> = None;
+    for line in session_text.lines() {
+        if !line.contains(marker.as_str()) || !line.contains("<task-notification>") {
+            continue;
+        }
+        // An interim notice (waiting on its own background work) is not a
+        // finish, so a resumed agent that stops to wait keeps reading
+        // not-finished even though an earlier round's final notice exists.
+        if st_task_notification_is_interim(line) {
+            continue;
+        }
+        // A real delivery has a record timestamp. Echoes of the notice text
+        // (api-request-blob, five per agent in the 2026-11-09 session) lack
+        // one, and counting those made every resumed agent read finished.
+        let ts = line.rfind("\"timestamp\":\"").and_then(|i| {
+            let rest = &line[i + 13..];
+            rest.find('"')
+                .and_then(|e| parse_iso_to_epoch_ms(&rest[..e]))
+        });
+        let Some(t) = ts else {
+            continue;
+        };
+        latest = Some(latest.map_or(t, |l| l.max(t)));
+    }
+    match latest {
+        Some(newest) => newest >= start,
+        None => true,
+    }
 }
 
 // Recency window for the roster's `running` verdict. A subagent's JSONL
@@ -49166,8 +49724,97 @@ fn st_subagent_state_str(parent_finished: bool, updated_at_ms: i64, now_ms: i64)
 #[cfg(test)]
 mod subagent_state_tests {
     use super::{
-        st_parent_agent_task_finished, st_subagent_state_str, SUBAGENT_RECENT_ACTIVITY_MS,
+        parse_iso_to_epoch_ms, st_parent_agent_task_finished, st_parent_task_finished_after,
+        st_roster_parent_finished, st_subagent_state_str, SUBAGENT_RECENT_ACTIVITY_MS,
     };
+
+    // Notice record in the real two-shape form, with the record timestamp.
+    fn stamped(agent_id: &str, iso: &str) -> String {
+        format!(
+            "{{\"type\":\"queue-operation\",\"content\":\"<task-notification>\\n<task-id>{}</task-id>\\n<status>completed</status>\\n</task-notification>\",\"timestamp\":\"{}\"}}\n",
+            agent_id, iso
+        )
+    }
+    fn ms(iso: &str) -> i64 {
+        parse_iso_to_epoch_ms(iso).unwrap()
+    }
+
+    #[test]
+    fn resumed_agent_notice_before_later_start_is_not_finished() {
+        let t = stamped("a1", "2026-11-09T18:30:12.141Z");
+        assert!(!st_parent_task_finished_after(
+            &t,
+            "a1",
+            Some(ms("2026-11-09T18:36:28Z"))
+        ));
+    }
+
+    #[test]
+    fn notice_after_latest_start_is_finished() {
+        let t = stamped("a1", "2026-11-09T18:37:22.672Z");
+        assert!(st_parent_task_finished_after(
+            &t,
+            "a1",
+            Some(ms("2026-11-09T18:36:28Z"))
+        ));
+    }
+
+    #[test]
+    fn no_recorded_start_keeps_the_old_rule() {
+        let t = stamped("a1", "2026-11-09T18:30:12.141Z");
+        assert!(st_parent_task_finished_after(&t, "a1", None));
+        assert!(!st_parent_task_finished_after("nothing", "a1", None));
+    }
+
+    #[test]
+    fn untimestamped_echo_of_the_notice_does_not_count() {
+        // Field shape (2026-11-09): a real delivery from an earlier round,
+        // plus an api-request-blob repeating the notice with no timestamp.
+        let echo = format!(
+            "{{\"type\":\"api-request-blob\",\"body\":\"<task-notification>\\n<task-id>a1</task-id>\\n<status>completed</status>\\n</task-notification>\"}}\n"
+        );
+        let t = format!("{}{}", stamped("a1", "2026-11-09T18:54:26.487Z"), echo);
+        assert!(!st_parent_task_finished_after(
+            &t,
+            "a1",
+            Some(ms("2026-11-09T19:07:02Z"))
+        ));
+    }
+
+    #[test]
+    fn two_notices_latest_after_start_is_finished() {
+        let t = format!(
+            "{}{}",
+            stamped("a1", "2026-11-09T18:30:12.141Z"),
+            stamped("a1", "2026-11-09T18:37:22.672Z")
+        );
+        assert!(st_parent_task_finished_after(
+            &t,
+            "a1",
+            Some(ms("2026-11-09T18:36:28Z"))
+        ));
+        // and the same text before a still-later resume reads running
+        assert!(!st_parent_task_finished_after(
+            &t,
+            "a1",
+            Some(ms("2026-11-09T18:38:27Z"))
+        ));
+    }
+
+    #[test]
+    fn resumed_agent_interim_notice_after_start_is_not_finished() {
+        // An earlier round's final notice, then a resume, then an interim
+        // notice (stopped to wait on its own background work).
+        let interim = format!(
+            "{{\"type\":\"queue-operation\",\"content\":\"<task-notification>\\n<task-id>a1</task-id>\\n<status>completed</status>\\n<summary>Agent \\\"x\\\" is waiting on its own background work</summary>\\n</task-notification>\",\"timestamp\":\"2026-11-09T18:40:00Z\"}}\n"
+        );
+        let t = format!("{}{}", stamped("a1", "2026-11-09T18:30:12.141Z"), interim);
+        assert!(!st_parent_task_finished_after(
+            &t,
+            "a1",
+            Some(ms("2026-11-09T18:36:28Z"))
+        ));
+    }
 
     // Shape observed in a real transcript (issue-244 investigation): the
     // delivered `user` turn's message.content is a bare string (not a
@@ -49198,6 +49845,40 @@ mod subagent_state_tests {
             &notification_record("agent2", "stopped"),
             "agent2"
         ));
+    }
+
+    // Claude Code 2.1.322 specimen: a subagent stopped to wait on its own
+    // background work, announced as `completed`.
+    fn interim_notification_record(agent_id: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>{}</task-id>\\n<tool-use-id>toolu_x</tool-use-id>\\n<status>completed</status>\\n<summary>Agent \\\"Sleep then write subagent.txt\\\" is waiting on its own background work</summary>\\n<note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>\\n</task-notification>\"}}}}",
+            agent_id
+        )
+    }
+
+    #[test]
+    fn interim_notification_is_not_finished() {
+        let text = interim_notification_record("a1");
+        assert!(!st_parent_agent_task_finished(&text, "a1"));
+    }
+
+    #[test]
+    fn later_final_notification_after_interim_is_finished() {
+        let text = format!(
+            "{}\n{}",
+            interim_notification_record("a1"),
+            notification_record("a1", "completed")
+        );
+        assert!(st_parent_agent_task_finished(&text, "a1"));
+    }
+
+    #[test]
+    fn bound_agent_with_plain_completed_notice_is_not_finished() {
+        let text = notification_record("a1", "completed");
+        let notice = st_parent_agent_task_finished(&text, "a1");
+        assert!(notice);
+        assert!(!st_roster_parent_finished(true, notice));
+        assert!(st_roster_parent_finished(false, notice));
     }
 
     #[test]
@@ -49612,6 +50293,8 @@ fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>
     // instead of `finished` — conservative, never a false completion.
     let session_text = std::fs::read_to_string(&session_path).unwrap_or_default();
     let now_ms = to_ms(std::time::SystemTime::now());
+    let starts = read_subagent_starts(app);
+    let bindings = read_delegated_bindings(app);
     let mut agents: Vec<serde_json::Value> = Vec::new();
     for sf in files {
         let Ok(md) = std::fs::metadata(&sf.jsonl_path) else {
@@ -49620,7 +50303,15 @@ fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>
         let updated_at_ms = md.modified().map(to_ms).unwrap_or(0);
         let started_at_ms = md.created().map(to_ms).unwrap_or(updated_at_ms);
         let meta = st_read_subagent_meta(&sf.dir, &sf.agent_id).unwrap_or(serde_json::Value::Null);
-        let parent_finished = st_parent_agent_task_finished(&session_text, &sf.agent_id);
+        let start_rec = starts.get(&sf.agent_id);
+        let parent_finished = st_roster_parent_finished(
+            bindings.bindings.contains_key(&sf.agent_id),
+            st_parent_task_finished_after(
+                &session_text,
+                &sf.agent_id,
+                start_rec.map(|r| r.last_start_ms),
+            ),
+        );
         let state = st_subagent_state_str(parent_finished, updated_at_ms, now_ms);
         agents.push(serde_json::json!({
             "agentId": sf.agent_id,
@@ -49638,6 +50329,8 @@ fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>
             "finished": state == "finished",
             "startedAtMs": started_at_ms,
             "updatedAtMs": updated_at_ms,
+            // Resumes the host saw (SubagentStarts beyond the first).
+            "resumedCount": start_rec.map(|r| r.starts.saturating_sub(1)).unwrap_or(0),
         }));
     }
     agents.sort_by_key(|a| a.get("startedAtMs").and_then(|v| v.as_i64()).unwrap_or(0));
@@ -57479,7 +58172,7 @@ opts out in a way the runtime guard allows. Mutations outside approved items \
 are blocked by a PreToolUse hook installed under ~/.bram. On approved:, drop:, \
 or iterate: turns, drive the Bram lifecycle through the filesystem channel: \
 write .worklist-intent.json ({nonce, route, body}) in Bram's state folder \
-(.bram/ if it exists, else resources/) and read the host's reply from \
+(.bram/) and read the host's reply from \
 .worklist-result.json in Bram's state folder, matching your nonce. Do \
 not silently continue after a missing result or an ok:false reply. The gate is \
 two-stage: an approved: on a proposed (TO APPLY) item means make the edits, \
@@ -59988,7 +60681,8 @@ fn record_own_guard_target<R: tauri::Runtime>(app: &AppHandle<R>) {
     // issue-448: nothing goes into a folder that isn't a project folder
     // (#353's home rule, generalized). A home that already had a resources/
     // folder got this file at startup and again from the throughput ticker.
-    if !project_folder().is_ok() {
+    // issue-469-retire-resources: nor under a held start.
+    if !project_writable() {
         return;
     }
     let Some(root) = project_root(Some(app)) else {
@@ -60802,14 +61496,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         "strayHomeScaffold": stray_home_scaffold,
         // issue-448: whether the launch folder is a project folder (a git
         // repo's root); anything else drives the pane's banner.
-        "projectFolder": {
-            "kind": project_folder().kind(),
-            "root": determine_project_root().to_string_lossy(),
-            "toplevel": match project_folder() {
-                ProjectFolder::Subfolder(top) => Some(top.to_string_lossy().to_string()),
-                _ => None,
-            },
-        },
+        "projectFolder": project_folder_status(root.as_deref()),
         // issue-445: ancestor CLAUDE.md files still carrying a legacy
         // xmlui-desktop block (Setup names them; this shows them at startup).
         "legacyAncestorImports": root
@@ -61060,6 +61747,30 @@ fn project_folder() -> &'static ProjectFolder {
     })
 }
 
+// /__enhance/status `projectFolder`. issue-469-retire-resources: a project
+// folder whose start was held reads as kind "state-held", with the obstacle,
+// state_dir_retry's verdict and any Bram-owned tracked files beside it.
+fn project_folder_status(root: Option<&Path>) -> serde_json::Value {
+    let folder = project_folder();
+    let mut v = serde_json::json!({
+        "kind": folder.kind(),
+        "root": determine_project_root().to_string_lossy(),
+        "toplevel": match folder {
+            ProjectFolder::Subfolder(top) => Some(top.to_string_lossy().to_string()),
+            _ => None,
+        },
+    });
+    if let (true, Some(obstacle)) = (folder.is_ok(), state_hold()) {
+        v["kind"] = "state-held".into();
+        if let serde_json::Value::Object(extra) = state_hold_status(root, obstacle) {
+            for (k, val) in extra {
+                v[k] = val;
+            }
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 mod project_folder_tests {
     use super::{project_folder_verdict, ProjectFolder};
@@ -61150,7 +61861,10 @@ fn stray_home_scaffold_marker(home: &Path, root: &Path) -> Option<PathBuf> {
     }
     // Not resource_relative_path: `~/.bram/` always exists (the guard link
     // lives there), so the resolver would never look at the `~/resources/`
-    // scaffold this check exists to find. Either name's marker counts.
+    // scaffold this check exists to find. Either name's marker counts. Since
+    // issue-469-retire-resources the guard reads neither at the home folder,
+    // so a marker here captures nothing; it is named so the user can delete
+    // a leftover, and the old name is read for that alone.
     [BRAM_STATE_DIR_LEGACY, BRAM_STATE_DIR_NEW]
         .iter()
         .map(|d| home.join(d).join(WORKLIST_AUTH_REL))
@@ -61319,6 +62033,16 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             ));
         }
         ProjectFolder::Ok | ProjectFolder::Home => {}
+    }
+    // issue-469-retire-resources: Setup writes into the state folder, and a
+    // held start has none it may use.
+    if let Some(obstacle) = state_hold() {
+        return Err(format!(
+            "Setup refused: Bram's files in {} are still in resources/ and couldn't be moved \
+             to .bram/ ({}). The banner at the top of the pane says what to do (issue #469).",
+            proj.display(),
+            obstacle
+        ));
     }
     if let Some(home) = home_dir() {
         if path_is_home_dir(&proj, &home) {
@@ -63740,28 +64464,81 @@ fn feedback_history_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf
     project_resource_path(app, "feedback-history")
 }
 
-// Bram's per-project state folder (judell/bram#469). The one place the host
-// names it: `.bram/` when that directory exists at the project root, else
-// the legacy `resources/`. Computed per root and per call, not cached, so a
-// nested instance can get a different answer from its parent and a folder
-// created mid-run is picked up. Every other site reaches the folder through
+// Bram's per-project state folder (judell/bram#469): `.bram/`. The one place
+// the host names it. Computed per root and per call, not cached, so a nested
+// instance can get a different answer from its parent and a folder created
+// mid-run is picked up. Every other site reaches the folder through
 // bram_state_dir / resource_relative_path / project_resource_path, or, for
 // repo-relative path strings, bram_state_rel / bram_state_rel_strip.
 // `state_dir_literals_go_through_the_resolver` keeps it that way.
 const BRAM_STATE_DIR_NEW: &str = ".bram";
+// The pre-0.8.4 name. issue-469-retire-resources step 2: nothing reads state
+// from it except the mover and its plan (migrate_state_dir*,
+// state_dir_plan_core, state_migrate_eligibility*, write_state_move_decision,
+// state_dir_retry), the held start (state_hold*), and the two read-only
+// answers bram_state_dir_name_held gives below.
+// `state_dir_legacy_name_stays_in_the_mover` keeps it that way.
 const BRAM_STATE_DIR_LEGACY: &str = "resources";
 
-// The guard-routing record (guard.rs's GUARD_TARGET_REL, which still spells
-// the legacy folder), relative to the state folder.
+// The guard-routing record, relative to the state folder.
 const GUARD_TARGET_STATE_REL: &str = ".bram-guard-target";
 
-// `~/.bram` is the machine folder (it holds the bram-guard link), never a
-// project's state folder, so a root at the home directory resolves the
-// legacy name (the guard's guard_policy::state_dir rule, the same answer).
 fn bram_state_dir_name(root: &Path) -> &'static str {
-    if root.join(BRAM_STATE_DIR_NEW).is_dir()
+    bram_state_dir_name_held(root, state_write_obstacle().is_some())
+}
+
+// `.bram` is the answer, with two read-only exceptions, both places Bram
+// writes nothing:
+//
+// - A launch that may not write state (state_write_obstacle: a held start,
+//   issue-469-retire-resources step 1, or an issue-448 refusal) whose `.bram/`
+//   isn't Bram's yet. A held board is still in `resources/`, so the pane
+//   reads it from there to show what's held. Under a hold, writes are refused
+//   (held_write_refusal for the loopback routes, held_command_refusal for the
+//   pane's commands); one that slipped past, or a refused launch's write,
+//   lands in `resources/`, which the mover moves. Neither makes a `.bram/`:
+//   under a hold that would strand the board (the mover never moves into an
+//   existing `.bram/`), and anywhere it would have no marker, so the next
+//   launch would read it as another tool's folder.
+// - The home folder, where `~/.bram` is the machine folder (it holds the
+//   bram-guard link), never a project's state. issue-448 refuses a launch
+//   there, so the first case covers its writes too.
+fn bram_state_dir_name_held(root: &Path, held: bool) -> &'static str {
+    let home = home_dir().is_some_and(|home| path_is_home_dir(root, &home));
+    if home || (held && !is_bram_state_dir(root)) {
+        BRAM_STATE_DIR_LEGACY
+    } else {
+        BRAM_STATE_DIR_NEW
+    }
+}
+
+// Is `<root>/.bram` Bram's? Every folder Bram makes carries `.migrated-from`
+// (the mover) or a `.gitignore` of exactly `*` (ensure_new_state_dir, the
+// demo hydrator). One rule shared with the guard (guard_policy).
+fn is_bram_state_dir(root: &Path) -> bool {
+    guard_policy::is_bram_state_dir(root)
+}
+
+// A `.bram/` exists at the root, is not the home machine folder, and is not
+// Bram's: something else's folder that Bram must neither adopt nor write into.
+fn foreign_dot_bram(root: &Path) -> bool {
+    root.join(BRAM_STATE_DIR_NEW).is_dir()
         && !home_dir().is_some_and(|home| path_is_home_dir(root, &home))
-    {
+        && !is_bram_state_dir(root)
+}
+
+// Bram's `.bram/` is on disk at `root` (and `root` isn't the home folder).
+// The test for "has this project's folder moved / been made yet", which the
+// settings split asks; the resolver's answer is `.bram` either way.
+fn bram_state_dir_exists(root: &Path) -> bool {
+    !home_dir().is_some_and(|home| path_is_home_dir(root, &home)) && is_bram_state_dir(root)
+}
+
+// For the mover, its plan and the hold only: where Bram's state is on disk
+// right now, `.bram` once Bram's `.bram/` exists, else the pre-0.8.4 name.
+// Everything else uses bram_state_dir_name.
+fn state_dir_on_disk_name(root: &Path) -> &'static str {
+    if bram_state_dir_exists(root) {
         BRAM_STATE_DIR_NEW
     } else {
         BRAM_STATE_DIR_LEGACY
@@ -63900,6 +64677,7 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned(".bram-message-draft.json", File),
         owned(".inflight-claim.json", File),
         owned(".delegated-bindings.json", File),
+        owned(".subagent-starts.json", File),
         owned(".claim-intervals.json", File),
         owned(".pty-intent.jsonl", File),
         owned(".worklist-authorization.json", File),
@@ -64029,42 +64807,49 @@ fn state_dir_entry_for(name: &str) -> Option<&'static OwnedEntry> {
 // ignores it (same-turn resolve -> commit). An unreadable board keeps the
 // record live. The fourth value is true when a fresh record was set aside.
 fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<String>, bool) {
-    let claim_ids: Vec<String> =
-        std::fs::read_to_string(resource_relative_path(root, INFLIGHT_CLAIM_REL))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| {
-                v.get("ids").and_then(|ids| ids.as_array()).map(|arr| {
-                    arr.iter()
-                        .filter_map(|id| id.as_str().map(String::from))
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
-    let fresh_auth = std::fs::read_to_string(resource_relative_path(root, WORKLIST_AUTH_REL))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .filter(|v| {
-            let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("none");
-            let issued = v.get("issuedAtMs").and_then(|i| i.as_i64()).unwrap_or(0);
-            kind != "none"
-                && issued > 0
-                && worklist_auth_freshness_ok(v, now_ms, WorklistAuthUse::Reconcile).is_ok()
-        });
+    let claim_ids: Vec<String> = std::fs::read_to_string(
+        root.join(state_dir_on_disk_name(root))
+            .join(INFLIGHT_CLAIM_REL),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .and_then(|v| {
+        v.get("ids").and_then(|ids| ids.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|id| id.as_str().map(String::from))
+                .collect()
+        })
+    })
+    .unwrap_or_default();
+    let fresh_auth = std::fs::read_to_string(
+        root.join(state_dir_on_disk_name(root))
+            .join(WORKLIST_AUTH_REL),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .filter(|v| {
+        let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("none");
+        let issued = v.get("issuedAtMs").and_then(|i| i.as_i64()).unwrap_or(0);
+        kind != "none"
+            && issued > 0
+            && worklist_auth_freshness_ok(v, now_ms, WorklistAuthUse::Reconcile).is_ok()
+    });
     let mut stale_authorization = false;
     let auth_kind = fresh_auth.and_then(|v| {
-        let board_ids: Option<std::collections::HashSet<String>> =
-            std::fs::read_to_string(resource_relative_path(root, "worklist.json"))
-                .ok()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .and_then(|w| {
-                    w.get("items").and_then(|i| i.as_array()).map(|arr| {
-                        arr.iter()
-                            .filter_map(|it| it.get("id").and_then(|id| id.as_str()))
-                            .map(String::from)
-                            .collect()
-                    })
-                });
+        let board_ids: Option<std::collections::HashSet<String>> = std::fs::read_to_string(
+            root.join(state_dir_on_disk_name(root))
+                .join("worklist.json"),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|w| {
+            w.get("items").and_then(|i| i.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|it| it.get("id").and_then(|id| id.as_str()))
+                    .map(String::from)
+                    .collect()
+            })
+        });
         let on_board = match &board_ids {
             None => true,
             Some(board) => v
@@ -64152,8 +64937,8 @@ struct StateDirPlan {
 }
 
 fn state_dir_plan_core(root: &Path, now_ms: i64) -> StateDirPlan {
-    let state_name = bram_state_dir_name(root);
-    let state_dir = bram_state_dir(root);
+    let state_name = state_dir_on_disk_name(root);
+    let state_dir = root.join(state_name);
     let mut would_move = Vec::new();
     let mut foreign = Vec::new();
     if let Ok(read) = std::fs::read_dir(&state_dir) {
@@ -64333,7 +65118,7 @@ fn root_settings_signature(root: &Path) -> Option<String> {
 // locally on purpose) and unparseable files stay. Returns the trace line, or
 // None when there is no root file or the folder hasn't moved.
 fn fold_untracked_root_settings(root: &Path) -> Option<String> {
-    if bram_state_dir_name(root) != BRAM_STATE_DIR_NEW {
+    if !bram_state_dir_exists(root) {
         return None;
     }
     let root_file = root.join(".bram.json");
@@ -64423,7 +65208,7 @@ fn fold_untracked_root_settings(root: &Path) -> Option<String> {
 // Called at startup after the trace log opens. Returns the trace line, and
 // queues the note only for a state of the file it hasn't asked about yet.
 fn state_settings_note<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> String {
-    if bram_state_dir_name(root) != BRAM_STATE_DIR_NEW {
+    if !bram_state_dir_exists(root) {
         return "op=settings-note skipped reason=not-moved".to_string();
     }
     let Some(sig) = root_settings_signature(root) else {
@@ -64466,6 +65251,9 @@ fn state_dir_plan(root: &Path) -> serde_json::Value {
     serde_json::json!({
         "stateDir": p.state_name,
         "stateDirExists": p.state_dir_exists,
+        // judell/bram#469: a `.bram/` that isn't Bram's is in the way; Status
+        // says so and Bram keeps using resources/.
+        "foreignDotBram": foreign_dot_bram(root),
         "wouldMove": would_move,
         "foreign": foreign,
         "tracked": {
@@ -64490,7 +65278,449 @@ fn state_dir_plan(root: &Path) -> serde_json::Value {
         // describes the new folder; Status shows what happened instead.
         "migrated": state_dir_migrated(root, p.state_name),
         "leftBehind": state_dir_left_behind(root, p.state_name),
+        // issue-469-leftover-folder-reported: what the startup move did this
+        // launch (null for the CLI), and whether a relaunch could finish it.
+        "startupMove": STATE_MIGRATE_STARTUP.get().cloned(),
+        "retry": state_dir_retry(root, unix_now_ms(), startup_rollback_failed()),
+        // issue-469-retire-resources: this launch was held; the pane's
+        // state-held banner owns the question, so the mixed-folder banner
+        // (Move / Not now) stays hidden.
+        "stateHold": state_hold(),
     })
+}
+
+// The startup mover's outcome as data, recorded once at launch (the mover
+// runs before the trace opens, so the pane can't read it from there).
+static STATE_MIGRATE_STARTUP: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+// What state_dir_retry needs from that outcome, typed: a selective move at
+// startup that couldn't put the old folder back.
+static STATE_MIGRATE_STARTUP_ROLLBACK_FAILED: std::sync::OnceLock<bool> =
+    std::sync::OnceLock::new();
+
+fn startup_rollback_failed() -> bool {
+    STATE_MIGRATE_STARTUP_ROLLBACK_FAILED
+        .get()
+        .copied()
+        .unwrap_or(false)
+}
+
+// issue-469-retire-resources, step 1: the held start. When the startup move
+// didn't happen and Bram's state is still in `resources/`, this launch does
+// not run on the old folder: a third refusal beside issue-448's, so it writes
+// no port file, no trace and no `.bram/`, starts no agent and runs no Setup
+// (project_writable). The terminal still opens a shell. Set once, right after
+// the mover; Some(obstacle) is a hold. Unset (before the mover, or the CLI)
+// reads as no hold, which is what every pre-mover caller saw before.
+static STATE_HOLD: std::sync::OnceLock<Option<StateHoldObstacle>> = std::sync::OnceLock::new();
+
+fn state_hold() -> Option<StateHoldObstacle> {
+    STATE_HOLD.get().copied().flatten()
+}
+
+// Why a start is held (and why state_dir_retry can't move the folder): the
+// codes the pane's banner (window.__bramStateHeld) and Status key on. They
+// serialize as these kebab-case strings. `Other` carries a mover reason this
+// list doesn't name yet (the mover's reasons are `&'static str`), so a new
+// one still reaches the pane by its own name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateHoldObstacle {
+    Blocked,
+    TrackedUnknown,
+    TrackedBramFiles,
+    ForeignDotBram,
+    Mixed,
+    LiveClaim,
+    RollbackFailed,
+    StagingLeft,
+    IgnoreUnreadable,
+    IgnoreWriteFailed,
+    Other(&'static str),
+}
+
+impl StateHoldObstacle {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::TrackedUnknown => "tracked-unknown",
+            Self::TrackedBramFiles => "tracked-bram-files",
+            Self::ForeignDotBram => "foreign-dot-bram",
+            Self::Mixed => "mixed",
+            Self::LiveClaim => "live-claim",
+            Self::RollbackFailed => "rollback-failed",
+            Self::StagingLeft => "staging-left",
+            Self::IgnoreUnreadable => "ignore-unreadable",
+            Self::IgnoreWriteFailed => "ignore-write-failed",
+            Self::Other(code) => code,
+        }
+    }
+
+    // A mover or eligibility reason that is already an obstacle code.
+    fn from_code(code: &'static str) -> Self {
+        match code {
+            "blocked" => Self::Blocked,
+            "tracked-unknown" => Self::TrackedUnknown,
+            "tracked-bram-files" => Self::TrackedBramFiles,
+            "foreign-dot-bram" => Self::ForeignDotBram,
+            "mixed" => Self::Mixed,
+            "live-claim" => Self::LiveClaim,
+            "rollback-failed" => Self::RollbackFailed,
+            "staging-left" => Self::StagingLeft,
+            "ignore-unreadable" => Self::IgnoreUnreadable,
+            "ignore-write-failed" => Self::IgnoreWriteFailed,
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl std::fmt::Display for StateHoldObstacle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for StateHoldObstacle {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+// The startup writes' gate: a project folder (issue-448) with no hold.
+fn project_writable() -> bool {
+    project_folder().is_ok() && state_hold().is_none()
+}
+
+// What the hold decision needs from disk, gathered once at startup.
+#[derive(Clone, Copy, Debug, Default)]
+struct StateHoldFacts {
+    project_ok: bool,
+    // `resources/` holds a Bram entry other than seeded content (the test
+    // ensure_new_state_dir uses) and other than `.gitignore`, which a
+    // project's own asset folder often carries.
+    resources_holds_bram_state: bool,
+    // A tracked path under `resources/` falls under a Bram inventory entry.
+    tracked_owned: bool,
+    // `.bram-moving/` (a selective move's staging folder) is on disk.
+    staging_left: bool,
+}
+
+fn resources_holds_bram_state(root: &Path) -> bool {
+    std::fs::read_dir(root.join(BRAM_STATE_DIR_LEGACY)).is_ok_and(|read| {
+        read.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name != ".gitignore"
+                && matches!(
+                    state_dir_entry_for(&name),
+                    Some(entry) if entry.class != OwnedClass::SeededContent
+                )
+        })
+    })
+}
+
+// Tracked paths under the old folder that Bram owns: what the user must
+// `git rm --cached` before the move can run. Empty when git can't say.
+fn state_dir_tracked_owned(root: &Path) -> Vec<String> {
+    if state_dir_on_disk_name(root) != BRAM_STATE_DIR_LEGACY {
+        return Vec::new();
+    }
+    let plan = state_dir_plan_core(root, unix_now_ms());
+    plan.tracked
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| state_dir_tracked_is_owned(t, plan.state_name))
+        .collect()
+}
+
+fn state_hold_facts(root: &Path) -> StateHoldFacts {
+    let resources_holds_bram_state = resources_holds_bram_state(root);
+    StateHoldFacts {
+        project_ok: project_folder().is_ok(),
+        resources_holds_bram_state,
+        tracked_owned: resources_holds_bram_state && !state_dir_tracked_owned(root).is_empty(),
+        staging_left: root.join(STATE_MOVE_STAGING).exists(),
+    }
+}
+
+// A mover reason (Skipped, Abandoned or a selective failure) as the hold's
+// obstacle code. None: nothing to hold for.
+fn state_hold_reason(reason: &'static str, f: &StateHoldFacts) -> Option<StateHoldObstacle> {
+    match reason {
+        "already-moved" | "no-old-folder" | "not-repo" => None,
+        "tracked" | "mixed" | "declined" | "tracked-owned" => Some(if f.tracked_owned {
+            StateHoldObstacle::TrackedBramFiles
+        } else {
+            StateHoldObstacle::Mixed
+        }),
+        "staging-exists" => Some(StateHoldObstacle::StagingLeft),
+        // foreign-dot-bram, tracked-unknown, live-claim, blocked,
+        // ignore-unreadable, ignore-write-failed, and any reason added later.
+        other => Some(StateHoldObstacle::from_code(other)),
+    }
+}
+
+// The hold decision, pure. Obstacle codes: blocked, tracked-unknown,
+// tracked-bram-files, foreign-dot-bram, mixed (unanswered or "not-now":
+// "not-now" no longer suppresses anything), live-claim (only reached when
+// another Bram is live here: call (c)), rollback-failed, staging-left, and the
+// mover's own ignore-unreadable / ignore-write-failed.
+//
+// A foreign `.bram/` holds even when `resources/` has no Bram state yet:
+// otherwise a first launch would run on `resources/`, create state there,
+// and the next launch would hold.
+fn state_hold_obstacle(
+    outcome: &StateMigrateOutcome,
+    f: &StateHoldFacts,
+) -> Option<StateHoldObstacle> {
+    if !f.project_ok || state_migrate_moved(outcome) {
+        return None;
+    }
+    match outcome {
+        StateMigrateOutcome::Skipped("already-moved" | "not-repo") => return None,
+        StateMigrateOutcome::Skipped("foreign-dot-bram") => {
+            return Some(StateHoldObstacle::ForeignDotBram)
+        }
+        StateMigrateOutcome::SelectiveFailed {
+            rolled_back: false, ..
+        } => return Some(StateHoldObstacle::RollbackFailed),
+        _ => {}
+    }
+    if f.staging_left {
+        return Some(StateHoldObstacle::StagingLeft);
+    }
+    if !f.resources_holds_bram_state {
+        return None;
+    }
+    match outcome {
+        StateMigrateOutcome::Skipped(reason)
+        | StateMigrateOutcome::Abandoned { reason, .. }
+        | StateMigrateOutcome::SelectiveFailed { reason, .. } => state_hold_reason(reason, f),
+        StateMigrateOutcome::Blocked { .. } => Some(StateHoldObstacle::Blocked),
+        StateMigrateOutcome::Moved { .. } | StateMigrateOutcome::MovedSelective { .. } => None,
+    }
+}
+
+// The hold's record. The trace lives in the state folder, so it can't be
+// used: stderr, plus one line per held launch in `<git-dir>/bram/state-hold.log`.
+fn record_state_hold<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    obstacle: StateHoldObstacle,
+    outcome: &StateMigrateOutcome,
+) {
+    let line = format!(
+        "{} op=held root={} obstacle={} outcome={} reason={}",
+        format_iso_utc(unix_now_ms()),
+        root.display(),
+        obstacle,
+        outcome.kind(),
+        outcome.reason().unwrap_or("none"),
+    );
+    eprintln!("[state-hold] {}", line);
+    let Some(dir) = git_dir_path(app).map(|g| g.join("bram")) else {
+        eprintln!("[state-hold] op=log-skipped reason=no-git-dir");
+        return;
+    };
+    let written = std::fs::create_dir_all(&dir).and_then(|()| {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("state-hold.log"))
+            .and_then(|mut f| writeln!(f, "{}", line))
+    });
+    if let Err(e) = written {
+        eprintln!("[state-hold] op=log-failed error={}", e);
+    }
+}
+
+// /__enhance/status `projectFolder` additions for a held start: the obstacle,
+// what state_dir_retry says, and the Bram-owned tracked files to untrack.
+fn state_hold_status(root: Option<&Path>, obstacle: StateHoldObstacle) -> serde_json::Value {
+    let Some(root) = root else {
+        return serde_json::json!({ "obstacle": obstacle });
+    };
+    serde_json::json!({
+        "obstacle": obstacle,
+        "retry": state_dir_retry(root, unix_now_ms(), startup_rollback_failed()),
+        "trackedFiles": if obstacle == StateHoldObstacle::TrackedBramFiles {
+            state_dir_tracked_owned(root)
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+// Call (c): at startup a claim file is leftover state, not live work, unless
+// another Bram is live on this project. Liveness is the port publisher's own
+// test (bram_port_serves_project on the recorded port). An uncertain probe
+// counts as live: a hold the user can retry beats moving a folder under a
+// running Bram.
+//
+// migrate-relaunch: relaunch_self passes the parent's port in
+// RELAUNCH_PARENT_PORT_ENV, and the parent exits ~400 ms after the spawn, so
+// the child's mover can run while the parent still answers /__app-info. When
+// the recorded owner is that port, the child waits for it to go away (up to
+// `attempts` probes `pause` apart) before calling it live. A port still live
+// after that is a real owner (the env var outlives the relaunch in the
+// child's environment, and a later launch may reuse the port).
+const RELAUNCH_PARENT_PORT_ENV: &str = "BRAM_RELAUNCH_PARENT_PORT";
+
+fn startup_live_owner_with(
+    recorded: Option<u16>,
+    relaunch_parent: Option<u16>,
+    probe: &mut dyn FnMut(u16) -> Result<bool, String>,
+    attempts: u32,
+    pause: std::time::Duration,
+) -> (bool, u32) {
+    let Some(port) = recorded else {
+        return (false, 0);
+    };
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        let live = probe(port).unwrap_or(true);
+        if !live {
+            return (false, tried);
+        }
+        if relaunch_parent != Some(port) || tried >= attempts {
+            return (true, tried);
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+// The port recorded in the state folder as it is on disk now: before the
+// move that's resources/, where an older or held Bram on this project wrote
+// it. resource_relative_path would name .bram/, which doesn't exist yet, so
+// the owner check never probed (issue-469-owner-check-reads-old-port).
+fn startup_recorded_port(root: &Path) -> Option<u16> {
+    recorded_bram_port_at(&root.join(state_dir_on_disk_name(root)).join(".bram-port"))
+}
+
+// (live, probes, whether the recorded owner was the relaunching parent).
+fn startup_live_owner(root: &Path) -> (bool, u32, bool) {
+    let parent = std::env::var(RELAUNCH_PARENT_PORT_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok());
+    let recorded = startup_recorded_port(root);
+    let (live, probes) = startup_live_owner_with(
+        recorded,
+        parent,
+        &mut |port| bram_port_serves_project(port, root),
+        30,
+        std::time::Duration::from_millis(100),
+    );
+    (live, probes, recorded.is_some() && recorded == parent)
+}
+
+fn state_migrate_outcome_json(outcome: &StateMigrateOutcome, at_ms: i64) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "outcome": null, "reason": null, "osError": null, "attempts": null,
+        "restored": null, "rolledBack": null, "entry": null, "moved": null,
+        "entries": null, "atMs": at_ms,
+    });
+    match outcome {
+        StateMigrateOutcome::Skipped(reason) => {
+            v["outcome"] = "skipped".into();
+            v["reason"] = (*reason).into();
+        }
+        StateMigrateOutcome::Moved { entries, .. } => {
+            v["outcome"] = "moved".into();
+            v["entries"] = (*entries).into();
+        }
+        StateMigrateOutcome::Blocked {
+            os_error,
+            attempts,
+            restored,
+        } => {
+            v["outcome"] = "blocked".into();
+            v["osError"] = (*os_error).into();
+            v["attempts"] = (*attempts).into();
+            v["restored"] = (*restored).into();
+        }
+        StateMigrateOutcome::Abandoned {
+            reason,
+            attempts,
+            restored,
+        } => {
+            v["outcome"] = "abandoned".into();
+            v["reason"] = (*reason).into();
+            v["attempts"] = (*attempts).into();
+            v["restored"] = (*restored).into();
+        }
+        StateMigrateOutcome::MovedSelective { entries, .. } => {
+            v["outcome"] = "moved-selective".into();
+            v["entries"] = (*entries).into();
+        }
+        StateMigrateOutcome::SelectiveFailed {
+            reason,
+            os_error,
+            entry,
+            moved,
+            rolled_back,
+        } => {
+            v["outcome"] = "selective-failed".into();
+            v["reason"] = (*reason).into();
+            v["osError"] = (*os_error).into();
+            v["entry"] = entry.clone().into();
+            v["moved"] = (*moved).into();
+            v["rolledBack"] = (*rolled_back).into();
+        }
+    }
+    v
+}
+
+// Is Bram's state still in `resources/`, and could a relaunch move it?
+// Read-only: never clears a claim, removes staging or touches tracked files.
+// `obstacle` names why not when it can't. `needsChoice`: the move needs the
+// user's "move" answer written first (foreign entries stay behind).
+// state_dir_retry's verdict. Serialized into /__state-dir/plan's `retry` and
+// /__enhance/status's `projectFolder.retry`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateDirRetry {
+    leftover: bool,
+    offer: bool,
+    needs_choice: bool,
+    obstacle: Option<StateHoldObstacle>,
+}
+
+fn state_dir_retry(root: &Path, now_ms: i64, startup_rollback_failed: bool) -> StateDirRetry {
+    let none = StateDirRetry::default();
+    if state_dir_on_disk_name(root) != BRAM_STATE_DIR_LEGACY
+        || !root.join(BRAM_STATE_DIR_LEGACY).is_dir()
+    {
+        return none;
+    }
+    let plan = state_dir_plan_core(root, now_ms);
+    if plan.would_move.is_empty() {
+        return none;
+    }
+    let verdict =
+        |offer: bool, needs_choice: bool, obstacle: Option<StateHoldObstacle>| StateDirRetry {
+            leftover: true,
+            offer,
+            needs_choice,
+            obstacle,
+        };
+    if startup_rollback_failed {
+        return verdict(false, false, Some(StateHoldObstacle::RollbackFailed));
+    }
+    if root.join(STATE_MOVE_STAGING).exists() {
+        return verdict(false, false, Some(StateHoldObstacle::StagingLeft));
+    }
+    match state_migrate_eligibility(root, now_ms) {
+        Ok(_) => verdict(true, false, None),
+        // The selective path (the user's choice) refuses Bram-owned tracked
+        // files, unknown git status and live claims; it takes the rest.
+        Err("mixed" | "tracked") => match state_migrate_selective_check(root, now_ms) {
+            Ok(_) => verdict(true, true, None),
+            Err("tracked-owned") => {
+                verdict(false, false, Some(StateHoldObstacle::TrackedBramFiles))
+            }
+            Err(other) => verdict(false, false, Some(StateHoldObstacle::from_code(other))),
+        },
+        Err(other) => verdict(false, false, Some(StateHoldObstacle::from_code(other))),
+    }
 }
 
 // `.bram/.migrated-from` is "<old path> <ISO time>[ <how>]", how being
@@ -64617,13 +65847,109 @@ fn handle_state_move_decision(
             b"{\"error\":\"no old state folder to move\"}".to_vec(),
         );
     }
-    let rec = serde_json::json!({ "choice": choice, "atMs": now_ms }).to_string();
-    match std::fs::write(root.join(BRAM_STATE_DIR_LEGACY).join(STATE_MOVE_REL), &rec) {
-        Ok(()) => (200, JSON, rec.into_bytes()),
+    match write_state_move_decision(root, &choice, now_ms) {
+        Ok(rec) => (200, JSON, rec.into_bytes()),
         Err(e) => (
             500,
             JSON,
-            serde_json::json!({ "error": e.to_string() })
+            serde_json::json!({ "error": e }).to_string().into_bytes(),
+        ),
+    }
+}
+
+// Records the user's answer in the old folder; returns the record written.
+fn write_state_move_decision(root: &Path, choice: &str, now_ms: i64) -> Result<String, String> {
+    let rec = serde_json::json!({ "choice": choice, "atMs": now_ms }).to_string();
+    std::fs::write(root.join(BRAM_STATE_DIR_LEGACY).join(STATE_MOVE_REL), &rec)
+        .map(|()| rec)
+        .map_err(|e| e.to_string())
+}
+
+// POST /__state-dir/migrate-relaunch: Status's "Migrate and relaunch". Only
+// when state_dir_retry offers it; writes the "move" answer first when the
+// folder is mixed, and never relaunches if that write fails. Ends this
+// process (the new one's startup mover does the move).
+//
+// issue-469-retire-resources: under a held start it is also the banner's
+// Retry, and relaunches without an offer. The obstacle may be gone by then
+// (a closed file, an untracked path, a renamed folder, another Bram quit),
+// and the runtime check can't say so: it counts any claim file as live,
+// while the next startup weighs it by call (c). A relaunch that still meets
+// the obstacle holds again, with a fresh state-hold.log line.
+fn handle_state_migrate_relaunch<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    let now = unix_now_ms();
+    let retry = state_dir_retry(root, now, startup_rollback_failed());
+    let obstacle = retry.obstacle.map_or("none", StateHoldObstacle::as_str);
+    let needs_choice = retry.needs_choice;
+    let held = state_hold();
+    let trace = |status: u16| {
+        let line = format!(
+            "op=migrate-relaunch needs_choice={} status={} obstacle={} held={}",
+            needs_choice,
+            status,
+            obstacle,
+            held.map_or("none", StateHoldObstacle::as_str)
+        );
+        // A held start has no trace file: stderr instead.
+        if held.is_some() {
+            eprintln!("[state-dir] {}", line);
+        }
+        append_bram_trace_line(app, "state-dir", &line)
+    };
+    let offered = retry.offer;
+    if !offered && held.is_none() {
+        trace(409);
+        return (
+            409,
+            JSON,
+            serde_json::json!({ "ok": false, "obstacle": retry.obstacle })
+                .to_string()
+                .into_bytes(),
+        );
+    }
+    // A mixed hold's button is "Move Bram's files": record the answer even
+    // when the runtime check withholds the offer (a leftover claim reads as
+    // live here; the next startup weighs it by call (c)).
+    let record_move = (offered && needs_choice) || held == Some(StateHoldObstacle::Mixed);
+    if record_move {
+        if let Err(e) = write_state_move_decision(root, "move", now) {
+            trace(500);
+            return (
+                500,
+                JSON,
+                serde_json::json!({ "ok": false, "error": e })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    }
+    let target = std::env::current_exe().ok().filter(|p| p.exists());
+    let Some(target) = target else {
+        trace(409);
+        return (
+            409,
+            JSON,
+            br#"{"ok":false,"error":"no relaunch target"}"#.to_vec(),
+        );
+    };
+    // Traced before relaunching: the process exits shortly after the spawn.
+    trace(200);
+    match relaunch_self(app, &target) {
+        Ok(_) => (
+            200,
+            JSON,
+            serde_json::json!({ "ok": true, "relaunching": true, "choiceRecorded": record_move })
+                .to_string()
+                .into_bytes(),
+        ),
+        Err(e) => (
+            500,
+            JSON,
+            serde_json::json!({ "ok": false, "error": e })
                 .to_string()
                 .into_bytes(),
         ),
@@ -64673,6 +65999,29 @@ enum StateMigrateOutcome {
     Skipped(&'static str),
 }
 
+impl StateMigrateOutcome {
+    // The `outcome` code state_migrate_outcome_json writes.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Skipped(_) => "skipped",
+            Self::Moved { .. } => "moved",
+            Self::Blocked { .. } => "blocked",
+            Self::Abandoned { .. } => "abandoned",
+            Self::MovedSelective { .. } => "moved-selective",
+            Self::SelectiveFailed { .. } => "selective-failed",
+        }
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Skipped(reason)
+            | Self::Abandoned { reason, .. }
+            | Self::SelectiveFailed { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 // Why a rename loop stopped: the OS kept refusing, or eligibility changed
 // while it waited.
 enum RenameStop {
@@ -64710,14 +66059,78 @@ const STATE_MIGRATE_ATTEMPTS: u32 = 10;
 const STATE_MIGRATE_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 const STATE_MIGRATED_FROM_REL: &str = ".migrated-from";
 
-fn migrate_state_dir(root: &Path) -> StateMigrateOutcome {
-    migrate_state_dir_with(
+// A brand-new project starts in `.bram/`, not `resources/`. With neither
+// folder present the mover skips, and the resolver's "`.bram/` if it exists,
+// else `resources/`" rule would make the first state write create `resources/`
+// (and `/__state-dir/plan` would then offer to migrate it). So when the mover
+// had nothing to move, create `.bram/` here, `.gitignore` = `*` first as the
+// mover does; every reader (host, guard, plugin, scripts) then resolves it
+// under the unchanged rule. Skipped for the home directory (`~/.bram` is the
+// machine folder), when `.bram/` already exists, and when `resources/` holds
+// any Bram-owned entry (state_dir_plan_core's would_move: the mover's case).
+// Returns the trace reason when it created the folder.
+fn ensure_new_state_dir(root: &Path) -> Option<&'static str> {
+    ensure_new_state_dir_with_home(root, home_dir().as_deref())
+}
+
+fn ensure_new_state_dir_with_home(root: &Path, home: Option<&Path>) -> Option<&'static str> {
+    if home.is_some_and(|h| path_is_home_dir(root, h)) {
+        return None;
+    }
+    let new = root.join(BRAM_STATE_DIR_NEW);
+    // Bram's own, or a foreign one it must not touch (the mover traces why).
+    if new.exists() {
+        return None;
+    }
+    let old = root.join(BRAM_STATE_DIR_LEGACY);
+    let reason = match std::fs::read_dir(&old) {
+        Ok(read) => {
+            let holds_bram_state = read.flatten().any(|e| {
+                matches!(
+                    state_dir_entry_for(&e.file_name().to_string_lossy()),
+                    Some(entry) if entry.class != OwnedClass::SeededContent
+                )
+            });
+            if holds_bram_state {
+                return None;
+            }
+            "resources-not-bram"
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "no-old-folder",
+        // resources/ exists but can't be read: don't guess.
+        Err(_) => return None,
+    };
+    std::fs::create_dir(&new).ok()?;
+    // Without the `*` rule the folder would be stageable: undo and skip.
+    if std::fs::write(new.join(".gitignore"), "*\n").is_err() {
+        let _ = std::fs::remove_dir_all(&new);
+        return None;
+    }
+    Some(reason)
+}
+
+// The startup mover. Call (c): a claim file blocks it only when another
+// Bram is live on this project (startup_live_owner, probed once, and only
+// when a claim is there to weigh).
+// Returns the outcome and, when a claim made the mover ask, the owner check
+// as a trace line (`op=owner-check live=… probes=… relaunch_parent=…`).
+fn migrate_state_dir(root: &Path) -> (StateMigrateOutcome, Option<String>) {
+    let owner = std::cell::OnceCell::new();
+    let outcome = migrate_state_dir_with(
         root,
         unix_now_ms(),
         &mut |from, to| std::fs::rename(from, to),
         STATE_MIGRATE_ATTEMPTS,
         STATE_MIGRATE_PAUSE,
-    )
+        &|| owner.get_or_init(|| startup_live_owner(root)).0,
+    );
+    let line = owner.get().map(|(live, probes, parent)| {
+        format!(
+            "op=owner-check live={} probes={} relaunch_parent={}",
+            live, probes, parent
+        )
+    });
+    (outcome, line)
 }
 
 // Why the mover must not run now, or the plan it would act on. Checked
@@ -64725,8 +66138,23 @@ fn migrate_state_dir(root: &Path) -> StateMigrateOutcome {
 // or agent can create a claim, a foreign entry or tracked content while a
 // blocked rename waits (Codex review, 2026-11-04).
 fn state_migrate_eligibility(root: &Path, now_ms: i64) -> Result<StateDirPlan, &'static str> {
+    state_migrate_eligibility_with(root, now_ms, &|| true)
+}
+
+// `claim_blocks` says whether a live claim on disk is an obstacle: always at
+// runtime (above), only with another live Bram at startup (call (c)).
+fn state_migrate_eligibility_with(
+    root: &Path,
+    now_ms: i64,
+    claim_blocks: &dyn Fn() -> bool,
+) -> Result<StateDirPlan, &'static str> {
     if root.join(BRAM_STATE_DIR_NEW).exists() {
-        return Err("already-moved");
+        // judell/bram#469: only Bram's own `.bram/` means the move is done.
+        return Err(if is_bram_state_dir(root) {
+            "already-moved"
+        } else {
+            "foreign-dot-bram"
+        });
     }
     if !root.join(BRAM_STATE_DIR_LEGACY).is_dir() {
         return Err("no-old-folder");
@@ -64740,7 +66168,7 @@ fn state_migrate_eligibility(root: &Path, now_ms: i64) -> Result<StateDirPlan, &
     if !plan.foreign.is_empty() {
         return Err("mixed");
     }
-    if plan.live_claim {
+    if plan.live_claim && claim_blocks() {
         return Err("live-claim");
     }
     Ok(plan)
@@ -64752,17 +66180,20 @@ fn migrate_state_dir_with(
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
     attempts: u32,
     pause: std::time::Duration,
+    claim_blocks: &dyn Fn() -> bool,
 ) -> StateMigrateOutcome {
     let old = root.join(BRAM_STATE_DIR_LEGACY);
     let new = root.join(BRAM_STATE_DIR_NEW);
-    let plan = match state_migrate_eligibility(root, now_ms) {
+    let plan = match state_migrate_eligibility_with(root, now_ms, claim_blocks) {
         Ok(plan) => plan,
         // Foreign or tracked entries: the user's answer decides.
         Err(reason @ ("tracked" | "mixed")) => {
             let choice =
                 state_move_decision(root).and_then(|d| d["choice"].as_str().map(String::from));
             return match choice.as_deref() {
-                Some("move") => migrate_state_dir_selective(root, now_ms, rename, attempts, pause),
+                Some("move") => {
+                    migrate_state_dir_selective(root, now_ms, rename, attempts, pause, claim_blocks)
+                }
                 Some(_) => StateMigrateOutcome::Skipped("declined"),
                 None => StateMigrateOutcome::Skipped(reason),
             };
@@ -64791,7 +66222,7 @@ fn migrate_state_dir_with(
         Some(bytes) => std::fs::write(&ignore, bytes).is_ok(),
         None => std::fs::remove_file(&ignore).is_ok(),
     };
-    let recheck = || state_migrate_eligibility(root, now_ms).map(|_| ());
+    let recheck = || state_migrate_eligibility_with(root, now_ms, claim_blocks).map(|_| ());
     match state_migrate_rename(rename, &old, &new, attempts, pause, &recheck) {
         Ok(()) => {}
         Err((RenameStop::Blocked(os_error), tried)) => {
@@ -64828,6 +66259,14 @@ fn migrate_state_dir_with(
 // until the staged folder is renamed into place): no unknown or Bram-owned
 // tracked content, no live claim. Checked first and before every retry.
 fn state_migrate_selective_check(root: &Path, now_ms: i64) -> Result<StateDirPlan, &'static str> {
+    state_migrate_selective_check_with(root, now_ms, &|| true)
+}
+
+fn state_migrate_selective_check_with(
+    root: &Path,
+    now_ms: i64,
+    claim_blocks: &dyn Fn() -> bool,
+) -> Result<StateDirPlan, &'static str> {
     let plan = state_dir_plan_core(root, now_ms);
     match &plan.tracked {
         None => Err("tracked-unknown"),
@@ -64837,7 +66276,7 @@ fn state_migrate_selective_check(root: &Path, now_ms: i64) -> Result<StateDirPla
         {
             Err("tracked-owned")
         }
-        _ if plan.live_claim => Err("live-claim"),
+        _ if plan.live_claim && claim_blocks() => Err("live-claim"),
         _ => Ok(plan),
     }
 }
@@ -64859,11 +66298,12 @@ fn migrate_state_dir_selective(
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
     attempts: u32,
     pause: std::time::Duration,
+    claim_blocks: &dyn Fn() -> bool,
 ) -> StateMigrateOutcome {
     let old = root.join(BRAM_STATE_DIR_LEGACY);
     let new = root.join(BRAM_STATE_DIR_NEW);
     let staging = root.join(STATE_MOVE_STAGING);
-    let plan = match state_migrate_selective_check(root, now_ms) {
+    let plan = match state_migrate_selective_check_with(root, now_ms, claim_blocks) {
         Ok(plan) => plan,
         Err(reason) => return StateMigrateOutcome::Skipped(reason),
     };
@@ -64878,7 +66318,7 @@ fn migrate_state_dir_selective(
         let _ = std::fs::remove_dir(&staging);
         return StateMigrateOutcome::Skipped("ignore-write-failed");
     }
-    let recheck = || state_migrate_selective_check(root, now_ms).map(|_| ());
+    let recheck = || state_migrate_selective_check_with(root, now_ms, claim_blocks).map(|_| ());
     let mut moved: Vec<&str> = Vec::new();
     let mut stop = None;
     for (name, _, _) in plan
@@ -70936,9 +72376,19 @@ fn retire_claim_locked(
         return ClaimShrink::Uncovered;
     };
     if !retained.is_empty() {
+        let pending = if via == "turn-end" {
+            format!(" pendingAgents={}", pending_agents_token())
+        } else {
+            String::new()
+        };
         fx.trace(
             "delegated",
-            &format!("op=retain ids={} via={}", ids_json_str(&retained), via),
+            &format!(
+                "op=retain ids={} via={}{}",
+                ids_json_str(&retained),
+                via,
+                pending
+            ),
         );
     }
     let mirror_source = match mode {
@@ -71827,6 +73277,47 @@ mod notification_turn_boundary_tests {
         assert!(claude_turn_is_done(&content, Some(stats.user_ts_ms)));
     }
 
+    fn ended_turn_then_model_command() -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            r#"{"type":"user","timestamp":"2026-11-10T03:09:00.000Z","message":{"role":"user","content":[{"type":"text","text":"do the thing"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-10T03:10:38.000Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#,
+            r#"{"type":"user","isMeta":true,"timestamp":"2026-11-10T03:10:50.797Z","message":{"role":"user","content":"<local-command-caveat>The command below was run directly in Claude Code, not by the model.</local-command-caveat>"}}"#,
+            r#"{"type":"user","timestamp":"2026-11-10T03:10:50.797Z","message":{"role":"user","content":"<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args></command-args>"}}"#,
+            r#"{"type":"user","timestamp":"2026-11-10T03:10:50.797Z","message":{"role":"user","content":"<local-command-stdout>Set model to `Opus 5.5` and saved as your default for new sessions</local-command-stdout>"}}"#,
+        )
+    }
+
+    #[test]
+    fn a_slash_command_after_an_ended_turn_is_not_working() {
+        let content = ended_turn_then_model_command();
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(!stats.is_working, "/model opens no turn");
+        assert_eq!(stats.user_ts_ms, 1_794_280_140_000);
+    }
+
+    #[test]
+    fn a_real_prompt_after_a_slash_command_is_working() {
+        let content = format!(
+            "{}{}\n",
+            ended_turn_then_model_command(),
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.000Z","message":{"role":"user","content":[{"type":"text","text":"next please"}]}}"#
+        );
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(stats.is_working);
+    }
+
+    #[test]
+    fn prose_mentioning_a_command_tag_is_still_a_boundary() {
+        let content = format!(
+            "{}{}\n",
+            ended_turn_then_model_command(),
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.000Z","message":{"role":"user","content":"why does <command-name> show up in the log?"}}"#
+        );
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(stats.is_working);
+    }
+
     #[test]
     fn several_notifications_in_a_row_all_skip() {
         let content = format!(
@@ -72375,6 +73866,49 @@ mod codex_subagent_tests {
     }
 }
 
+// Observe-only: the newest `turn_duration` system record's
+// `pendingBackgroundAgentCount` (Claude's own count of background subagents
+// still running when the turn ended). None when there is no such record or it
+// lacks the field. Only the newest record counts, and only the last few
+// hundred lines are looked at.
+fn claude_pending_background_agents(content: &str) -> Option<u64> {
+    for line in content.lines().rev().take(400) {
+        if !line.contains("\"turn_duration\"") {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if rec.get("type").and_then(|v| v.as_str()) != Some("system")
+            || rec.get("subtype").and_then(|v| v.as_str()) != Some("turn_duration")
+        {
+            continue;
+        }
+        return rec
+            .get("pendingBackgroundAgentCount")
+            .and_then(|v| v.as_u64());
+    }
+    None
+}
+
+// The count for the turn-end clear in flight, -1 when unavailable. Set by the
+// Claude JSONL path just before it clears and reset right after.
+static PENDING_AGENTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+fn set_pending_agents(n: Option<u64>) {
+    PENDING_AGENTS.store(
+        n.map_or(-1, |v| v.min(i64::MAX as u64) as i64),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn pending_agents_token() -> String {
+    match PENDING_AGENTS.load(std::sync::atomic::Ordering::Relaxed) {
+        n if n >= 0 => n.to_string(),
+        _ => "-".to_string(),
+    }
+}
+
 // JSONL-driven turn-end detection (#91 follow-up, broadened by #153).
 // Durable session output is the primary independent completion signal:
 // Claude writes assistant `stop_reason:"end_turn"`; Codex writes
@@ -72898,18 +74432,29 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
     //
     // delegated-work-action-gates: ids a subagent is still bound to survive
     // the clear (retire_claim_locked retains them).
+    //
+    // Observe-only (delegated-continuation-keeps-claim): note the turn's
+    // pendingBackgroundAgentCount for the clear and retain lines below. Only
+    // Claude's JSONL carries it; other providers' clear sites write `-`.
+    set_pending_agents(if provider == JsonlCompletionProvider::Claude {
+        claude_pending_background_agents(&content)
+    } else {
+        None
+    });
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
             "inflight-sentinel",
             &format!(
-                "op=clear-at-turn-end kind={} ids={}",
+                "op=clear-at-turn-end kind={} ids={} pendingAgents={}",
                 inflight_claim_kind(app).as_deref().unwrap_or(""),
-                serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".to_string())
+                serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".to_string()),
+                pending_agents_token()
             ),
         );
     }
     clear_inflight_claim_sentinel(app, &claimed_ids, "turn-end");
+    set_pending_agents(None);
 }
 
 // Startup cleanup. Removes any stale inflight sentinel from a prior
@@ -73108,14 +74653,26 @@ fn rearm_blocked(claim: Option<&InflightClaim>, bound: &[String]) -> bool {
     claim.map_or(false, |c| c.ids.is_empty() || !ids_subset(&c.ids, bound))
 }
 
-// The bound ids at the start of the current main turn (taken when the turn
-// opens). They belong to subagents of an EARLIER turn, so a subagent this
-// turn spawns doesn't inherit them: a chat turn's research subagent must not
-// bind to an item another subagent holds. Ids this turn's own subagents bind
-// are not in it, so parallel subagents of one turn all bind.
-fn turn_start_bound_cell() -> &'static Mutex<Vec<String>> {
-    static CELL: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+// Who held what at the start of the current main turn: (agent, its ids)
+// pairs, taken when the turn opens. They belong to subagents of an EARLIER
+// turn, so a DIFFERENT subagent this turn spawns doesn't inherit them: a chat
+// turn's research subagent must not bind to an item another subagent holds.
+// The SAME agent resumed this turn (SendMessage to a background subagent)
+// does rebind to its own ids: a continuation is the same work. Ids this
+// turn's own subagents bind are not in it, so parallel subagents of one turn
+// all bind.
+type TurnStartBound = Vec<(String, Vec<String>)>;
+
+fn turn_start_bound_cell() -> &'static Mutex<TurnStartBound> {
+    static CELL: OnceLock<Mutex<TurnStartBound>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn turn_start_bound_of(b: &DelegatedBindings) -> TurnStartBound {
+    b.bindings
+        .iter()
+        .map(|(agent, bind)| (agent.clone(), bind.ids.clone()))
+        .collect()
 }
 
 // The main turn opened or closed. Snapshot the bound ids at the open, and
@@ -73124,7 +74681,7 @@ fn delegated_note_turn_edge<R: tauri::Runtime>(app: &AppHandle<R>, opened: bool)
     let bound = delegated_bound_ids_union(app);
     if opened {
         if let Ok(mut g) = turn_start_bound_cell().lock() {
-            *g = bound.clone();
+            *g = turn_start_bound_of(&read_delegated_bindings(app));
         }
     }
     if !bound.is_empty() {
@@ -73132,12 +74689,21 @@ fn delegated_note_turn_edge<R: tauri::Runtime>(app: &AppHandle<R>, opened: bool)
     }
 }
 
-// The claim ids a subagent spawned now inherits: the claim minus ids bound
-// before this turn began.
-fn delegated_inheritable_ids(claim: &[String], turn_start_bound: &[String]) -> Vec<String> {
+// The claim ids `agent` inherits when it starts now: the claim minus ids a
+// DIFFERENT agent held when this turn began. Ids the same agent held then are
+// its own (a resumed subagent), so it rebinds to them.
+fn delegated_inheritable_ids(
+    claim: &[String],
+    turn_start_bound: &[(String, Vec<String>)],
+    agent: &str,
+) -> Vec<String> {
     claim
         .iter()
-        .filter(|id| !turn_start_bound.contains(id))
+        .filter(|id| {
+            !turn_start_bound
+                .iter()
+                .any(|(a, ids)| a != agent && ids.contains(id))
+        })
         .cloned()
         .collect()
 }
@@ -73286,8 +74852,9 @@ fn trace_token(s: &str) -> String {
 
 // SubagentStart: bind to the ids of the live claim this turn may hand on
 // (delegated_inheritable_ids). A subagent spawned with no claim, or under a
-// claim whose ids were all bound before this turn began (a chat turn while
-// another subagent works), binds to nothing.
+// claim whose ids were all held by another subagent when this turn began (a
+// chat turn while another subagent works), binds to nothing. The same agent
+// resumed under its own ids rebinds to them.
 fn bind_locked(
     _g: &ClaimGuard,
     files: &ClaimFiles,
@@ -73295,7 +74862,7 @@ fn bind_locked(
     agent: &str,
     agent_type: &str,
     session_id: &str,
-    turn_start_bound: &[String],
+    turn_start_bound: &[(String, Vec<String>)],
 ) -> Option<Vec<String>> {
     let skipped = |reason: &str| {
         fx.trace(
@@ -73308,7 +74875,7 @@ fn bind_locked(
     if claim.ids.is_empty() {
         return skipped("no-claim");
     }
-    let ids = delegated_inheritable_ids(&claim.ids, turn_start_bound);
+    let ids = delegated_inheritable_ids(&claim.ids, turn_start_bound, agent);
     if ids.is_empty() {
         return skipped("held-claim-only");
     }
@@ -73618,6 +75185,74 @@ fn background_status_finished(status: &str) -> bool {
     )
 }
 
+// roster-resumed-subagent-reads-finished: every SubagentStart, bound or not,
+// counted per agent id so the roster can tell a resumed round from a finished
+// one. A sibling of .delegated-bindings.json; entries older than 7 days are
+// pruned on write.
+const SUBAGENT_STARTS_REL: &str = ".subagent-starts.json";
+const SUBAGENT_STARTS_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SubagentStartRecord {
+    #[serde(default)]
+    starts: u64,
+    #[serde(rename = "lastStartMs", default)]
+    last_start_ms: i64,
+}
+
+fn read_subagent_starts_at(path: &Path) -> std::collections::BTreeMap<String, SubagentStartRecord> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("agents").cloned())
+        .and_then(|a| serde_json::from_value(a).ok())
+        .unwrap_or_default()
+}
+
+fn read_subagent_starts<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> std::collections::BTreeMap<String, SubagentStartRecord> {
+    project_resource_path(app, SUBAGENT_STARTS_REL)
+        .map(|p| read_subagent_starts_at(&p))
+        .unwrap_or_default()
+}
+
+fn record_subagent_start_at(path: &Path, agent: &str, now_ms: i64) -> Option<u64> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _g = LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut map = read_subagent_starts_at(path);
+    let rec = map.entry(agent.to_string()).or_default();
+    rec.starts += 1;
+    rec.last_start_ms = now_ms;
+    let count = rec.starts;
+    map.retain(|_, r| now_ms.saturating_sub(r.last_start_ms) < SUBAGENT_STARTS_KEEP_MS);
+    let body =
+        serde_json::to_string_pretty(&serde_json::json!({ "version": 1, "agents": map })).ok()?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, format!("{}\n", body)).ok()?;
+    std::fs::rename(&tmp, path).ok()?;
+    Some(count)
+}
+
+fn record_subagent_start<R: tauri::Runtime>(app: &AppHandle<R>, agent: &str) {
+    let Some(path) = project_resource_path(app, SUBAGENT_STARTS_REL) else {
+        return;
+    };
+    match record_subagent_start_at(&path, agent, unix_now_ms()) {
+        Some(n) => app.trace(
+            "delegated",
+            &format!("op=subagent-start agent={} starts={}", agent, n),
+        ),
+        None => app.trace(
+            "delegated",
+            &format!("op=subagent-start-write-failed agent={}", agent),
+        ),
+    }
+}
+
 fn handle_agent_subagent<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
@@ -73642,6 +75277,7 @@ fn handle_agent_subagent<R: tauri::Runtime>(
     let session = field("session_id");
     match event.as_str() {
         "SubagentStart" => {
+            record_subagent_start(app, &agent);
             let turn_start_bound = turn_start_bound_cell()
                 .lock()
                 .map(|g| g.clone())
@@ -74094,7 +75730,7 @@ mod delegated_binding_tests {
         let claim = read_inflight_claim_at(&files.claim);
         assert!(!rearm_blocked(claim.as_ref(), &bound));
         // The turn opened with `a` already bound.
-        let turn_start_bound = bound.clone();
+        let turn_start_bound = turn_start_bound_of(&read_delegated_bindings_at(&files.bindings));
         let g = claim_lock();
         write_claim_locked(&g, &files, &Fx::default(), &s(&["a"]), "approved", true);
         assert_eq!(claim_ids(&files), Some(s(&["a"])));
@@ -74120,6 +75756,89 @@ mod delegated_binding_tests {
     }
 
     // The turn that starts `a` may spawn several subagents; each binds.
+    // delegated-continuation-keeps-claim: the 2026-11-09 15:48-15:51 order.
+    // Agent `s1` is bound, a main turn opens with it bound, it stops (released),
+    // then the main thread resumes the SAME agent: it rebinds, and the turn-end
+    // clear retains the ids.
+    #[test]
+    fn a_resumed_subagent_rebinds_to_the_ids_it_held_at_turn_start() {
+        let files = temp_files("continuation");
+        seed(&files, &["a"], &[("s1", &["a"])]);
+        let turn_start_bound = turn_start_bound_of(&read_delegated_bindings_at(&files.bindings));
+        let open = Fx {
+            open: true,
+            ..Fx::default()
+        };
+        assert_eq!(release(&files, &["s1"], &open), 1);
+        let g = claim_lock();
+        write_claim_locked(&g, &files, &Fx::default(), &s(&["a"]), "approved", true);
+        assert_eq!(
+            bind_locked(&g, &files, &open, "s1", "t", "sess", &turn_start_bound),
+            Some(s(&["a"]))
+        );
+        drop(g);
+        retire(&files, &["a"], Retire::Clear);
+        assert_eq!(claim_ids(&files), Some(s(&["a"])));
+    }
+
+    // Same order, but a different agent starts under the claim `s1` held at
+    // turn start: still held-claim-only.
+    #[test]
+    fn a_different_subagent_under_a_held_claim_still_binds_nothing() {
+        let files = temp_files("continuation-other");
+        seed(&files, &["a"], &[("s1", &["a"])]);
+        let turn_start_bound = turn_start_bound_of(&read_delegated_bindings_at(&files.bindings));
+        let open = Fx {
+            open: true,
+            ..Fx::default()
+        };
+        assert_eq!(release(&files, &["s1"], &open), 1);
+        let g = claim_lock();
+        write_claim_locked(&g, &files, &Fx::default(), &s(&["a"]), "approved", true);
+        assert_eq!(
+            bind_locked(&g, &files, &open, "s2", "t", "sess", &turn_start_bound),
+            None
+        );
+        drop(g);
+        assert!(!read_delegated_bindings_at(&files.bindings)
+            .bindings
+            .contains_key("s2"));
+    }
+
+    #[test]
+    fn pending_background_agent_count_is_read_from_the_newest_turn_duration() {
+        let td = |n: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"turn_duration","durationMs":5{n}}}"#,
+                n = n
+            )
+        };
+        let with = |n: u64| {
+            format!(
+                r#"{{"type":"system","subtype":"turn_duration","durationMs":5,"pendingBackgroundAgentCount":{n}}}"#
+            )
+        };
+        let user = r#"{"type":"user","message":{"content":"hi"}}"#;
+        assert_eq!(
+            claude_pending_background_agents(&format!("{}\n{user}\n", with(1))),
+            Some(1)
+        );
+        assert_eq!(
+            claude_pending_background_agents(&format!("{}\n{user}\n", td(""))),
+            None
+        );
+        assert_eq!(claude_pending_background_agents(&format!("{user}\n")), None);
+        assert_eq!(
+            claude_pending_background_agents(&format!("{}\n{user}\n{}\n", with(3), with(0))),
+            Some(0)
+        );
+        // The newest record decides, even when it lacks the field.
+        assert_eq!(
+            claude_pending_background_agents(&format!("{}\n{user}\n{}\n", with(3), td(""))),
+            None
+        );
+    }
+
     #[test]
     fn parallel_subagents_of_one_turn_all_bind() {
         let files = temp_files("parallel");
@@ -74139,7 +75858,7 @@ mod delegated_binding_tests {
         );
         // A turn starting `b` while `a` is held hands on only `b`.
         assert_eq!(
-            delegated_inheritable_ids(&s(&["a", "b"]), &s(&["a"])),
+            delegated_inheritable_ids(&s(&["a", "b"]), &[("s1".to_string(), s(&["a"]))], "s2"),
             s(&["b"])
         );
     }
@@ -79130,19 +80849,22 @@ fn local_machine_identity() -> (&'static str, &'static str) {
 // the parenthetical, since AgentSignature deliberately keeps no owner slot.
 // Never guesses past that split: an empty author (a bare state change with
 // no comment) yields None and the caller keeps its reason-only detail.
-fn needs_you_replier_phrase(author: &str, first_line: &str) -> Option<String> {
+fn needs_you_replier_phrase(author: &str, body: &str) -> Option<String> {
     let author = author.trim();
     if author.is_empty() {
         return None;
     }
-    let line = first_line
+    // forge-signature-as-expander: the signature may be the one-line form or
+    // an expander block, so the whole body is read, not its first line.
+    if let Some((sig, _)) = guard_policy::parse_body_signature(body) {
+        return Some(format!("{} replied", sig.speaker));
+    }
+    let line = body
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
         .trim()
         .trim_start_matches(|ch: char| matches!(ch, '_' | '*' | '>' | '#' | '-' | ' '));
-    if guard_policy::parse_agent_signature(line).is_some() {
-        if let Some((speaker, _)) = line.split_once(" (") {
-            return Some(format!("{} replied", speaker.trim()));
-        }
-    }
     if let Some(speaker) = worklist_mirror_signature_speaker(line) {
         return Some(format!("{} posted", speaker));
     }
@@ -79159,6 +80881,9 @@ fn needs_you_replier_phrase(author: &str, first_line: &str) -> Option<String> {
 const NEEDS_YOU_EXCERPT_MAX_CHARS: usize = 160;
 
 fn needs_you_excerpt(body: &str) -> String {
+    // forge-signature-as-expander: cut the whole signature block first, so
+    // neither its summary nor its "Bram: v0.8.6" bullets read as content.
+    let body = guard_policy::body_without_signature(body);
     for raw in body.lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -79241,6 +80966,16 @@ mod needs_you_excerpt_tests {
     }
 
     #[test]
+    fn expander_signature_is_skipped_whole() {
+        let sig = "<details>\n<summary>Jon's Claude speaking from github.com/judell/bram</summary>\n\n- Bram: v0.8.6\n- Model: Opus 5.5\n</details>";
+        assert_eq!(needs_you_excerpt(sig), "");
+        assert_eq!(
+            needs_you_excerpt(&format!("{sig}\n\n## Findings\nmore")),
+            "Findings"
+        );
+    }
+
+    #[test]
     fn emphasized_signature_is_still_skipped() {
         let body = format!("_{}_\nReal content", SIG);
         assert_eq!(needs_you_excerpt(&body), "Real content");
@@ -79305,6 +81040,15 @@ mod needs_you_replier_tests {
     }
 
     #[test]
+    fn expander_signature_names_the_agent() {
+        let body = "<details>\n<summary>Jon's Claude speaking from github.com/judell/bram</summary>\n\n- Bram: v0.8.6\n- Model: Opus 5.5\n</details>\n\nReal content";
+        assert_eq!(
+            needs_you_replier_phrase("judell", body).as_deref(),
+            Some("Jon's Claude replied")
+        );
+    }
+
+    #[test]
     fn unsigned_body_names_the_human() {
         assert_eq!(
             needs_you_replier_phrase(
@@ -79337,8 +81081,7 @@ fn cross_machine_agent_move(
     body: &str,
     local_locator: Option<&str>,
 ) -> Option<(String, String, &'static str)> {
-    let first = body.lines().find(|l| !l.trim().is_empty())?;
-    let sig = guard_policy::parse_agent_signature(first)?;
+    let (sig, _) = guard_policy::parse_body_signature(body)?;
     let (local_os, local_host) = local_machine_identity();
     let foreign_machine = match sig.machine {
         Some(m) => !local_host.is_empty() && !m.eq_ignore_ascii_case(local_host),
@@ -79451,6 +81194,41 @@ mod cross_machine_agent_tests {
             cross_machine_agent_move("Real Jon speaking. Ship it.", LOCAL),
             None
         );
+    }
+
+    #[test]
+    fn expander_form_classifies_like_the_one_line_form() {
+        let body = |machine: &str, locator: &str| {
+            format!(
+                "<details>\n<summary>Jon's Claude speaking from {locator}</summary>\n\n- Bram: v0.8.6\n- Model: Opus 5\n- Subagent: none\n- OS: macOS\n- Machine: {machine}\n</details>\n\nBody."
+            )
+        };
+        assert_eq!(
+            cross_machine_agent_move(
+                &body("definitely-not-this-host", "github.com/judell/bram"),
+                LOCAL
+            ),
+            Some((
+                "definitely-not-this-host".to_string(),
+                "Opus 5".to_string(),
+                "same account, different machine.",
+            ))
+        );
+        let (_, local_host) = local_machine_identity();
+        if !local_host.is_empty() {
+            assert_eq!(
+                cross_machine_agent_move(&body(local_host, "github.com/judell/bram"), LOCAL),
+                None
+            );
+            assert_eq!(
+                cross_machine_agent_move(&body(local_host, "github.com/judell/budget"), LOCAL),
+                Some((
+                    "budget-project".to_string(),
+                    "Opus 5".to_string(),
+                    "same account and machine, different project.",
+                ))
+            );
+        }
     }
 
     #[test]
@@ -79997,13 +81775,12 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
                     Some((a, b)) => (a.trim().to_string(), b.to_string()),
                     None => (raw.trim().to_string(), String::new()),
                 };
-                let first_line = comment_body.lines().next().unwrap_or("").trim().to_string();
                 if !author.is_empty() {
                     if author.eq_ignore_ascii_case(login.as_str()) {
                         continue;
                     }
                     verified = true;
-                    replier = needs_you_replier_phrase(&author, &first_line);
+                    replier = needs_you_replier_phrase(&author, &comment_body);
                     excerpt = needs_you_excerpt(&comment_body);
                 }
             }
@@ -84107,7 +85884,7 @@ fn close_withdrawn_note_text(issue: u64, commit_sha: &str, via: &str) -> String 
     let how = if via == "pane" {
         "the user withdrew it from the Commits tab"
     } else {
-        "it was removed from .worklist-issue-close.json in Bram's state folder (.bram/ if it exists, else resources/) by hand"
+        "it was removed from .worklist-issue-close.json in Bram's state folder (.bram/) by hand"
     };
     format!(
         "the queued close of #{} (commit {}) was withdrawn -- {}; it will NOT fire on Push, and #{} stays open",
@@ -88930,6 +90707,18 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", body.into_bytes());
     }
 
+    // /__tasks/candidates[?all=1] — issue-483-task-candidates-report: the
+    // read-only report of recurring shell commands across this project's
+    // agent sessions. `bram --task-candidates <root>` prints the same JSON.
+    if path == "__tasks/candidates" {
+        let all = query.split('&').any(|p| p == "all=1");
+        return (
+            200,
+            "application/json; charset=utf-8",
+            task_candidates_route(app, all),
+        );
+    }
+
     // /__story/lines?since=<ISO> — issue-473-readable-launch-log: the lines
     // the Status tab's Log narrator (helpers.js) tells episodes from. The host
     // only selects; the pane does the telling, so wording changes are a pane
@@ -88987,13 +90776,16 @@ fn route_request<R: tauri::Runtime>(
             app,
             "state-dir",
             &format!(
-                "op=plan state_dir={} would_move={} foreign={} tracked={} live_claim={} nested={}",
+                "op=plan state_dir={} would_move={} foreign={} tracked={} live_claim={} nested={} leftover={} retry_offer={} obstacle={}",
                 plan["stateDir"].as_str().unwrap_or(""),
                 len("wouldMove"),
                 len("foreign"),
                 plan["tracked"]["count"].as_u64().unwrap_or(0),
                 plan["liveClaim"].as_bool().unwrap_or(false),
                 len("nested"),
+                plan["retry"]["leftover"].as_bool().unwrap_or(false),
+                plan["retry"]["offer"].as_bool().unwrap_or(false),
+                plan["retry"]["obstacle"].as_str().unwrap_or("none"),
             ),
         );
         let body = serde_json::to_vec(&plan).unwrap_or_default();
@@ -89148,20 +90940,18 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
-    // judell/bram#469 0.8.4: `/__bram/<rel>` serves Bram's state folder,
-    // whatever it is called; `/resources/<rel>` is its alias until 0.8.5. The
-    // alias answers a file still in `resources/` first (a target app's own
-    // asset, or one a selective move left behind). worklist.json is always
-    // present, empty when the project hasn't opted in, so a poll of it doesn't
-    // flood devtools with 404s.
-    if let Some((rel, alias)) = state_url_rel(path) {
+    // judell/bram#469: `/__bram/<rel>` serves Bram's state folder.
+    // worklist.json is always present, empty when the project hasn't opted
+    // in, so a poll of it doesn't flood devtools with 404s.
+    //
+    // issue-469-retire-resources step 2: the `/resources/<rel>` alias is
+    // gone. A `/resources/...` URL is an ordinary project path now, served by
+    // the root serve below, so a target app's own `resources/` assets (and
+    // anything a selective move left there) are served as they are on disk;
+    // a miss there no longer falls through to Bram's state.
+    if let Some(rel) = state_url_rel(path) {
         let proj = project_root(Some(app)).unwrap_or_else(|| PathBuf::from("."));
-        let legacy = proj.join(BRAM_STATE_DIR_LEGACY).join(rel);
-        let file = if alias && legacy.is_file() {
-            legacy
-        } else {
-            resource_relative_path(&proj, rel)
-        };
+        let file = resource_relative_path(&proj, rel);
         return match std::fs::read(&file) {
             Ok(bytes) => (200, mime_for(&file), bytes),
             Err(_) if rel == "worklist.json" => (
@@ -89199,7 +90989,7 @@ fn route_request<R: tauri::Runtime>(
     // code-behind files that must genuinely 404 — so only extensionless
     // misses fall back (the try_files-shaped predicate below), and asset
     // typos keep their honest 404s. Reserved namespaces (__*, /query, the
-    // state folder's resources/ alias) returned earlier in this function, so they
+    // state folder's /__bram/) returned earlier in this function, so they
     // are unshadowable by position. Projects without a root index.html keep
     // the old behavior exactly.
     let proj = project_root(Some(app)).unwrap_or_else(|| PathBuf::from("."));
@@ -89268,24 +91058,16 @@ fn project_path_refusal(path: &str) -> Option<&'static str> {
     dot.then_some("dot-segment")
 }
 
-// judell/bram#469: the part of a `__bram/<rel>` or alias `resources/<rel>`
-// request path below the state folder, and whether it came by the alias.
-// None for any other path, and for a `rel` that could leave the folder
-// (empty, `.` or `..` segments, a backslash or a drive colon).
-fn state_url_rel(path: &str) -> Option<(&str, bool)> {
-    let (rest, alias) = match path.strip_prefix("__bram/") {
-        Some(rest) => (rest, false),
-        None => (
-            path.strip_prefix(BRAM_STATE_DIR_LEGACY)?
-                .strip_prefix('/')?,
-            true,
-        ),
-    };
+// judell/bram#469: the part of a `__bram/<rel>` request path below the state
+// folder. None for any other path, and for a `rel` that could leave the
+// folder (empty, `.` or `..` segments, a backslash or a drive colon).
+fn state_url_rel(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("__bram/")?;
     let inside = !rest.contains(['\\', ':'])
         && rest
             .split('/')
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-    inside.then_some((rest, alias))
+    inside.then_some(rest)
 }
 
 #[cfg(test)]
@@ -89389,6 +91171,7 @@ mod state_url_tests {
     fn fold_repo() -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("bram-fold-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".bram")).unwrap();
+        std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
         fold_git(&root, &["init", "-q"]);
         root
     }
@@ -89565,21 +91348,19 @@ mod state_url_tests {
         assert!(super::parse_migrated_from("2026-11-04T22:02:15Z").is_none());
     }
 
-    use super::{state_migrate_moved, state_url_rel, StateMigrateOutcome, BRAM_STATE_DIR_LEGACY};
+    use super::{state_migrate_moved, state_url_rel, StateMigrateOutcome};
 
+    // issue-469-retire-resources step 2: the `resources/` alias is gone, so a
+    // `resources/...` URL is an ordinary project path (the root serve).
     #[test]
-    fn bram_route_and_alias_map_into_the_state_folder() {
-        assert_eq!(
-            state_url_rel("__bram/worklist.json"),
-            Some(("worklist.json", false))
-        );
+    fn bram_route_maps_into_the_state_folder() {
+        assert_eq!(state_url_rel("__bram/worklist.json"), Some("worklist.json"));
         assert_eq!(
             state_url_rel("__bram/bram-traces/bram-trace.log"),
-            Some(("bram-traces/bram-trace.log", false))
+            Some("bram-traces/bram-trace.log")
         );
-        let alias = format!("{}/worklist.json", BRAM_STATE_DIR_LEGACY);
-        assert_eq!(state_url_rel(&alias), Some(("worklist.json", true)));
         for other in [
+            "resources/worklist.json", // state-dir: literal ok (the retired alias, now a project path)
             "index.html",
             "__bramx/a",
             "resourcesx/a",
@@ -89604,8 +91385,6 @@ mod state_url_tests {
         ] {
             assert_eq!(state_url_rel(bad), None, "{bad}");
         }
-        let alias_up = format!("{}/../Cargo.toml", BRAM_STATE_DIR_LEGACY);
-        assert_eq!(state_url_rel(&alias_up), None);
     }
 
     #[test]
@@ -91234,7 +93013,8 @@ fn handle_queue_save<R: tauri::Runtime>(
 // pane-idle-flush-when-degraded: POST /__pane/flush. The degraded, idle pane
 // asks for a forced reload; it goes through the same deferral as every other
 // forced reload (emit_or_defer_tools_pane_reload), so a turn in flight holds
-// it until the claim clears. Refused unless ui.paneIdleFlush is on. Workaround
+// it until the claim clears. Refused when ui.paneIdleFlush is explicitly
+// false (a missing key reads as on). Workaround
 // route; judell/bram#482 for the underlying leak.
 fn handle_pane_flush<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
     const JSON: &str = "application/json; charset=utf-8";
@@ -91242,7 +93022,7 @@ fn handle_pane_flush<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static st
         .and_then(|root| load_project_config(&root))
         .and_then(|c| c.ui)
         .and_then(|u| u.pane_idle_flush)
-        .unwrap_or(false);
+        .unwrap_or(true);
     if !enabled {
         return (
             409,
@@ -91363,8 +93143,18 @@ fn handle_audit_direct_edit<R: tauri::Runtime>(
 // POST {"op":"resend-as-feedback","turnRef"}   the pane's button; must be the
 //                                     pending ref; returns the turn's text,
 //                                     images and a note to send as feedback
-// The pending flag carries its kind ("feedback" or "chat"); GET names a chat
-// flag's ref as turnRef.
+// The pending flag carries its kind ("feedback", "chat" or "item"); GET names
+// a chat flag's ref as turnRef.
+//
+// footer-selection-label-follows-selection: a third kind. Feedback ticked on
+// item X that is plainly about item Y (typically the work Y's subagent is
+// doing):
+// POST {"op":"flag-item","feedbackRef","id"}  the agent; feedbackRef as for
+//                                     flag; id is an item on the board other
+//                                     than the ref's own
+// POST {"op":"resend-to-item","feedbackRef"}  the pane's button; must be the
+//                                     pending ref; returns Y, the text and a
+//                                     note naming X, to send to Y as feedback
 #[derive(Clone)]
 struct MisaddressedFeedback {
     fref: String,
@@ -91419,6 +93209,43 @@ fn misaddressed_note(item_id: &str, at_iso: &str) -> String {
     )
 }
 
+// The note sent with feedback resent to another item, so that item's
+// record says where the message first went.
+fn misaddressed_item_note(from_id: &str, at_iso: &str) -> String {
+    format!(
+        "\n\n---\n*Resent to this item {}: first sent to `{}`.*\n",
+        at_iso, from_id
+    )
+}
+
+// The checks behind op=flag-item, pure so they can be tested: a live draft,
+// a running iterate turn addressed to the ref's item X, and a target on the
+// board that is not X. Returns X, or the refusal (status, reason).
+fn misaddressed_flag_item_verdict(
+    fref: &str,
+    target: &str,
+    draft_live: bool,
+    iterate_addressed: &[String],
+    board_ids: &[String],
+) -> Result<String, (u16, &'static str)> {
+    let Some(from_id) = misaddressed_ref_item(fref) else {
+        return Err((400, "bad-ref"));
+    };
+    if !draft_live {
+        return Err((409, "no-live-draft"));
+    }
+    if !iterate_addressed.iter().any(|a| a == &from_id) {
+        return Err((409, "not-this-turn"));
+    }
+    if target.is_empty() || !board_ids.iter().any(|b| b == target) {
+        return Err((409, "not-on-board"));
+    }
+    if target == from_id {
+        return Err((409, "same-item"));
+    }
+    Ok(from_id)
+}
+
 fn misaddressed_json(status: u16, v: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
     (
         status,
@@ -91444,6 +93271,12 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             serde_json::json!({ "pending": pending.map(|p| if p.kind == "chat" {
                 serde_json::json!({
                     "kind": "chat", "turnRef": p.fref, "itemId": p.item_id, "atMs": p.at_ms,
+                })
+            } else if p.kind == "item" {
+                serde_json::json!({
+                    "kind": "item", "feedbackRef": p.fref, "itemId": p.item_id,
+                    "fromId": misaddressed_ref_item(&p.fref).unwrap_or_default(),
+                    "atMs": p.at_ms,
                 })
             } else {
                 serde_json::json!({
@@ -91749,6 +93582,126 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 }),
             )
         }
+        "flag-item" => {
+            let target = req
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let draft_live = feedback_drafts_dir(app)
+                .map(|d| d.join(format!("{}.md", fref)).is_file())
+                .unwrap_or(false);
+            let ctx = project_root(Some(app))
+                .and_then(|root| {
+                    std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()
+                })
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .unwrap_or_default();
+            let iterate_addressed: Vec<String> =
+                if ctx.get("kind").and_then(|k| k.as_str()) == Some("iterate") {
+                    ctx.get("addressedIds")
+                        .and_then(|a| a.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+            let board_ids: Vec<String> = worklist_file(app)
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|w| {
+                    w.get("items").and_then(|a| a.as_array()).map(|a| {
+                        a.iter()
+                            .filter_map(|it| {
+                                it.get("id").and_then(|v| v.as_str()).map(String::from)
+                            })
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            let from_id = match misaddressed_flag_item_verdict(
+                &fref,
+                &target,
+                draft_live,
+                &iterate_addressed,
+                &board_ids,
+            ) {
+                Ok(x) => x,
+                Err((status, reason)) => {
+                    trace(format!(
+                        "op=flag-item-refused reason={} ref={} item={}",
+                        reason, fref, target
+                    ));
+                    return misaddressed_json(
+                        status,
+                        serde_json::json!({ "error": format!("flag-item refused: {}", reason) }),
+                    );
+                }
+            };
+            if let Ok(mut g) = misaddressed_cell().lock() {
+                *g = Some(MisaddressedFeedback {
+                    fref: fref.clone(),
+                    item_id: target.clone(),
+                    at_ms: unix_now_ms(),
+                    kind: "item",
+                });
+            }
+            trace(format!(
+                "op=flag-item ref={} from={} item={}",
+                fref, from_id, target
+            ));
+            emit_replayable_signal(app, "feedback-misaddressed-changed");
+            misaddressed_json(
+                200,
+                serde_json::json!({ "ok": true, "itemId": target, "fromId": from_id }),
+            )
+        }
+        "resend-to-item" => {
+            let pending = misaddressed_cell().lock().ok().and_then(|g| g.clone());
+            let Some(p) = pending.filter(|p| p.kind == "item" && p.fref == fref) else {
+                trace(format!(
+                    "op=resend-to-item-refused reason=not-pending ref={}",
+                    fref
+                ));
+                return misaddressed_json(
+                    409,
+                    serde_json::json!({ "error": "that ref is not the pending flag" }),
+                );
+            };
+            let from_id = misaddressed_ref_item(&p.fref).unwrap_or_default();
+            let text = feedback_drafts_dir(app)
+                .and_then(|d| std::fs::read_to_string(d.join(format!("{}.md", p.fref))).ok());
+            let Some(text) = text else {
+                trace(format!(
+                    "op=resend-to-item-refused reason=draft-gone ref={}",
+                    p.fref
+                ));
+                return misaddressed_json(
+                    409,
+                    serde_json::json!({ "error": "the feedback draft is gone" }),
+                );
+            };
+            if let Ok(mut g) = misaddressed_cell().lock() {
+                *g = None;
+            }
+            let note = misaddressed_item_note(&from_id, &format_iso_utc(unix_now_ms()));
+            trace(format!(
+                "op=resend-to-item ref={} from={} item={}",
+                p.fref, from_id, p.item_id
+            ));
+            emit_replayable_signal(app, "feedback-misaddressed-changed");
+            misaddressed_json(
+                200,
+                serde_json::json!({
+                    "ok": true, "itemId": p.item_id, "fromId": from_id,
+                    "text": text.trim(), "note": note,
+                }),
+            )
+        }
         "dismiss" => {
             let cleared = misaddressed_cell().lock().ok().and_then(|mut g| g.take());
             if let Some(p) = cleared {
@@ -91760,7 +93713,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
         _ => misaddressed_json(
             400,
             serde_json::json!({
-                "error": "op must be flag, resend, flag-chat, resend-as-feedback or dismiss"
+                "error": "op must be flag, resend, flag-chat, resend-as-feedback, flag-item, resend-to-item or dismiss"
             }),
         ),
     }
@@ -91769,8 +93722,99 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
 #[cfg(test)]
 mod misaddressed_feedback_tests {
     use super::{
-        misaddressed_chat_note, misaddressed_note, misaddressed_ref_item, misaddressed_turn_ref_ok,
+        misaddressed_chat_note, misaddressed_flag_item_verdict, misaddressed_item_note,
+        misaddressed_note, misaddressed_ref_item, misaddressed_turn_ref_ok,
     };
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn flag_item_accepts_a_live_ref_addressed_to_this_turn() {
+        let r = misaddressed_flag_item_verdict(
+            "1794093936375-item-x",
+            "item-y",
+            true,
+            &ids(&["item-x"]),
+            &ids(&["item-x", "item-y"]),
+        );
+        assert_eq!(r, Ok("item-x".to_string()));
+    }
+
+    #[test]
+    fn flag_item_refuses_the_same_item() {
+        let r = misaddressed_flag_item_verdict(
+            "1794093936375-item-x",
+            "item-x",
+            true,
+            &ids(&["item-x"]),
+            &ids(&["item-x", "item-y"]),
+        );
+        assert_eq!(r, Err((409, "same-item")));
+    }
+
+    #[test]
+    fn flag_item_refuses_an_unknown_id() {
+        let r = misaddressed_flag_item_verdict(
+            "1794093936375-item-x",
+            "item-z",
+            true,
+            &ids(&["item-x"]),
+            &ids(&["item-x", "item-y"]),
+        );
+        assert_eq!(r, Err((409, "not-on-board")));
+        let r = misaddressed_flag_item_verdict(
+            "1794093936375-item-x",
+            "",
+            true,
+            &ids(&["item-x"]),
+            &ids(&["item-x"]),
+        );
+        assert_eq!(r, Err((409, "not-on-board")));
+    }
+
+    #[test]
+    fn flag_item_refuses_a_ref_not_addressed_to_this_turn() {
+        let board = ids(&["item-x", "item-y"]);
+        // The running turn is addressed to someone else, or is not feedback.
+        assert_eq!(
+            misaddressed_flag_item_verdict(
+                "1794093936375-item-x",
+                "item-y",
+                true,
+                &ids(&["item-y"]),
+                &board
+            ),
+            Err((409, "not-this-turn"))
+        );
+        assert_eq!(
+            misaddressed_flag_item_verdict("1794093936375-item-x", "item-y", true, &[], &board),
+            Err((409, "not-this-turn"))
+        );
+        // No live draft, and a malformed ref.
+        assert_eq!(
+            misaddressed_flag_item_verdict(
+                "1794093936375-item-x",
+                "item-y",
+                false,
+                &ids(&["item-x"]),
+                &board
+            ),
+            Err((409, "no-live-draft"))
+        );
+        assert_eq!(
+            misaddressed_flag_item_verdict("../x", "item-y", true, &ids(&["item-x"]), &board),
+            Err((400, "bad-ref"))
+        );
+    }
+
+    #[test]
+    fn item_note_names_the_first_recipient() {
+        let note = misaddressed_item_note("item-x", "2026-11-11T20:00:00Z");
+        assert!(note.contains("first sent to `item-x`"));
+        assert!(note.contains("2026-11-11T20:00:00Z"));
+    }
 
     #[test]
     fn turn_ref_accepts_only_outbound_turn_ids() {
@@ -95311,7 +97355,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
              can't tell whether this commit would take another item's work. Nothing was \
              committed. If this repeats, retrying won't clear it: the trace line \
              `op=membership … reason=` in bram-traces/bram-trace.log, in Bram's state \
-             folder (.bram/ if it exists, else resources/), says why."
+             folder (.bram/), says why."
                 .to_string(),
         );
     };
@@ -96955,51 +98999,217 @@ mod worklist_authorization_tests {
     }
 
     #[test]
-    fn resource_relative_path_joins_under_resources() {
-        // judell/bram#469: no `.bram/` means the legacy folder, exactly as
-        // before the resolver existed.
-        let legacy = Path::new("/tmp/bram").join(super::BRAM_STATE_DIR_LEGACY);
-        assert_eq!(super::BRAM_STATE_DIR_LEGACY, "resources");
+    fn resource_relative_path_joins_under_dot_bram() {
+        // issue-469-retire-resources: `.bram/` is the state folder, whether
+        // or not it exists yet.
+        let dot = Path::new("/tmp/bram").join(super::BRAM_STATE_DIR_NEW);
+        assert_eq!(super::BRAM_STATE_DIR_NEW, ".bram");
         assert_eq!(
             resource_relative_path(Path::new("/tmp/bram"), "worklist.json"),
-            legacy.join("worklist.json")
+            dot.join("worklist.json")
         );
         assert_eq!(
             resource_relative_path(Path::new("/tmp/bram"), Path::new("feedback-drafts")),
-            legacy.join("feedback-drafts")
+            dot.join("feedback-drafts")
         );
     }
 
     #[test]
-    fn state_dir_resolver_prefers_dot_bram_when_present() {
+    fn state_dir_resolver_names_dot_bram_and_reads_resources_only_when_held() {
         let root = std::env::temp_dir().join(format!("bram-469-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let legacy = super::BRAM_STATE_DIR_LEGACY;
         let legacy_wl = format!("{}/worklist.json", legacy);
-        assert_eq!(super::bram_state_dir(&root), root.join(legacy));
-        assert_eq!(super::bram_state_rel(&root, "worklist.json"), legacy_wl);
-        assert_eq!(super::bram_state_rel(&root, ""), legacy);
-        assert_eq!(
-            super::bram_state_rel_strip(&root, &legacy_wl),
-            Some("worklist.json")
-        );
-        assert_eq!(super::bram_state_rel_strip(&root, "resourcesX/a"), None);
-        // A `.bram` file is not the folder.
-        std::fs::write(root.join(".bram"), "").unwrap();
-        assert_eq!(super::bram_state_dir(&root), root.join(legacy));
-        std::fs::remove_file(root.join(".bram")).unwrap();
-        std::fs::create_dir_all(root.join(".bram")).unwrap();
+        // Writable: `.bram`, with or without `resources/` beside it.
+        std::fs::create_dir_all(root.join(legacy)).unwrap();
         assert_eq!(super::bram_state_dir(&root), root.join(".bram"));
-        assert_eq!(
-            resource_relative_path(&root, ".bram-port"),
-            root.join(".bram").join(".bram-port")
-        );
         assert_eq!(
             super::bram_state_rel(&root, "worklist.json"),
             ".bram/worklist.json"
         );
+        assert_eq!(super::bram_state_rel(&root, ""), ".bram");
+        assert_eq!(
+            super::bram_state_rel_strip(&root, ".bram/worklist.json"),
+            Some("worklist.json")
+        );
         assert_eq!(super::bram_state_rel_strip(&root, &legacy_wl), None);
+        assert_eq!(super::bram_state_rel_strip(&root, ".bramX/a"), None);
+        // Held (or refused): the board is read from `resources/` until a
+        // `.bram/` that is Bram's exists; an unmarked one isn't.
+        assert_eq!(super::bram_state_dir_name_held(&root, true), legacy);
+        std::fs::create_dir_all(root.join(".bram")).unwrap();
+        assert_eq!(super::bram_state_dir_name_held(&root, true), legacy);
+        assert_eq!(super::bram_state_dir_name_held(&root, false), ".bram");
+        std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
+        assert_eq!(super::bram_state_dir_name_held(&root, true), ".bram");
+        assert!(super::bram_state_dir_exists(&root));
+        assert_eq!(super::state_dir_on_disk_name(&root), ".bram");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The step-2 hazard (issue-469-retire-resources): under a hold, a write
+    // that reaches the resolver must not create `.bram/`, or the mover (which
+    // never moves into an existing `.bram/`) strands the board in
+    // `resources/`. Every state path the host writes goes through
+    // resource_relative_path's name, so write the whole inventory the way a
+    // writer would (create_dir_all of the parent, then the file) and check.
+    #[test]
+    fn a_write_under_a_hold_never_creates_dot_bram() {
+        let root = std::env::temp_dir().join(format!("bram-469-held-{}", uuid::Uuid::new_v4()));
+        let legacy = root.join(super::BRAM_STATE_DIR_LEGACY);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("worklist.json"), r#"{"items":[]}"#).unwrap();
+        std::fs::write(legacy.join("logo.png"), "png").unwrap();
+        for entry in super::BRAM_OWNED_ENTRIES
+            .iter()
+            .filter(|e| !e.root_relative)
+        {
+            let rel = match entry.kind {
+                super::OwnedKind::File => entry.rel.to_string(),
+                super::OwnedKind::Dir => format!("{}/x.json", entry.rel),
+                _ => continue,
+            };
+            let name = super::bram_state_dir_name_held(&root, true);
+            let path = root.join(name).join(&rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+        }
+        assert!(!root.join(".bram").exists(), "a held write made .bram/");
+        // The mover can still take the folder.
+        assert!(super::resources_holds_bram_state(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The loopback half of the hold: every state-changing route is refused
+    // with the obstacle, except the hold's own way out and pane plumbing that
+    // writes no state; reads pass.
+    #[test]
+    fn held_write_refusal_refuses_state_writes_only() {
+        use super::{held_write_refusal, StateHoldObstacle, HELD_ALLOWED_PATHS};
+        let held = Some(StateHoldObstacle::Mixed);
+        for path in [
+            "__worklist/mutate",
+            "__worklist/commit",
+            "__worklist/drop",
+            "__worklist/end",
+            "__worklist/reorder",
+            "__worklist/plan",
+            "__queue/save",
+            "__draft/save",
+            "__settings",
+            "__agent/session",
+            "__needs-you/dismiss",
+            "__paste-image",
+            "__test/switch",
+            "__anything-added-later",
+        ] {
+            assert_eq!(held_write_refusal("POST", path, held), held, "{path}");
+            assert_eq!(held_write_refusal("POST", path, None), None, "{path}");
+        }
+        for path in ["__worklist/resolve", "__worklist/init", "__enhance/run"] {
+            assert_eq!(held_write_refusal("GET", path, held), held, "{path}");
+        }
+        for path in HELD_ALLOWED_PATHS {
+            assert_eq!(held_write_refusal("POST", path, held), None, "{path}");
+        }
+        for path in ["__worklist", "__enhance/status", "__bram/worklist.json"] {
+            assert_eq!(held_write_refusal("GET", path, held), None, "{path}");
+        }
+        assert_eq!(held_write_refusal("POST", "query", held), None);
+    }
+
+    #[test]
+    fn ensure_new_state_dir_empty_root_creates_dot_bram() {
+        let root = state_dir_plan_temp_root();
+        assert_eq!(
+            super::ensure_new_state_dir_with_home(&root, None),
+            Some("no-old-folder")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".bram/.gitignore")).unwrap(),
+            "*\n"
+        );
+        assert!(!root.join(super::BRAM_STATE_DIR_LEGACY).exists());
+        assert_eq!(super::ensure_new_state_dir_with_home(&root, None), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreign_dot_bram_is_left_alone_and_a_held_start_reads_resources() {
+        // judell/bram#469: Andrew's CodeExam index, no marker.
+        for with_resources in [true, false] {
+            let root = state_dir_plan_temp_root();
+            let dot = root.join(super::BRAM_STATE_DIR_NEW);
+            std::fs::create_dir_all(&dot).unwrap();
+            std::fs::write(dot.join("index.json"), "{}").unwrap();
+            if with_resources {
+                let res = root.join(super::BRAM_STATE_DIR_LEGACY);
+                std::fs::create_dir_all(&res).unwrap();
+                std::fs::write(res.join("worklist.json"), r#"{"items":[]}"#).unwrap();
+            }
+            assert!(super::foreign_dot_bram(&root));
+            assert!(!super::bram_state_dir_exists(&root));
+            // The startup hold reads `resources/`; nothing writes `.bram/`.
+            assert_eq!(
+                super::bram_state_dir_name_held(&root, true),
+                super::BRAM_STATE_DIR_LEGACY
+            );
+            assert_eq!(super::ensure_new_state_dir_with_home(&root, None), None);
+            assert_eq!(
+                super::state_migrate_eligibility(&root, 0).err(),
+                Some("foreign-dot-bram")
+            );
+            assert_eq!(super::state_dir_plan(&root)["foreignDotBram"], true);
+            // Nothing written into the foreign folder.
+            let names: Vec<_> = std::fs::read_dir(&dot).unwrap().flatten().collect();
+            assert_eq!(names.len(), 1);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn ensure_new_state_dir_leaves_project_resources_alone() {
+        let root = state_dir_plan_temp_root();
+        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_LEGACY)).unwrap();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.svg"),
+            "<svg/>",
+        )
+        .unwrap();
+        assert_eq!(
+            super::ensure_new_state_dir_with_home(&root, None),
+            Some("resources-not-bram")
+        );
+        assert!(root.join(".bram/.gitignore").is_file());
+        let left: Vec<_> = std::fs::read_dir(root.join(super::BRAM_STATE_DIR_LEGACY))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(left.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_new_state_dir_skips_bram_owned_resources_and_home() {
+        let root = state_dir_plan_temp_root();
+        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_LEGACY)).unwrap();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_LEGACY)
+                .join("worklist.json"),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(super::ensure_new_state_dir_with_home(&root, None), None);
+        assert!(!root.join(".bram").exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        let home = state_dir_plan_temp_root();
+        assert_eq!(
+            super::ensure_new_state_dir_with_home(&home, Some(&home)),
+            None
+        );
+        assert!(!home.join(".bram").exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn state_dir_plan_temp_root() -> std::path::PathBuf {
@@ -97012,7 +99222,7 @@ mod worklist_authorization_tests {
     // counts as live work only while one of its ids is still on the board.
     fn state_dir_live_claim_fixture(board_ids: &[&str], auth_ids: &[&str]) -> std::path::PathBuf {
         let root = state_dir_plan_temp_root();
-        let res = super::bram_state_dir(&root);
+        let res = &root.join(super::BRAM_STATE_DIR_LEGACY);
         std::fs::create_dir_all(&res).unwrap();
         let items: Vec<serde_json::Value> = board_ids
             .iter()
@@ -97060,7 +99270,9 @@ mod worklist_authorization_tests {
     fn state_dir_live_claim_counts_the_inflight_claim_alone() {
         let root = state_dir_live_claim_fixture(&[], &["gone"]);
         std::fs::write(
-            super::resource_relative_path(&root, super::INFLIGHT_CLAIM_REL),
+            &root
+                .join(super::BRAM_STATE_DIR_LEGACY)
+                .join(super::INFLIGHT_CLAIM_REL),
             serde_json::json!({ "ids": ["x"] }).to_string(),
         )
         .unwrap();
@@ -97090,11 +99302,25 @@ mod worklist_authorization_tests {
     fn state_dir_plan_splits_owned_foreign_and_nested() {
         let root = state_dir_plan_temp_root();
         let legacy = super::BRAM_STATE_DIR_LEGACY;
-        std::fs::create_dir_all(super::bram_state_dir(&root)).unwrap();
-        std::fs::write(resource_relative_path(&root, "worklist.json"), "{}").unwrap();
-        std::fs::write(resource_relative_path(&root, ".bram-port"), "1").unwrap();
+        std::fs::create_dir_all(&root.join(super::BRAM_STATE_DIR_LEGACY)).unwrap();
+        std::fs::write(
+            &root
+                .join(super::BRAM_STATE_DIR_LEGACY)
+                .join("worklist.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            &root.join(super::BRAM_STATE_DIR_LEGACY).join(".bram-port"),
+            "1",
+        )
+        .unwrap();
         let foreign_name = "custom.txt";
-        std::fs::write(super::bram_state_dir(&root).join(foreign_name), "x").unwrap();
+        std::fs::write(
+            &root.join(super::BRAM_STATE_DIR_LEGACY).join(foreign_name),
+            "x",
+        )
+        .unwrap();
         let sub_state = root.join("sub").join(legacy);
         std::fs::create_dir_all(&sub_state).unwrap();
         std::fs::write(sub_state.join(".bram-port"), "2").unwrap();
@@ -97136,6 +99362,11 @@ mod worklist_authorization_tests {
     fn state_dir_plan_resolves_dot_bram() {
         let root = state_dir_plan_temp_root();
         std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_NEW).join(".gitignore"),
+            "*\n",
+        )
+        .unwrap();
         // An unknown dotfile falls under the dotfiles rule.
         std::fs::write(resource_relative_path(&root, ".bram-port"), "1").unwrap();
         let unknown_dotfile = ".something-new.json";
@@ -97149,8 +99380,10 @@ mod worklist_authorization_tests {
             .iter()
             .map(|e| e["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(kinds, vec!["file", "dotfile"]);
+        // `.bram-port`, the marker `.gitignore`, the unknown dotfile.
+        assert_eq!(kinds, vec!["file", "dotfile", "dotfile"]);
         assert_eq!(plan["foreign"].as_array().unwrap().len(), 0);
+        assert_eq!(plan["foreignDotBram"], false);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -97183,11 +99416,572 @@ mod worklist_authorization_tests {
             rename,
             3,
             std::time::Duration::ZERO,
+            &|| true,
         )
     }
 
     fn real_rename(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
         std::fs::rename(a, b)
+    }
+
+    #[test]
+    fn state_migrate_outcome_json_records_each_outcome() {
+        let blocked = super::state_migrate_outcome_json(
+            &super::StateMigrateOutcome::Blocked {
+                os_error: Some(32),
+                attempts: 10,
+                restored: true,
+            },
+            7,
+        );
+        assert_eq!(blocked["outcome"], "blocked");
+        assert_eq!(blocked["osError"], 32);
+        assert_eq!(blocked["attempts"], 10);
+        assert_eq!(blocked["restored"], true);
+        assert!(blocked["reason"].is_null());
+        assert_eq!(blocked["atMs"], 7);
+        let failed = super::state_migrate_outcome_json(
+            &super::StateMigrateOutcome::SelectiveFailed {
+                reason: "blocked",
+                os_error: None,
+                entry: "worklist.json".to_string(),
+                moved: 2,
+                rolled_back: false,
+            },
+            8,
+        );
+        assert_eq!(failed["outcome"], "selective-failed");
+        assert_eq!(failed["reason"], "blocked");
+        assert!(failed["osError"].is_null());
+        assert_eq!(failed["entry"], "worklist.json");
+        assert_eq!(failed["moved"], 2);
+        assert_eq!(failed["rolledBack"], false);
+        let skipped =
+            super::state_migrate_outcome_json(&super::StateMigrateOutcome::Skipped("mixed"), 9);
+        assert_eq!(skipped["outcome"], "skipped");
+        assert_eq!(skipped["reason"], "mixed");
+        assert!(skipped["attempts"].is_null());
+    }
+
+    #[test]
+    fn state_dir_retry_is_quiet_when_not_a_leftover() {
+        let root = state_migrate_root();
+        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_NEW).join(".gitignore"),
+            "*\n",
+        )
+        .unwrap();
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.leftover, false);
+        assert_eq!(r.offer, false);
+        assert!(r.obstacle.is_none());
+        let empty = state_dir_plan_temp_root();
+        assert_eq!(
+            super::state_dir_retry(&empty, super::unix_now_ms(), false).leftover,
+            false
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    // The typed verdict keeps the wire shape the pane reads.
+    #[test]
+    fn state_dir_retry_serializes_as_before() {
+        let r = super::StateDirRetry {
+            leftover: true,
+            offer: false,
+            needs_choice: true,
+            obstacle: Some(super::StateHoldObstacle::TrackedBramFiles),
+        };
+        assert_eq!(
+            serde_json::to_value(r).unwrap(),
+            serde_json::json!({
+                "leftover": true, "offer": false, "needsChoice": true,
+                "obstacle": "tracked-bram-files",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(super::StateDirRetry::default()).unwrap(),
+            serde_json::json!({
+                "leftover": false, "offer": false, "needsChoice": false, "obstacle": null,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(super::StateHoldObstacle::from_code("some-new-reason")).unwrap(),
+            "some-new-reason"
+        );
+    }
+
+    #[test]
+    fn state_dir_retry_offers_a_clean_leftover() {
+        let root = state_migrate_root();
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.leftover, true);
+        assert_eq!(r.offer, true);
+        assert_eq!(r.needs_choice, false);
+        assert!(r.obstacle.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_dir_retry_asks_for_the_choice_on_a_mixed_folder() {
+        let root = state_migrate_root();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
+            "x",
+        )
+        .unwrap();
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.leftover, true);
+        assert_eq!(r.offer, true);
+        assert_eq!(r.needs_choice, true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_dir_retry_names_a_live_claim() {
+        let root = state_migrate_root();
+        std::fs::write(
+            &root
+                .join(super::BRAM_STATE_DIR_LEGACY)
+                .join(super::INFLIGHT_CLAIM_REL),
+            serde_json::json!({ "ids": ["x"] }).to_string(),
+        )
+        .unwrap();
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.offer, false);
+        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("live-claim"));
+        // A mixed folder with a live claim is refused by the selective path too.
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
+            "x",
+        )
+        .unwrap();
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.offer, false);
+        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("live-claim"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_dir_retry_names_unknown_tracking_and_leftover_staging() {
+        // Not a repo: git can't say what is tracked.
+        let root = state_dir_plan_temp_root();
+        let old = root.join(super::BRAM_STATE_DIR_LEGACY);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("worklist.json"), "{}").unwrap();
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("tracked-unknown"));
+        assert_eq!(r.offer, false);
+        let _ = std::fs::remove_dir_all(&root);
+        // A staging folder left by a crashed selective move.
+        let root = state_migrate_root();
+        std::fs::create_dir_all(root.join(super::STATE_MOVE_STAGING)).unwrap();
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("staging-left"));
+        assert_eq!(r.offer, false);
+        // A failed rollback at startup (STATE_MIGRATE_STARTUP_ROLLBACK_FAILED)
+        // outranks everything.
+        let root2 = state_migrate_root();
+        let r = super::state_dir_retry(&root2, super::unix_now_ms(), true);
+        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("rollback-failed"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn state_dir_retry_refuses_tracked_bram_files() {
+        let root = state_migrate_root();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success())
+        };
+        let tracked = format!("{}/worklist.json", super::BRAM_STATE_DIR_LEGACY);
+        git(&["add", "-f", "--", tracked.as_str()]);
+        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
+        assert_eq!(r.offer, false);
+        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("tracked-bram-files"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // issue-469-retire-resources step 1: the held start's decision.
+    fn hold_facts(holds: bool) -> super::StateHoldFacts {
+        super::StateHoldFacts {
+            project_ok: true,
+            resources_holds_bram_state: holds,
+            tracked_owned: false,
+            staging_left: false,
+        }
+    }
+
+    #[test]
+    fn state_hold_names_each_obstacle() {
+        use super::{state_hold_obstacle as hold, StateMigrateOutcome as O};
+        let f = hold_facts(true);
+        let blocked = O::Blocked {
+            os_error: Some(32),
+            attempts: 10,
+            restored: true,
+        };
+        assert_eq!(
+            hold(&blocked, &f),
+            Some(super::StateHoldObstacle::from_code("blocked"))
+        );
+        assert_eq!(
+            hold(&O::Skipped("tracked-unknown"), &f),
+            Some(super::StateHoldObstacle::from_code("tracked-unknown"))
+        );
+        assert_eq!(
+            hold(&O::Skipped("mixed"), &f),
+            Some(super::StateHoldObstacle::from_code("mixed"))
+        );
+        // Foreign files tracked (none of Bram's): the selective move applies.
+        assert_eq!(
+            hold(&O::Skipped("tracked"), &f),
+            Some(super::StateHoldObstacle::from_code("mixed"))
+        );
+        // Call (b): "Not now" holds like an unanswered folder.
+        assert_eq!(
+            hold(&O::Skipped("declined"), &f),
+            Some(super::StateHoldObstacle::from_code("mixed"))
+        );
+        let owned = super::StateHoldFacts {
+            tracked_owned: true,
+            ..f
+        };
+        assert_eq!(
+            hold(&O::Skipped("tracked"), &owned),
+            Some(super::StateHoldObstacle::from_code("tracked-bram-files"))
+        );
+        assert_eq!(
+            hold(&O::Skipped("tracked-owned"), &owned),
+            Some(super::StateHoldObstacle::from_code("tracked-bram-files"))
+        );
+        assert_eq!(
+            hold(&O::Skipped("live-claim"), &f),
+            Some(super::StateHoldObstacle::from_code("live-claim"))
+        );
+        assert_eq!(
+            hold(&O::Skipped("ignore-write-failed"), &f),
+            Some(super::StateHoldObstacle::from_code("ignore-write-failed"))
+        );
+        let abandoned = O::Abandoned {
+            reason: "mixed",
+            attempts: 2,
+            restored: true,
+        };
+        assert_eq!(
+            hold(&abandoned, &f),
+            Some(super::StateHoldObstacle::from_code("mixed"))
+        );
+        let rolled_back = O::SelectiveFailed {
+            reason: "blocked",
+            os_error: None,
+            entry: "worklist.json".to_string(),
+            moved: 1,
+            rolled_back: true,
+        };
+        assert_eq!(
+            hold(&rolled_back, &f),
+            Some(super::StateHoldObstacle::from_code("blocked"))
+        );
+        // A failed rollback or a leftover staging folder holds even when
+        // resources/ no longer has Bram's files (they're half in staging).
+        let failed = O::SelectiveFailed {
+            reason: "blocked",
+            os_error: None,
+            entry: "worklist.json".to_string(),
+            moved: 1,
+            rolled_back: false,
+        };
+        assert_eq!(
+            hold(&failed, &hold_facts(false)),
+            Some(super::StateHoldObstacle::from_code("rollback-failed"))
+        );
+        let staging = super::StateHoldFacts {
+            staging_left: true,
+            ..hold_facts(false)
+        };
+        assert_eq!(
+            hold(&O::Skipped("staging-exists"), &staging),
+            Some(super::StateHoldObstacle::from_code("staging-left"))
+        );
+        assert_eq!(
+            hold(&O::Skipped("no-old-folder"), &staging),
+            Some(super::StateHoldObstacle::from_code("staging-left"))
+        );
+        // Call (a): a foreign `.bram/` holds, with or without Bram state.
+        assert_eq!(
+            hold(&O::Skipped("foreign-dot-bram"), &f),
+            Some(super::StateHoldObstacle::from_code("foreign-dot-bram"))
+        );
+        assert_eq!(
+            hold(&O::Skipped("foreign-dot-bram"), &hold_facts(false)),
+            Some(super::StateHoldObstacle::from_code("foreign-dot-bram"))
+        );
+    }
+
+    #[test]
+    fn state_hold_is_quiet_when_there_is_nothing_to_hold() {
+        use super::{state_hold_obstacle as hold, StateMigrateOutcome as O};
+        let f = hold_facts(true);
+        let moved = O::Moved {
+            entries: 3,
+            ms: 1,
+            marker_written: true,
+        };
+        let selective = O::MovedSelective {
+            entries: 3,
+            left: 1,
+            marker_written: true,
+        };
+        assert_eq!(hold(&moved, &f), None);
+        assert_eq!(hold(&selective, &f), None);
+        // No Bram state in resources/ (a project's own asset folder).
+        assert_eq!(hold(&O::Skipped("mixed"), &hold_facts(false)), None);
+        assert_eq!(hold(&O::Skipped("no-old-folder"), &hold_facts(false)), None);
+        // Already in .bram/, or not a project folder (issue-448 refuses).
+        assert_eq!(hold(&O::Skipped("already-moved"), &f), None);
+        assert_eq!(hold(&O::Skipped("not-repo"), &f), None);
+        let not_project = super::StateHoldFacts {
+            project_ok: false,
+            ..f
+        };
+        assert_eq!(hold(&O::Skipped("mixed"), &not_project), None);
+        assert_eq!(hold(&O::Skipped("foreign-dot-bram"), &not_project), None);
+    }
+
+    #[test]
+    fn resources_holds_bram_state_ignores_a_projects_own_folder() {
+        let root = state_dir_plan_temp_root();
+        let res = root.join(super::BRAM_STATE_DIR_LEGACY);
+        assert!(!super::resources_holds_bram_state(&root));
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::write(res.join("logo.svg"), "<svg/>").unwrap();
+        std::fs::write(res.join(".gitignore"), "*.tmp\n").unwrap();
+        assert!(!super::resources_holds_bram_state(&root));
+        std::fs::write(res.join("worklist.json"), "{}").unwrap();
+        assert!(super::resources_holds_bram_state(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The mover and the hold together, on disk: a mixed folder (answered
+    // "not-now" or not at all) holds and creates no `.bram/`.
+    #[test]
+    fn state_hold_holds_a_mixed_folder_on_disk() {
+        let root = state_migrate_root();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
+            "x",
+        )
+        .unwrap();
+        let facts = |root: &std::path::Path| super::StateHoldFacts {
+            project_ok: true,
+            resources_holds_bram_state: super::resources_holds_bram_state(root),
+            tracked_owned: !super::state_dir_tracked_owned(root).is_empty(),
+            staging_left: root.join(super::STATE_MOVE_STAGING).exists(),
+        };
+        let outcome = state_migrate(&root, &mut real_rename);
+        assert_eq!(outcome, super::StateMigrateOutcome::Skipped("mixed"));
+        assert_eq!(
+            super::state_hold_obstacle(&outcome, &facts(&root)),
+            Some(super::StateHoldObstacle::Mixed)
+        );
+        super::write_state_move_decision(&root, "not-now", 1).unwrap();
+        let outcome = state_migrate(&root, &mut real_rename);
+        assert_eq!(outcome, super::StateMigrateOutcome::Skipped("declined"));
+        assert_eq!(
+            super::state_hold_obstacle(&outcome, &facts(&root)),
+            Some(super::StateHoldObstacle::Mixed)
+        );
+        assert!(!root.join(super::BRAM_STATE_DIR_NEW).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_hold_names_tracked_bram_files_on_disk() {
+        let root = state_migrate_root();
+        let rel = format!("{}/worklist.json", super::BRAM_STATE_DIR_LEGACY);
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["add", "-f", "--", rel.as_str()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(super::state_dir_tracked_owned(&root), vec![rel]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Call (c): at startup, a leftover claim moves with the folder unless
+    // another Bram is live on this project.
+    #[test]
+    fn startup_move_takes_a_leftover_claim_with_no_live_owner() {
+        let claim = |root: &std::path::Path| {
+            std::fs::write(
+                root.join(super::BRAM_STATE_DIR_LEGACY)
+                    .join(super::INFLIGHT_CLAIM_REL),
+                serde_json::json!({ "ids": ["x"] }).to_string(),
+            )
+            .unwrap();
+        };
+        let run = |root: &std::path::Path, owner_live: bool| {
+            super::migrate_state_dir_with(
+                root,
+                super::unix_now_ms(),
+                &mut real_rename,
+                3,
+                std::time::Duration::ZERO,
+                &move || owner_live,
+            )
+        };
+        let root = state_migrate_root();
+        claim(&root);
+        assert_eq!(
+            run(&root, true),
+            super::StateMigrateOutcome::Skipped("live-claim")
+        );
+        assert!(matches!(
+            run(&root, false),
+            super::StateMigrateOutcome::Moved { .. }
+        ));
+        assert!(root
+            .join(super::BRAM_STATE_DIR_NEW)
+            .join(super::INFLIGHT_CLAIM_REL)
+            .is_file());
+        let _ = std::fs::remove_dir_all(&root);
+        // The selective path weighs the claim the same way.
+        let root = state_migrate_root();
+        claim(&root);
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
+            "x",
+        )
+        .unwrap();
+        super::write_state_move_decision(&root, "move", 1).unwrap();
+        assert_eq!(
+            run(&root, true),
+            super::StateMigrateOutcome::Skipped("live-claim")
+        );
+        assert!(matches!(
+            run(&root, false),
+            super::StateMigrateOutcome::MovedSelective { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // The runtime check (Status, migrate-relaunch's offer) still counts it.
+        let root = state_migrate_root();
+        claim(&root);
+        assert_eq!(
+            super::state_migrate_eligibility(&root, super::unix_now_ms()).err(),
+            Some("live-claim")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_move_probes_no_owner_without_a_claim() {
+        let root = state_migrate_root();
+        let outcome = super::migrate_state_dir_with(
+            &root,
+            super::unix_now_ms(),
+            &mut real_rename,
+            3,
+            std::time::Duration::ZERO,
+            &|| panic!("no claim, so no owner probe"),
+        );
+        assert!(matches!(outcome, super::StateMigrateOutcome::Moved { .. }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_owner_check_reads_the_port_from_the_folder_on_disk() {
+        // issue-469-owner-check-reads-old-port: before the move, the owner a
+        // live-claim check must probe recorded its port in resources/. The
+        // publisher's reader names .bram/ and finds nothing there.
+        let root = state_migrate_root();
+        assert_eq!(super::startup_recorded_port(&root), Some(61455));
+        assert_eq!(super::recorded_bram_port(&root), None);
+        // Once Bram's .bram/ exists, its port file is the one read.
+        let new = root.join(super::BRAM_STATE_DIR_NEW);
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join(super::STATE_MIGRATED_FROM_REL), "resources test").unwrap();
+        std::fs::write(new.join(".bram-port"), "61456").unwrap();
+        assert_eq!(super::startup_recorded_port(&root), Some(61456));
+        // No port file in the folder on disk: nothing to probe.
+        std::fs::remove_file(new.join(".bram-port")).unwrap();
+        assert_eq!(super::startup_recorded_port(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_live_owner_waits_out_the_relaunching_parent() {
+        fn live(
+            recorded: Option<u16>,
+            parent: Option<u16>,
+            probe: &mut dyn FnMut(u16) -> Result<bool, String>,
+            attempts: u32,
+            pause: std::time::Duration,
+        ) -> bool {
+            super::startup_live_owner_with(recorded, parent, probe, attempts, pause).0
+        }
+        let zero = std::time::Duration::ZERO;
+        let mut never = |_: u16| -> Result<bool, String> { panic!("no port, no probe") };
+        assert!(!live(None, Some(1), &mut never, 5, zero));
+        assert!(!live(Some(50000), None, &mut |_| Ok(false), 5, zero));
+        assert!(live(Some(50000), None, &mut |_| Ok(true), 5, zero));
+        // Uncertain counts as live.
+        assert!(live(
+            Some(50000),
+            None,
+            &mut |_| Err("timeout".into()),
+            5,
+            zero
+        ));
+        // The relaunching parent answers twice, then is gone: no live owner.
+        let mut calls = 0;
+        assert!(!live(
+            Some(50000),
+            Some(50000),
+            &mut |_| {
+                calls += 1;
+                Ok(calls < 3)
+            },
+            5,
+            zero
+        ));
+        assert_eq!(calls, 3);
+        // A parent port still live after every probe is a real owner.
+        let mut calls = 0;
+        assert!(live(
+            Some(50000),
+            Some(50000),
+            &mut |_| {
+                calls += 1;
+                Ok(true)
+            },
+            5,
+            zero
+        ));
+        assert_eq!(calls, 5);
+        // Another Bram (not the parent) is called live on the first probe.
+        let mut calls = 0;
+        assert!(live(
+            Some(50001),
+            Some(50000),
+            &mut |_| {
+                calls += 1;
+                Ok(true)
+            },
+            5,
+            zero
+        ));
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -97246,7 +100040,22 @@ mod worklist_authorization_tests {
         // Both folders present.
         let root = state_migrate_root();
         std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_NEW).join(".gitignore"),
+            "*\n",
+        )
+        .unwrap();
         skipped(&root, "already-moved");
+        // A `.bram/` with no Bram marker is someone else's (judell/bram#469):
+        // never "already moved", and nothing is renamed or written into it.
+        let root = state_migrate_root();
+        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
+        std::fs::write(
+            root.join(super::BRAM_STATE_DIR_NEW).join("index.json"),
+            "{}",
+        )
+        .unwrap();
+        skipped(&root, "foreign-dot-bram");
         // A foreign entry: the mixed-folder dialog's case.
         let root = state_migrate_root();
         std::fs::write(
@@ -97258,7 +100067,9 @@ mod worklist_authorization_tests {
         // A live claim.
         let root = state_migrate_root();
         std::fs::write(
-            resource_relative_path(&root, super::INFLIGHT_CLAIM_REL),
+            &root
+                .join(super::BRAM_STATE_DIR_LEGACY)
+                .join(super::INFLIGHT_CLAIM_REL),
             r#"{"ids":["some-item"]}"#,
         )
         .unwrap();
@@ -97300,7 +100111,9 @@ mod worklist_authorization_tests {
         // Codex review: the first rename is blocked, and while it waits a
         // running instance writes a claim. The retry must not move it.
         let root = state_migrate_root();
-        let claim = resource_relative_path(&root, super::INFLIGHT_CLAIM_REL);
+        let claim = &root
+            .join(super::BRAM_STATE_DIR_LEGACY)
+            .join(super::INFLIGHT_CLAIM_REL);
         let mut calls = 0;
         let outcome = state_migrate(&root, &mut |from, to| {
             calls += 1;
@@ -97529,6 +100342,9 @@ mod worklist_authorization_tests {
         for (name, src) in [
             ("lib.rs", include_str!("lib.rs")),
             ("worklist_state.rs", include_str!("worklist_state.rs")),
+            // issue-469-retire-resources: the guard reads `.bram/` only.
+            ("guard.rs", include_str!("guard.rs")),
+            ("guard_policy.rs", include_str!("guard_policy.rs")),
         ] {
             for (i, line) in src.lines().enumerate() {
                 if line.contains(marker) {
@@ -97543,6 +100359,87 @@ mod worklist_authorization_tests {
             offenders.is_empty(),
             "state-folder literals outside the resolver (use bram_state_dir / \
              resource_relative_path / bram_state_rel, or mark the line):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    // issue-469-retire-resources step 2: `.bram/` is the state folder, and
+    // the pre-0.8.4 name is read only by the mover, its plan and the held
+    // start. Outside test modules, the constant may appear only inside these
+    // functions (and its own declaration); a new reader of the old folder
+    // fails here. The guard has no such constant at all.
+    #[test]
+    fn state_dir_legacy_name_stays_in_the_mover() {
+        const ALLOWED: &[&str] = &[
+            // The resolver's two read-only answers, and the mover's view.
+            "bram_state_dir_name_held",
+            "state_dir_on_disk_name",
+            // The plan (GET /__state-dir/plan, Status, the CLI).
+            "state_dir_nested",
+            "state_dir_plan",
+            "state_dir_pending",
+            "state_dir_left_behind",
+            "state_dir_tracked_owned",
+            "state_dir_retry",
+            // The mixed-folder answer, which the mover reads.
+            "state_move_decision",
+            "handle_state_move_decision",
+            "write_state_move_decision",
+            // The mover, and the new-project check beside it.
+            "ensure_new_state_dir_with_home",
+            "state_migrate_eligibility_with",
+            "migrate_state_dir_with",
+            "migrate_state_dir_selective",
+            // The held start.
+            "resources_holds_bram_state",
+            // Names a leftover home scaffold for deletion; reads no state.
+            "stray_home_scaffold_marker",
+        ];
+        let needle = concat!("BRAM_STATE_DIR_", "LEGACY");
+        let src: &str = include_str!("lib.rs");
+        let (mut func, mut in_test, mut prev) = (String::new(), false, "");
+        let mut offenders: Vec<String> = Vec::new();
+        for (i, line) in src.lines().enumerate() {
+            if prev.trim() == "#[cfg(test)]" && line.starts_with("mod ") {
+                in_test = true;
+            }
+            if in_test && line == "}" {
+                in_test = false;
+            }
+            let decl = line
+                .trim_start_matches("pub ")
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("async ");
+            if let Some(rest) = decl.strip_prefix("fn ") {
+                func = rest
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            let declaration = line.starts_with(concat!("const BRAM_STATE_DIR_", "LEGACY"));
+            if !in_test
+                && line.contains(needle)
+                && !declaration
+                && !ALLOWED.contains(&func.as_str())
+            {
+                offenders.push(format!("lib.rs:{} (in {}): {}", i + 1, func, line.trim()));
+            }
+            prev = line;
+        }
+        for (name, guard_src) in [
+            ("guard.rs", include_str!("guard.rs")),
+            ("guard_policy.rs", include_str!("guard_policy.rs")),
+        ] {
+            for (i, line) in guard_src.lines().enumerate() {
+                if line.contains(concat!("STATE_DIR_", "LEGACY")) {
+                    offenders.push(format!("{}:{}: {}", name, i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "the pre-0.8.4 state folder read outside the mover, its plan and the hold:\n{}",
             offenders.join("\n")
         );
     }
@@ -103193,12 +106090,34 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         );
     }
 
+    // issue-469-retire-resources step 2: no state write while the start is
+    // held. The trace is off then, so stderr.
+    let held_refusal = if gate_refusal.is_none() {
+        held_write_refusal(&method, path, state_hold())
+    } else {
+        None
+    };
+    if let Some(obstacle) = held_refusal {
+        eprintln!(
+            "[state-hold] op=refuse-write method={} path=/{} obstacle={}",
+            method, path, obstacle
+        );
+    }
+
     // POST-only routes (route_request is GET-only).
     let (status, content_type, body) = if gate_refusal.is_some() {
         (
             403,
             "text/plain; charset=utf-8",
             b"forbidden: cross-origin caller".to_vec(),
+        )
+    } else if let Some(obstacle) = held_refusal {
+        (
+            409,
+            "application/json; charset=utf-8",
+            serde_json::json!({ "ok": false, "held": obstacle })
+                .to_string()
+                .into_bytes(),
         )
     } else if path == "__self-update" {
         // clickable-update-from-banner: start the install flow (idempotent
@@ -103413,6 +106332,23 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
                 b"no project root".to_vec(),
             )
         }
+    } else if path == "__state-dir/migrate-relaunch" {
+        // issue-469-leftover-folder-reported: Status's Migrate and relaunch.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else if let Some(root) = project_root(Some(app)) {
+            let out = handle_state_migrate_relaunch(app, &root);
+            if out.0 == 200 {
+                emit_replayable_signal(app, "state-dir-changed");
+            }
+            out
+        } else {
+            (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            )
+        }
     } else if path == "__menu/permission/clear" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
@@ -103612,7 +106548,84 @@ const STATE_CHANGING_GET_PATHS: &[&str] = &[
     "__startup-ready",    // emits startup events
 ];
 
+// POST routes that cannot change state because the engine enforces read-only
+// (for `query`: read-only open plus `PRAGMA query_only`, #355), so a project
+// page's own loopback origin may call them. Hand-kept like its sibling above.
+const READ_ONLY_POST_PATHS: &[&str] = &["query"];
+
+// issue-469-retire-resources step 2: the routes that may still change
+// something while the start is held. None of them writes Bram's state: the
+// hold's own Move / Retry (migrate-relaunch, and Status's decision, which
+// writes the mover's answer into the old folder by its literal name), a
+// self-update (a newer Bram is a way out), the pane's trace (off under a
+// hold), its reload, and the startup-ready signal.
+const HELD_ALLOWED_PATHS: &[&str] = &[
+    "__state-dir/migrate-relaunch",
+    "__state-dir/decision",
+    "__self-update",
+    "__self-update/relaunch",
+    "__trace/pane",
+    "__pane/flush",
+    "__startup-ready",
+];
+
+// Why this process may not write Bram's state: the held start's obstacle, or
+// the issue-448 refusal's kind (home, not-git, subfolder). None in a
+// writable project. The resolver reads `resources/` then
+// (bram_state_dir_name_held). Only a hold refuses writes outright
+// (held_write_refusal, held_command_refusal); a refused launch keeps its
+// pre-retirement behavior, writing to `resources/`, never a `.bram/` with no
+// marker, which a later launch would read as another tool's.
+//
+// STATE_HOLD is set once at startup, right after the mover, in every launch;
+// unset (unit tests, the CLI, the mover itself) reads as writable.
+fn state_write_obstacle() -> Option<&'static str> {
+    if let Some(obstacle) = *STATE_HOLD.get()? {
+        return Some(obstacle.as_str());
+    }
+    match project_folder() {
+        ProjectFolder::Ok => None,
+        other => Some(other.kind()),
+    }
+}
+
+// The loopback gate's hold half, pure: Some(obstacle) when a request that
+// changes state (request_changes_state) arrives while `obstacle` holds and
+// isn't one of HELD_ALLOWED_PATHS. Every route added later is refused by
+// default.
+fn held_write_refusal(
+    method: &str,
+    path: &str,
+    obstacle: Option<StateHoldObstacle>,
+) -> Option<StateHoldObstacle> {
+    let obstacle = obstacle?;
+    (request_changes_state(method, path) && !HELD_ALLOWED_PATHS.contains(&path)).then_some(obstacle)
+}
+
+// The same refusal for the pane's Tauri commands that write state (a turn,
+// a feedback draft, an agent switch or new session, a push). Under a hold
+// no agent runs, so nothing is lost; the terminal's own keystrokes
+// (pty_write) are not refused.
+fn held_command_refusal(command: &str) -> Result<(), String> {
+    match state_hold() {
+        Some(obstacle) => {
+            eprintln!(
+                "[state-hold] op=refuse-write command={} obstacle={}",
+                command, obstacle
+            );
+            Err(format!(
+                "held: Bram hasn't started on this project ({})",
+                obstacle
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
 fn request_changes_state(method: &str, path: &str) -> bool {
+    if method == "POST" && READ_ONLY_POST_PATHS.contains(&path) {
+        return false;
+    }
     !matches!(method, "GET" | "HEAD" | "OPTIONS") || STATE_CHANGING_GET_PATHS.contains(&path)
 }
 
@@ -103711,6 +106724,39 @@ mod cors_origin_tests {
         );
         assert_eq!(
             loopback_gate_refusal("POST", "__self-update", evil, h, p),
+            Some("foreign-origin")
+        );
+        // read-only POST: a page's own loopback origin may call /query
+        assert_eq!(
+            loopback_gate_refusal("POST", "query", Some("http://127.0.0.1:57373"), h, p),
+            None
+        );
+        assert_eq!(
+            loopback_gate_refusal("POST", "query", Some("bramapp://localhost"), h, p),
+            None
+        );
+        assert_eq!(
+            loopback_gate_refusal(
+                "POST",
+                "query",
+                Some("http://127.0.0.1:57373"),
+                Some("evil.example:5000"),
+                p
+            ),
+            Some("bad-host")
+        );
+        assert_eq!(
+            loopback_gate_refusal(
+                "POST",
+                "__worklist/reorder",
+                Some("http://127.0.0.1:57373"),
+                h,
+                p
+            ),
+            Some("foreign-origin")
+        );
+        assert_eq!(
+            loopback_gate_refusal("GET", "__enhance/run", Some("http://127.0.0.1:57373"), h, p),
             Some("foreign-origin")
         );
         // legitimate
@@ -104299,15 +107345,42 @@ pub fn run() {
             // judell/bram#469: move resources/ to .bram/ before anything
             // opens a file under it. Traced after prepare_bram_trace_log.
             let state_migrate_lines = startup_project_root.as_deref().map(|root| {
-                let outcome = if project_folder().is_ok() {
+                let (outcome, owner_line) = if project_folder().is_ok() {
                     migrate_state_dir(root)
                 } else {
-                    StateMigrateOutcome::Skipped("not-repo")
+                    (StateMigrateOutcome::Skipped("not-repo"), None)
                 };
-                let lines = state_migrate_trace_lines(&outcome);
+                // Kept for GET /__state-dir/plan, so Status can say why a
+                // folder is still in resources/ without parsing the trace.
+                let outcome_json = state_migrate_outcome_json(&outcome, unix_now_ms());
+                let _ = STATE_MIGRATE_STARTUP.set(outcome_json.clone());
+                let _ = STATE_MIGRATE_STARTUP_ROLLBACK_FAILED.set(matches!(
+                    outcome,
+                    StateMigrateOutcome::SelectiveFailed {
+                        rolled_back: false,
+                        ..
+                    }
+                ));
+                // issue-469-retire-resources: no move and Bram's state still
+                // in resources/ holds this launch (project_writable).
+                let hold = state_hold_obstacle(&outcome, &state_hold_facts(root));
+                let _ = STATE_HOLD.set(hold);
+                if let Some(obstacle) = hold {
+                    record_state_hold(app.handle(), root, obstacle, &outcome);
+                }
+                let mut lines = state_migrate_trace_lines(&outcome);
+                lines.extend(owner_line);
+                // A new project starts in `.bram/`: only when the mover had
+                // nothing to move (never after a move, block or abandon), and
+                // never under a hold.
+                if project_writable() && matches!(outcome, StateMigrateOutcome::Skipped(_)) {
+                    if let Some(reason) = ensure_new_state_dir(root) {
+                        lines.push(format!("op=created-new reason={}", reason));
+                    }
+                }
                 // Only an outcome the trace can't record goes to stderr: outside
-                // a project folder nothing is traced at all.
-                if matches!(outcome, StateMigrateOutcome::Skipped("not-repo")) {
+                // a project folder, or under a hold, nothing is traced at all.
+                if matches!(outcome, StateMigrateOutcome::Skipped("not-repo")) || hold.is_some() {
                     for line in &lines {
                         eprintln!("[state-migrate] {}", line);
                     }
@@ -104377,8 +107450,12 @@ pub fn run() {
                 if let Some(line) = fold_untracked_root_settings(proj) {
                     append_bram_trace_line(app.handle(), "state-migrate", &line);
                 }
-                let line = state_settings_note(app.handle(), proj);
-                append_bram_trace_line(app.handle(), "state-migrate", &line);
+                // issue-469-retire-resources: queues a host note, a state
+                // write; not under a hold.
+                if project_writable() {
+                    let line = state_settings_note(app.handle(), proj);
+                    append_bram_trace_line(app.handle(), "state-migrate", &line);
+                }
             }
             if test_drive_enabled() {
                 append_bram_trace_line(app.handle(), "test-drive", "op=enabled env=BRAM_TEST_DRIVE");
@@ -104396,11 +107473,18 @@ pub fn run() {
             // Remove any stale inflight sentinel from a prior session
             // that didn't complete cleanly. Refs #84.
             note_process_start();
-            cleanup_stale_inflight_claim(app.handle());
-            cleanup_stale_turn_context(app.handle());
-            // Remove any stale Codex lifecycle intent/result files from a
-            // prior session. Refs #130.
-            cleanup_stale_worklist_intent(app.handle());
+            // issue-469-retire-resources: a held start leaves the old folder
+            // as found. Its claim files are the next startup's to weigh
+            // (call (c)), and under a live-claim hold they belong to the
+            // other, live Bram. The stale-state cleanups below are skipped.
+            let state_writable = project_writable();
+            if state_writable {
+                cleanup_stale_inflight_claim(app.handle());
+                cleanup_stale_turn_context(app.handle());
+                // Remove any stale Codex lifecycle intent/result files from a
+                // prior session. Refs #130.
+                cleanup_stale_worklist_intent(app.handle());
+            }
             // Windows self-update leaves renamed-aside *.exe.old files
             // (clickable-update-from-banner); delete them best-effort.
             cleanup_self_update_leftovers();
@@ -104414,11 +107498,13 @@ pub fn run() {
             // survives relaunch (its turn's pty-intent does not, by #86's
             // design), so name it at startup too — the trace dedupe keeps
             // this and the board serve from double-logging one record.
-            let _ = stranded_approval_ids(app.handle());
-            harmonize_antigravity_members_at_startup(app.handle().clone());
-            // Remove any stale pty-intent queue from a prior session so
-            // its intents don't replay into the fresh PTY. Refs #86.
-            cleanup_stale_pty_intents(app.handle());
+            if state_writable {
+                let _ = stranded_approval_ids(app.handle());
+                harmonize_antigravity_members_at_startup(app.handle().clone());
+                // Remove any stale pty-intent queue from a prior session so
+                // its intents don't replay into the fresh PTY. Refs #86.
+                cleanup_stale_pty_intents(app.handle());
+            }
             // issue-338: warm the forge-notifications snapshot in the
             // background so opening Awaiting You never waits on gh, then
             // keep it fresh on a 90s cadence, emitting needs-you-changed
@@ -104583,6 +107669,15 @@ pub fn run() {
                          startup scaffold (port files, trace directory) not written \
                          (issues #353, #448)",
                         project_folder().kind(),
+                        proj.display()
+                    );
+                } else if let Some(obstacle) = state_hold() {
+                    // issue-469-retire-resources: a held start publishes no
+                    // port, so no guard or plugin finds this instance.
+                    eprintln!(
+                        "[bram] op=refuse-scaffold reason=state-held obstacle={} root={} — \
+                         Bram's state is still in resources/; port files not written",
+                        obstacle,
                         proj.display()
                     );
                 } else if wait_for_loopback_http(port, 5000) {
@@ -107135,9 +110230,59 @@ mod attribution_pathspec_tests {
 #[cfg(test)]
 mod host_note_tests {
     use super::{
-        close_withdrawn_note_text, host_notes_without, prepend_host_notes, read_host_notes,
-        turn_accepts_host_notes, write_host_notes, HostNote,
+        close_withdrawn_note_text, host_notes_dropping_kind, host_notes_with_queued,
+        host_notes_without, prepend_host_notes, read_host_notes, turn_accepts_host_notes,
+        write_host_notes, HostNote,
     };
+
+    fn kind_note(id: &str, kind: &str) -> HostNote {
+        HostNote {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            text: id.to_string(),
+            created_at_ms: 1,
+        }
+    }
+
+    // A fact kind keeps only its newest note. Fails if state-folder-moved
+    // appends (the demo's doubled prefix).
+    #[test]
+    fn a_fact_kind_queues_one_note_the_newest() {
+        let start = vec![
+            kind_note("a", "state-folder-moved"),
+            kind_note("x", "issue-close-withdrawn"),
+        ];
+        let (out, replaced) = host_notes_with_queued(start, kind_note("b", "state-folder-moved"));
+        assert_eq!(replaced, vec!["a".to_string()]);
+        let ids: Vec<&str> = out.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["x", "b"]);
+    }
+
+    // An event kind still appends: each withdrawn close must be told.
+    #[test]
+    fn an_event_kind_still_appends() {
+        let start = vec![kind_note("a", "issue-close-withdrawn")];
+        let (out, replaced) =
+            host_notes_with_queued(start, kind_note("b", "issue-close-withdrawn"));
+        assert!(replaced.is_empty());
+        assert_eq!(out.len(), 2);
+    }
+
+    // A new session drops only state-folder-moved notes.
+    #[test]
+    fn dropping_a_kind_keeps_the_others() {
+        let start = vec![
+            kind_note("a", "state-folder-moved"),
+            kind_note("x", "issue-close-withdrawn"),
+            kind_note("b", "state-folder-moved"),
+        ];
+        let (kept, dropped) = host_notes_dropping_kind(start, "state-folder-moved");
+        assert_eq!(dropped, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(kept, vec![kind_note("x", "issue-close-withdrawn")]);
+        let (same, none) = host_notes_dropping_kind(kept.clone(), "state-folder-moved");
+        assert!(none.is_empty());
+        assert_eq!(same, kept);
+    }
 
     fn note(id: &str, text: &str) -> HostNote {
         HostNote {
@@ -108460,5 +111605,3081 @@ mod index_lock_retry_tests {
         );
         assert_eq!(calls, 1);
         assert!(!index_lock_gave_up(&out.unwrap_err()));
+    }
+}
+
+// --- issue-483-task-candidates-report ----------------------------------
+//
+// Read-only report: which shell commands recur across this project's agent
+// sessions, after Bram's own traffic, forge/git traffic and read-only
+// investigation are set aside. `task_candidates_core` is pure (no filesystem,
+// no AppHandle); the wrappers below gather steps from session files.
+
+#[derive(Clone, Debug)]
+struct TaskStep {
+    // One raw shell command as the transcript shows it (a tool call).
+    command: String,
+    agent: String,
+    session: String,
+    ts_ms: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TaskSpelling {
+    text: String,
+    runs: usize,
+    name: String,
+    // issue-483-save-as-task: what a saved Makefile says this spelling is
+    // now (`make rust-tests-module M=x`, or "not a task"); None when unsaved.
+    now: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TaskCandidate {
+    key: String,
+    runs: usize,
+    sessions: usize,
+    agents: Vec<String>,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    spellings: Vec<TaskSpelling>,
+    // issue-483-save-as-task: the Makefile targets this candidate is saved as.
+    saved_as: Vec<String>,
+    // The Makefile lines (1-based, inclusive) the saved targets occupy.
+    saved_lines: Option<[usize; 2]>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TaskCandidatesReport {
+    commands: usize,
+    steps: usize,
+    sessions: usize,
+    excluded: [usize; 5], // bramProtocol, forge, git, shell, notACommand
+    candidates: Vec<TaskCandidate>,
+    excluded_steps: Vec<(String, &'static str, usize)>,
+    // issue-483-save-as-task: `make <target>` steps in the walk, by target
+    // name ("" for a bare `make`, the default goal): runs and sessions.
+    make_runs: HashMap<String, (usize, BTreeSet<String>)>,
+}
+
+const TASK_BUCKETS: [&str; 5] = ["bramProtocol", "forge", "git", "shell", "notACommand"];
+// issue-483-tasks-runnable-first-word: the bucket for steps that aren't
+// commands at all (a line of a multi-line script, text split out of a
+// message, a hashtable entry).
+const TASK_BUCKET_NOT_A_COMMAND: usize = 4;
+const TASK_MIN_RUNS: usize = 3;
+const TASK_SPELLINGS_MAX: usize = 8;
+const TASK_EXCLUDED_STEPS_MAX: usize = 200;
+const TASK_CANDIDATES_MAX: usize = 500;
+
+// The Transcript shows single-line commands broken after `|`; undo that so a
+// pipeline stays one step. Other newlines are step boundaries.
+fn task_join_pipe_continuations(command: &str) -> String {
+    let text = command.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    for line in text.lines() {
+        // A trailing backslash continues the command on the next line.
+        if let Some(stripped) = line.strip_suffix('\\') {
+            out.push_str(stripped);
+            out.push(' ');
+            continue;
+        }
+        out.push_str(line);
+        // A heredoc body is data, not commands: stop at the line that opens it.
+        if line.contains("<<") {
+            out.push('\n');
+            break;
+        }
+        if line.trim_end().ends_with('|') {
+            out.push(' ');
+        } else {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+// Quote-aware split on `&&`, `;` and newline. `|` and `||` are not split
+// points: a pipeline is one step.
+fn task_split_steps(command: &str) -> Vec<String> {
+    let text = task_join_pipe_continuations(command);
+    let chars: Vec<char> = text.chars().collect();
+    let mut steps: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    let flush = |cur: &mut String, steps: &mut Vec<String>| {
+        let t = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !t.is_empty() {
+            steps.push(t);
+        }
+        cur.clear();
+    };
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && quote != Some('\'') {
+            cur.push(ch);
+            if let Some(n) = chars.get(i + 1) {
+                cur.push(*n);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ';' || ch == '\n' {
+            flush(&mut cur, &mut steps);
+            i += 1;
+            continue;
+        }
+        if ch == '&' && chars.get(i + 1) == Some(&'&') {
+            flush(&mut cur, &mut steps);
+            i += 2;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    flush(&mut cur, &mut steps);
+    steps
+}
+
+// Whitespace collapsed, the absolute project root made relative. `$VAR`
+// paths are left as written.
+fn task_normalize_step(step: &str, root: &str) -> String {
+    let collapsed = step.split_whitespace().collect::<Vec<_>>().join(" ");
+    let root = root.trim_end_matches('/');
+    if root.is_empty() || root == "/" {
+        return collapsed;
+    }
+    let mut out = String::new();
+    let mut rest = collapsed.as_str();
+    while let Some(pos) = rest.find(root) {
+        let before_ok = rest[..pos]
+            .chars()
+            .last()
+            .map(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/'))
+            .unwrap_or(true);
+        let after = &rest[pos + root.len()..];
+        out.push_str(&rest[..pos]);
+        if !before_ok {
+            out.push_str(root);
+            rest = after;
+            continue;
+        }
+        if let Some(stripped) = after.strip_prefix('/') {
+            rest = stripped;
+        } else if after
+            .chars()
+            .next()
+            .map(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+            .unwrap_or(true)
+        {
+            out.push('.');
+            rest = after;
+        } else {
+            out.push_str(root);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn task_tokens(step: &str) -> Vec<&str> {
+    let mut toks: Vec<&str> = step.split_whitespace().collect();
+    // Loop and branch keywords that lead a line of a multi-line script.
+    while let Some(t) = toks.first() {
+        if matches!(*t, "do" | "then" | "else" | "elif") && toks.len() > 1 {
+            toks.remove(0);
+        } else {
+            break;
+        }
+    }
+    // Wrappers are not the command: leading VAR=value assignments, `env`
+    // with its `-u VAR` / VAR=value args, sudo, time, nice, caffeinate, nohup.
+    let is_assign = |t: &str| {
+        t.split_once('=')
+            .map(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(false)
+            && !t.starts_with('-')
+    };
+    loop {
+        let Some(t) = toks.first().copied() else {
+            break;
+        };
+        if toks.len() <= 1 {
+            break;
+        }
+        let tbase = t.rsplit('/').next().unwrap_or(t);
+        if is_assign(t) {
+            // `F=$(sqlite3 …)`: the command is inside the substitution.
+            let value = t.split_once('=').map(|(_, v)| v).unwrap_or("");
+            match value.strip_prefix("$(").or_else(|| value.strip_prefix('`')) {
+                Some(rest) if !rest.is_empty() => toks[0] = rest,
+                _ => {
+                    toks.remove(0);
+                }
+            }
+        } else if tbase == "env" {
+            toks.remove(0);
+            while let Some(a) = toks.first().copied() {
+                if toks.len() <= 1 {
+                    break;
+                }
+                if a == "-u" && toks.len() > 2 {
+                    toks.drain(0..2);
+                } else if a.starts_with('-') || is_assign(a) {
+                    toks.remove(0);
+                } else {
+                    break;
+                }
+            }
+        } else if matches!(tbase, "sudo" | "time" | "nice" | "caffeinate" | "nohup") {
+            toks.remove(0);
+            while let Some(a) = toks.first().copied() {
+                if toks.len() <= 1 || !a.starts_with('-') {
+                    break;
+                }
+                toks.remove(0);
+                if a == "-n" && toks.len() > 1 && toks[0].chars().all(|c| c.is_ascii_digit()) {
+                    toks.remove(0);
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    toks
+}
+
+fn task_is_bram_protocol(step: &str) -> bool {
+    let loopback = step.contains("127.0.0.1:") || step.contains("localhost:");
+    if loopback && step.contains("/__") {
+        return true;
+    }
+    if step.contains(".bram/") || step.contains(".bram-port") {
+        return true;
+    }
+    const STATE: [&str; 6] = [
+        "worklist.json",
+        "worklist-drafts",
+        "worklist-history",
+        "feedback-drafts",
+        "outbound-turns",
+        "bram-traces",
+    ];
+    // Historical command text named the pre-0.8.4 state folder by its old
+    // name; this matches what agents typed, not where the folder is now.
+    let old_state = step.contains("resources/"); // state-dir: literal ok (text agents typed before 0.8.4)
+    if old_state && STATE.iter().any(|s| step.contains(s)) {
+        return true;
+    }
+    let scratch =
+        step.contains("/scratchpad/") || step.contains("/tmp/") || step.contains("/private/tmp");
+    if scratch && loopback && step.contains("curl") {
+        return true;
+    }
+    // A request body being built for one of those: `jq -n … > …/scratchpad/…`.
+    if scratch && step.contains("jq -n") && step.contains('>') {
+        return true;
+    }
+    false
+}
+
+// A path under a temp or scratch directory, or under a shell variable that
+// names one (`$S/…`, `$T/…`: the sessions' scratchpad and temp shorthands).
+fn task_is_scratch_path(tok: &str) -> bool {
+    tok.starts_with("/private/tmp/")
+        || tok.starts_with("/tmp/")
+        || tok.starts_with("/var/folders/")
+        || tok.contains("/scratchpad/")
+        || (tok.starts_with('$') && tok.contains('/'))
+}
+
+fn task_bucket(step: &str) -> Option<usize> {
+    if task_is_bram_protocol(step) {
+        return Some(0);
+    }
+    let toks = task_tokens(step);
+    let first = toks.first().copied().unwrap_or("");
+    // Windows paths end in `\` and executables in `.exe` (judell/bram#483:
+    // a Windows report listed `git.exe` and PowerShell cmdlets as tasks).
+    let base_raw = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let base_owned = base_raw.to_ascii_lowercase();
+    let base = base_owned.strip_suffix(".exe").unwrap_or(&base_owned);
+    if base == "gh" || base == "glab" {
+        return Some(1);
+    }
+    if base == "git" {
+        return Some(2);
+    }
+    // curl/wget/nc to this machine: Bram's routes under /__, else a local probe.
+    if matches!(base, "curl" | "wget" | "nc" | "ncat")
+        && (step.contains("127.0.0.1") || step.contains("localhost"))
+    {
+        return Some(if step.contains("/__") { 0 } else { 3 });
+    }
+    // Reads, edits, process and file chores, plumbing, inline one-liners and
+    // fragments of multi-line scripts: none is a recurring project task.
+    const SHELL: &[&str] = &[
+        "ls",
+        "cat",
+        "grep",
+        "rg",
+        "head",
+        "tail",
+        "find",
+        "wc",
+        "jq",
+        "stat",
+        "which",
+        "echo",
+        "readlink",
+        "awk",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "cd",
+        "pwd",
+        "export",
+        "sed",
+        "date",
+        "hostname",
+        "lsof",
+        "ps",
+        "pgrep",
+        "pkill",
+        "kill",
+        "du",
+        "df",
+        "shasum",
+        "sha256sum",
+        "md5",
+        "cmp",
+        "diff",
+        "chmod",
+        "touch",
+        "rm",
+        "mv",
+        "cp",
+        "ln",
+        "mkdir",
+        "open",
+        "say",
+        "osascript",
+        "sleep",
+        "true",
+        "false",
+        "xattr",
+        "file",
+        "basename",
+        "dirname",
+        "realpath",
+        "uname",
+        "sw_vers",
+        "caffeinate",
+        "defaults",
+        "launchctl",
+        "security",
+        "pbcopy",
+        "pbpaste",
+        "tee",
+        "xargs",
+        "column",
+        "paste",
+        "comm",
+        "for",
+        "while",
+        "until",
+        "if",
+        "case",
+        "done",
+        "fi",
+        "esac",
+        "exit",
+        "printf",
+        "nl",
+        "test",
+        "set",
+        "unset",
+        "trap",
+        "read",
+        "local",
+        "wait",
+        "const",
+        "let",
+        "var",
+        "await",
+        "return",
+        "source",
+        "[",
+        "[[",
+        "break",
+        "continue",
+        "do",
+        "then",
+        "else",
+        "elif",
+        "command",
+        "type",
+        "sqlite3",
+    ];
+    if SHELL.contains(&base) {
+        return Some(3);
+    }
+    // PowerShell's looking-around and tidying cmdlets, and their aliases,
+    // compared without case (Windows sessions, 2026-11-12).
+    const POWERSHELL: &[&str] = &[
+        "get-content",
+        "set-content",
+        "add-content",
+        "get-childitem",
+        "get-item",
+        "get-itemproperty",
+        "test-path",
+        "resolve-path",
+        "join-path",
+        "split-path",
+        "set-location",
+        "get-location",
+        "push-location",
+        "pop-location",
+        "select-string",
+        "select-object",
+        "where-object",
+        "foreach-object",
+        "sort-object",
+        "measure-object",
+        "group-object",
+        "format-table",
+        "format-list",
+        "out-null",
+        "out-file",
+        "out-string",
+        "write-host",
+        "write-output",
+        "new-item",
+        "remove-item",
+        "copy-item",
+        "move-item",
+        "rename-item",
+        "get-process",
+        "stop-process",
+        "start-sleep",
+        "get-date",
+        "get-command",
+        "get-filehash",
+        "get-acl",
+        "get-volume",
+        "get-psdrive",
+        "clear-host",
+        "gci",
+        "gc",
+        "sls",
+        "dir",
+        "del",
+        "copy",
+        "move",
+        "ren",
+        "md",
+        "rd",
+        "cls",
+        "where",
+        "findstr",
+        "tasklist",
+        "taskkill",
+    ];
+    if POWERSHELL.contains(&base) {
+        return Some(3);
+    }
+    // A helper left in a scratch or temp directory is not a project task.
+    // Checked on the command itself and on the script an interpreter runs
+    // (`node /private/tmp/x.mjs`, `python3 $S/harness/serve.py`): the
+    // recipe key would otherwise be that path, and xmlui's report had 7
+    // such rows of 40 (tasks-page-prioritizes, 2026-11-09).
+    if task_is_scratch_path(first) {
+        return Some(3);
+    }
+    if matches!(
+        base,
+        "python"
+            | "python3"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "node"
+            | "pwsh"
+            | "powershell"
+            | "ruby"
+            | "perl"
+            | "deno"
+            | "bun"
+            | "uv"
+    ) {
+        if let Some(script) = toks.iter().skip(1).find(|t| !t.starts_with('-')) {
+            if task_is_scratch_path(script) {
+                return Some(3);
+            }
+        }
+    }
+    // Not a plausible command word (leaked fragments like `i<rs.length`).
+    if first.is_empty()
+        || first.starts_with('-')
+        || !first
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | '-'))
+    {
+        return Some(3);
+    }
+    if step.contains("<<") {
+        return Some(3);
+    }
+    // Inline one-liners: `python3 -I -c …`, `node -e …`, `bash -c …`.
+    if matches!(
+        base,
+        "python" | "python3" | "node" | "perl" | "ruby" | "bash" | "sh" | "zsh"
+    ) && toks
+        .iter()
+        .skip(1)
+        .take_while(|t| t.starts_with('-'))
+        .any(|t| matches!(*t, "-c" | "-e" | "-ce" | "-pe" | "-ne"))
+    {
+        return Some(3);
+    }
+    None
+}
+
+fn task_looks_like_path(tok: &str) -> bool {
+    tok.contains('/')
+        || [".sh", ".py", ".js", ".ts", ".rb", ".ps1", ".pl", ".mjs"]
+            .iter()
+            .any(|e| tok.ends_with(e))
+}
+
+fn task_strip_dot_slash(tok: &str) -> String {
+    match tok.strip_prefix("./") {
+        Some(rest) if rest.contains('/') => rest.to_string(),
+        _ => tok.to_string(),
+    }
+}
+
+fn task_recipe_key(step: &str) -> String {
+    let toks = task_tokens(step);
+    let Some(first) = toks.first().copied() else {
+        return String::new();
+    };
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let non_flag = |from: usize| -> Option<&str> {
+        toks.iter()
+            .skip(from)
+            .copied()
+            .find(|t| !t.starts_with('-'))
+    };
+    match base {
+        "python" | "python3" | "bash" | "sh" | "zsh" | "node" | "pwsh" | "powershell" | "ruby"
+        | "perl" | "deno" | "bun" | "uv" => {
+            let mut i = 1;
+            while i < toks.len() {
+                let t = toks[i];
+                if t == "--check" && base == "node" {
+                    return "node --check".to_string();
+                }
+                if t == "-m" {
+                    return match toks.get(i + 1) {
+                        Some(m) => format!("{} -m {}", first, m),
+                        None => first.to_string(),
+                    };
+                }
+                if t == "-c" || t == "-e" || t == "-Command" {
+                    return format!("{} {}", first, t);
+                }
+                if t == "-File" {
+                    if let Some(f) = toks.get(i + 1) {
+                        return task_strip_dot_slash(f);
+                    }
+                }
+                if t.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if task_looks_like_path(t) {
+                    return task_strip_dot_slash(t);
+                }
+                return first.to_string();
+            }
+            first.to_string()
+        }
+        "cargo" => {
+            let sub = toks
+                .iter()
+                .skip(1)
+                .copied()
+                .find(|t| !t.starts_with('-') && !t.starts_with('+'));
+            match sub {
+                Some(s) => format!("cargo {}", s),
+                None => "cargo".to_string(),
+            }
+        }
+        "npm" | "pnpm" | "yarn" => match non_flag(1) {
+            Some("run") | Some("run-script") => match toks
+                .iter()
+                .skip(1)
+                .copied()
+                .filter(|t| !t.starts_with('-'))
+                .nth(1)
+            {
+                Some(s) => format!("{} run {}", base, s),
+                None => format!("{} run", base),
+            },
+            Some(s) => format!("{} {}", base, s),
+            None => base.to_string(),
+        },
+        "make" | "just" | "task" | "doit" | "gmake" => match non_flag(1) {
+            Some(s) => format!("{} {}", base, s),
+            None => base.to_string(),
+        },
+        _ => {
+            // Tools that take a subcommand keep tool + first non-flag arg;
+            // every other tool keys as its first word only.
+            const SUBCOMMAND_TOOLS: &[&str] = &[
+                "npx",
+                "docker",
+                "docker-compose",
+                "kubectl",
+                "gh",
+                "glab",
+                "git",
+                "brew",
+                "pip",
+                "pip3",
+                "poetry",
+                "conda",
+                "go",
+                "dotnet",
+                "gradle",
+                "mvn",
+                "rake",
+                "bundle",
+                "mix",
+                "swift",
+                "xcodebuild",
+                "tauri",
+                "bram",
+            ];
+            if SUBCOMMAND_TOOLS.contains(&base) {
+                let name = task_strip_dot_slash(first);
+                return match toks
+                    .iter()
+                    .skip(1)
+                    .copied()
+                    .find(|t| !t.starts_with('-'))
+                    .filter(|t| !task_looks_like_path(t))
+                {
+                    Some(sub) => format!("{} {}", name, sub),
+                    None => name,
+                };
+            }
+            if first.contains('/') {
+                return task_strip_dot_slash(first);
+            }
+            first.to_string()
+        }
+    }
+}
+
+// Cut a command at its first `|` outside quotes: the pipeline tail is output
+// processing, not the task.
+fn task_cut_pipeline(text: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == '|' {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn task_slug(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let mut out = out.trim_matches('-').to_string();
+    if out.len() > 40 {
+        out.truncate(40);
+        out = out.trim_matches('-').to_string();
+    }
+    out
+}
+
+fn task_is_ident(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+// Filter / codec words inside ffmpeg-style option values, in order.
+fn task_media_words(toks: &[&str]) -> Vec<String> {
+    const FLAGS: [&str; 12] = [
+        "-af",
+        "-vf",
+        "-filter_complex",
+        "-lavfi",
+        "-c:v",
+        "-c:a",
+        "-codec:a",
+        "-codec:v",
+        "-filter:a",
+        "-filter:v",
+        "-acodec",
+        "-vcodec",
+    ];
+    let mut words = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !FLAGS.contains(t) {
+            continue;
+        }
+        let Some(val) = toks.get(i + 1) else { continue };
+        let val = val.trim_matches(|c| c == '"' || c == '\'');
+        for part in val.split(|c| c == ',' || c == ';') {
+            let mut part = part;
+            while part.starts_with('[') {
+                match part.find(']') {
+                    Some(p) => part = &part[p + 1..],
+                    None => break,
+                }
+            }
+            let name = part.split('=').next().unwrap_or("");
+            if task_is_ident(name) {
+                words.push(name.to_string());
+            }
+        }
+    }
+    words
+}
+
+// The last one or two URL path segments that are words.
+fn task_url_words(toks: &[&str]) -> Vec<String> {
+    for t in toks.iter().skip(1) {
+        let t = t.trim_matches(|c| c == '"' || c == '\'');
+        let is_url = t.contains("://") || (t.starts_with('$') && t.contains('/'));
+        if !is_url {
+            continue;
+        }
+        let t = t.split(['?', '#']).next().unwrap_or("");
+        let mut segs: Vec<&str> = t.split('/').collect();
+        if !segs.is_empty() {
+            segs.remove(0); // scheme or $BASE
+        }
+        let words: Vec<String> = segs
+            .into_iter()
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.contains(':')
+                    && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+            .map(|s| s.to_string())
+            .collect();
+        let skip = words.len().saturating_sub(2);
+        return words.into_iter().skip(skip).collect();
+    }
+    Vec::new()
+}
+
+// A suggested, overwriteable name for one spelling of a cluster: the
+// flattened key plus up to two distinctive words from the spelling.
+fn task_suggest_name(key: &str, text: &str) -> String {
+    let words: Vec<&str> = key.split_whitespace().collect();
+    // Flatten the key.
+    let flat_words: Vec<&str> =
+        if words.len() >= 3 && matches!(words[0], "python" | "python3") && words[1] == "-m" {
+            words[2..].to_vec()
+        } else {
+            words.clone()
+        };
+    let flat: Vec<String> = flat_words
+        .iter()
+        .map(|w| {
+            let w = w.trim_start_matches('-');
+            let w = w.rsplit('/').next().unwrap_or(w);
+            match w.rsplit_once('.') {
+                Some((stem, ext))
+                    if !stem.is_empty()
+                        && ext.len() <= 4
+                        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                        && words.len() == 1 =>
+                {
+                    stem.to_string()
+                }
+                _ => w.to_string(),
+            }
+        })
+        .collect();
+    let cut = task_cut_pipeline(text);
+    let mut toks: Vec<&str> = task_tokens(&cut);
+    // Drop redirections.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    for t in toks.drain(..) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let digits_gt = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        if digits_gt.starts_with('>') || digits_gt.starts_with('<') || t == "&" {
+            if digits_gt == ">" || digits_gt == "<" || digits_gt == ">>" {
+                skip_next = true;
+            }
+            continue;
+        }
+        kept.push(t);
+    }
+    let toks = kept;
+    let tool = words
+        .first()
+        .map(|w| w.rsplit('/').next().unwrap_or(w))
+        .unwrap_or("");
+    let mut extra: Vec<String> = Vec::new();
+    if matches!(tool, "ffmpeg" | "ffprobe" | "ffplay" | "sox") {
+        extra = task_media_words(&toks);
+    } else if matches!(tool, "curl" | "wget") {
+        extra = task_url_words(&toks);
+    } else if key == "python3 -m unittest" || key == "python -m unittest" {
+        if let Some(pos) = toks.iter().position(|t| *t == "unittest") {
+            if let Some(m) = toks.iter().skip(pos + 1).find(|t| !t.starts_with('-')) {
+                extra.push(m.to_string());
+            }
+        }
+    } else if key == "node --check" {
+        if let Some(f) = toks.iter().skip(1).find(|t| !t.starts_with('-')) {
+            let base = f.rsplit('/').next().unwrap_or(f);
+            extra.push(base.split('.').next().unwrap_or(base).to_string());
+        }
+    } else {
+        // Skip the tokens that spell the key itself.
+        let mut consumed = 1;
+        for (i, t) in toks.iter().take(4).enumerate() {
+            let stripped = task_strip_dot_slash(t);
+            if words.contains(t) || words.contains(&stripped.as_str()) {
+                consumed = i + 1;
+            }
+        }
+        let rest = &toks[consumed.min(toks.len())..];
+        let mut i = 0;
+        while i < rest.len() && extra.len() < 2 {
+            let t = rest[i];
+            i += 1;
+            let plain = |s: &str| {
+                !s.contains('/')
+                    && !s.starts_with('$')
+                    && !s.contains(['"', '\'', '=', '.', '*', '(', ')', '`'])
+                    && !s.chars().all(|c| c.is_ascii_digit())
+            };
+            if let Some(flag) = t.strip_prefix("--") {
+                if flag.is_empty() || flag.contains('=') {
+                    continue;
+                }
+                // A flag followed by a path, variable, number or quoted
+                // string has a value: not a distinctive word.
+                let valued = rest.get(i).is_some_and(|n| {
+                    !n.starts_with('-') && (!plain(n) || n.chars().all(|c| c.is_ascii_digit()))
+                });
+                if valued {
+                    i += 1;
+                } else if flag.len() > 2 && task_is_ident(&flag.replace('-', "_")) {
+                    extra.push(flag.to_string());
+                }
+                continue;
+            }
+            if t.starts_with('-') {
+                // Short flags carry no name; skip a value they may take.
+                if rest
+                    .get(i)
+                    .is_some_and(|n| !n.starts_with('-') && !plain(n))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if plain(t) && task_is_ident(&t.replace('-', "_")) {
+                extra.push(t.to_string());
+            }
+        }
+    }
+    extra.truncate(2);
+    let mut name = flat.join("-");
+    for e in &extra {
+        name.push('-');
+        name.push_str(e);
+    }
+    let slug = task_slug(&name);
+    if slug.is_empty() {
+        "task".to_string()
+    } else {
+        slug
+    }
+}
+
+#[derive(Default)]
+struct TaskCluster {
+    runs: usize,
+    sessions: std::collections::BTreeSet<String>,
+    agents: std::collections::BTreeSet<String>,
+    first: i64,
+    last: i64,
+    spellings: std::collections::HashMap<String, usize>,
+}
+
+// The tests' entry: every first word counts as runnable, so a test's
+// commands don't depend on what the machine running it has installed.
+#[cfg(test)]
+fn task_candidates_core(root: &str, steps: &[TaskStep]) -> TaskCandidatesReport {
+    task_candidates_core_with(root, steps, &mut |_| true)
+}
+
+// A step that isn't data: `name = …` (PowerShell hashtable entries and
+// assignments, which Codex's multi-line scripts split into lines) is never a
+// command, whatever `name` is (`route` is also a Windows program).
+fn task_step_is_data(toks: &[&str]) -> bool {
+    toks.get(1) == Some(&"=") || toks.first().is_some_and(|t| t.ends_with('='))
+}
+
+// The argument at the start of `s`: a quoted string's contents (`"…"` with
+// `\"` and `""` unescaped, `'…'` with `''` unescaped), anything after the
+// closing quote dropped (output piped onward is not the task); unquoted, the
+// rest of `s`.
+fn task_take_wrapped_arg(s: &str) -> String {
+    let s = s.trim_start();
+    let Some(q) = s.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+        return s.to_string();
+    };
+    let mut out = String::new();
+    let mut chars = s[1..].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if q == '"' && ch == '\\' && chars.peek() == Some(&'"') {
+            out.push('"');
+            chars.next();
+        } else if ch == q {
+            if chars.peek() == Some(&q) {
+                out.push(q);
+                chars.next();
+            } else {
+                break;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+// issue-483-tasks-unwrap-shell-wrappers: a step that only wraps another
+// command (`powershell -Command "…"`, `cmd /c '…'`, `call x`, `timeout N x`)
+// is replaced by the steps of the command inside, so the report judges what
+// ran, not the wrapper. Each result may carry a bucket it must go to (a
+// Windows `timeout /t` wait, a `call` of the VS environment script). A step
+// that wraps nothing comes back as itself.
+fn task_expand_wrappers(text: &str, depth: u8) -> Vec<(String, Option<usize>)> {
+    let itself = || vec![(text.to_string(), None)];
+    if depth >= 3 {
+        return itself();
+    }
+    let toks = task_tokens(text);
+    let Some(first) = toks.first().copied() else {
+        return itself();
+    };
+    // Where a token starts in `text` (task_tokens returns slices of it).
+    let offset = |t: &str| t.as_ptr() as usize - text.as_ptr() as usize;
+    let base_raw = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let base_owned = base_raw.to_ascii_lowercase();
+    let base = base_owned.strip_suffix(".exe").unwrap_or(&base_owned);
+    let inner = match base {
+        "powershell" | "pwsh" => toks
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case("-command") || t.eq_ignore_ascii_case("-c"))
+            .and_then(|i| toks.get(i + 1))
+            .map(|t| task_take_wrapped_arg(&text[offset(t)..])),
+        "cmd" => toks
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("//c"))
+            .and_then(|i| toks.get(i + 1))
+            .map(|t| task_take_wrapped_arg(&text[offset(t)..])),
+        "call" => {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("vsdevcmd") || lower.contains("vcvars") {
+                return vec![(text.to_string(), Some(3))];
+            }
+            toks.get(1).map(|t| text[offset(t)..].to_string())
+        }
+        "timeout" => {
+            let Some(arg) = toks.get(1) else {
+                return itself();
+            };
+            if arg.starts_with('/') {
+                // Windows' `timeout /t N` is a wait.
+                return vec![(text.to_string(), Some(3))];
+            }
+            let secs = arg.trim_end_matches(['s', 'm', 'h']);
+            if secs.is_empty() || !secs.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                return itself();
+            }
+            toks.get(2).map(|t| text[offset(t)..].to_string())
+        }
+        _ => None,
+    };
+    let Some(inner) = inner.filter(|s| !s.trim().is_empty()) else {
+        return itself();
+    };
+    task_split_steps(&inner)
+        .iter()
+        .flat_map(|s| task_expand_wrappers(s, depth + 1))
+        .collect()
+}
+
+// `runnable(first_word)`: whether the step's first word is something you
+// can run (task_first_word_runnable in production). A step that isn't is
+// counted as notACommand, not clustered (issue-483-tasks-runnable-first-word).
+fn task_candidates_core_with(
+    root: &str,
+    steps: &[TaskStep],
+    runnable: &mut dyn FnMut(&str) -> bool,
+) -> TaskCandidatesReport {
+    let mut report = TaskCandidatesReport::default();
+    let mut sessions: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut clusters: std::collections::HashMap<String, TaskCluster> =
+        std::collections::HashMap::new();
+    let mut excluded: std::collections::HashMap<(String, usize), usize> =
+        std::collections::HashMap::new();
+    for rec in steps {
+        report.commands += 1;
+        sessions.insert(rec.session.as_str());
+        let expanded: Vec<(String, Option<usize>)> = task_split_steps(&rec.command)
+            .iter()
+            .flat_map(|raw| task_expand_wrappers(&task_normalize_step(raw, root), 0))
+            .collect();
+        for (text, forced) in expanded {
+            report.steps += 1;
+            // A dry run (`make -n`) prints a recipe without running it: not a
+            // run of the task, and not a command worth listing.
+            if task_make_dry_run(&text) {
+                continue;
+            }
+            if let Some(targets) = task_make_invocation(&text) {
+                let names = if targets.is_empty() {
+                    vec![String::new()]
+                } else {
+                    targets
+                };
+                for n in names {
+                    let e = report.make_runs.entry(n).or_default();
+                    e.0 += 1;
+                    e.1.insert(rec.session.clone());
+                }
+            }
+            let bucket = forced.or_else(|| task_bucket(&text)).or_else(|| {
+                let toks = task_tokens(&text);
+                let first = toks.first().copied().unwrap_or("");
+                (task_step_is_data(&toks) || !runnable(first)).then_some(TASK_BUCKET_NOT_A_COMMAND)
+            });
+            if let Some(b) = bucket {
+                report.excluded[b] += 1;
+                *excluded.entry((text, b)).or_insert(0) += 1;
+                continue;
+            }
+            let key = task_recipe_key(&text);
+            if key.is_empty() {
+                continue;
+            }
+            let c = clusters.entry(key).or_default();
+            c.runs += 1;
+            c.sessions.insert(rec.session.clone());
+            c.agents.insert(rec.agent.clone());
+            if rec.ts_ms > 0 {
+                if c.first == 0 || rec.ts_ms < c.first {
+                    c.first = rec.ts_ms;
+                }
+                if rec.ts_ms > c.last {
+                    c.last = rec.ts_ms;
+                }
+            }
+            *c.spellings.entry(text).or_insert(0) += 1;
+        }
+    }
+    report.sessions = sessions.len();
+    for (key, c) in clusters {
+        if c.runs < TASK_MIN_RUNS {
+            continue;
+        }
+        let mut spellings: Vec<TaskSpelling> = c
+            .spellings
+            .into_iter()
+            .map(|(text, runs)| TaskSpelling {
+                name: task_suggest_name(&key, &text),
+                text,
+                runs,
+                now: None,
+            })
+            .collect();
+        spellings.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.text.cmp(&b.text)));
+        spellings.truncate(TASK_SPELLINGS_MAX);
+        // Two spellings with one name get -2, -3 in spelling order.
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for sp in spellings.iter_mut() {
+            let n = seen.entry(sp.name.clone()).or_insert(0);
+            *n += 1;
+            if *n > 1 {
+                sp.name = format!("{}-{}", sp.name, n);
+            }
+        }
+        report.candidates.push(TaskCandidate {
+            key,
+            runs: c.runs,
+            sessions: c.sessions.len(),
+            agents: c.agents.into_iter().collect(),
+            first_seen_ms: c.first,
+            last_seen_ms: c.last,
+            spellings,
+            saved_as: Vec::new(),
+            saved_lines: None,
+        });
+    }
+    report
+        .candidates
+        // Ranked by breadth, not volume (tasks-page-prioritizes, 2026-11-09):
+        // the command typed many ways in many sessions is the one a saved
+        // command fixes; 21 runs of a one-afternoon loop in one session are
+        // not. Sessions, then ways typed, then runs.
+        .sort_by(|a, b| {
+            b.sessions
+                .cmp(&a.sessions)
+                .then_with(|| b.spellings.len().cmp(&a.spellings.len()))
+                .then_with(|| b.runs.cmp(&a.runs))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+    report.candidates.truncate(TASK_CANDIDATES_MAX);
+    let mut ex: Vec<(String, &'static str, usize)> = excluded
+        .into_iter()
+        .map(|((t, b), n)| (t, TASK_BUCKETS[b], n))
+        .collect();
+    ex.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    ex.truncate(TASK_EXCLUDED_STEPS_MAX);
+    report.excluded_steps = ex;
+    report
+}
+
+// Wire rows for `/__tasks/candidates`. The doc is assembled as a
+// `serde_json::Value`, whose maps sort their keys, so these serialize to the
+// same bytes the hand-built `json!` rows did (pinned by a test).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskSpellingRow {
+    text: String,
+    runs: usize,
+    name: String,
+    #[serde(default)]
+    now: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskCandidateRow {
+    key: String,
+    runs: usize,
+    sessions: usize,
+    agents: Vec<String>,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    spellings: Vec<TaskSpellingRow>,
+    #[serde(default)]
+    saved_as: Vec<String>,
+    // Unsaved rows omit it, so their wire shape is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_lines: Option<[usize; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskExcludedStepRow {
+    text: String,
+    bucket: String,
+    runs: usize,
+}
+
+// One runner target. `body`, `runs` and `sessions` are filled for the root
+// Makefile only; other runner files list their targets by name, with an
+// empty body and null counts (not counted, as opposed to never run).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskRunnerTarget {
+    name: String,
+    file: String,
+    #[serde(default)]
+    body: Vec<String>,
+    #[serde(default)]
+    runs: Option<usize>,
+    #[serde(default)]
+    sessions: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskRunnerState {
+    files: Vec<String>,
+    targets: Vec<TaskRunnerTarget>,
+}
+
+fn task_report_json(
+    root: &str,
+    report: &TaskCandidatesReport,
+    runner: &TaskRunnerState,
+    all: bool,
+    ms: u128,
+) -> serde_json::Value {
+    let candidates: Vec<TaskCandidateRow> = report
+        .candidates
+        .iter()
+        .map(|c| TaskCandidateRow {
+            key: c.key.clone(),
+            runs: c.runs,
+            sessions: c.sessions,
+            agents: c.agents.clone(),
+            first_seen_ms: c.first_seen_ms,
+            last_seen_ms: c.last_seen_ms,
+            spellings: c
+                .spellings
+                .iter()
+                .map(|s| TaskSpellingRow {
+                    text: s.text.chars().take(400).collect::<String>(),
+                    runs: s.runs,
+                    name: s.name.clone(),
+                    now: s.now.clone(),
+                })
+                .collect(),
+            saved_as: c.saved_as.clone(),
+            saved_lines: c.saved_lines,
+        })
+        .collect();
+    let mut doc = serde_json::json!({
+        "root": root,
+        "sessions": report.sessions,
+        "commands": report.commands,
+        "steps": report.steps,
+        "excluded": {
+            "bramProtocol": report.excluded[0],
+            "forge": report.excluded[1],
+            "git": report.excluded[2],
+            "shell": report.excluded[3],
+            "notACommand": report.excluded[4],
+        },
+        "runner": runner,
+        "candidates": candidates,
+        "ms": ms as u64,
+    });
+    if all {
+        let rows: Vec<TaskExcludedStepRow> = report
+            .excluded_steps
+            .iter()
+            .map(|(t, b, n)| TaskExcludedStepRow {
+                text: t.chars().take(400).collect::<String>(),
+                bucket: b.to_string(),
+                runs: *n,
+            })
+            .collect();
+        doc["excludedSteps"] = serde_json::to_value(rows).unwrap_or_default();
+    }
+    doc
+}
+
+// --- issue-483-save-as-task: the root Makefile, read back ------------------
+//
+// A save writes a target plus a comment block recording how the agent sorted
+// the cluster's spellings (the host can't recover that from the recipe):
+//
+//   # Saved by Bram from the agents' `cargo test` runs. Replaces:
+//   #   cargo test pty_menu_tests  ->  make rust-tests-module M=pty_menu_tests
+//   # Not a task: cargo test | grep "test result" (reads the output)
+//   .PHONY: rust-tests-module
+//
+// Parsing is tolerant: unknown comment lines are ignored.
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MakeTargetDef {
+    name: String,
+    // Recipe lines as written, minus the tab and `@`/`-`/`+` prefixes.
+    body: Vec<String>,
+    // The same lines with `$(…)`/`${…}` removed, split into steps: what a
+    // candidate's key is matched against.
+    match_steps: Vec<String>,
+    // 1-based physical lines: the rule's head, and its last recipe line.
+    line: usize,
+    end_line: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MakeSavedBlock {
+    // The cluster key named in the header's backticks ("" when absent).
+    key: String,
+    // (spelling, invocation) per `->` line.
+    replaces: Vec<(String, String)>,
+    // (spelling, why) per `Not a task:` line.
+    not_tasks: Vec<(String, String)>,
+    // 1-based physical line of the `# Saved by Bram` header.
+    line: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ParsedMakefile {
+    targets: Vec<MakeTargetDef>,
+    blocks: Vec<MakeSavedBlock>,
+}
+
+// Drop `$(…)` and `${…}` (balanced) and un-double `$$`.
+fn task_strip_make_vars(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '$' {
+            match chars.get(i + 1) {
+                Some('$') => {
+                    out.push('$');
+                    i += 2;
+                    continue;
+                }
+                Some(&open) if open == '(' || open == '{' => {
+                    let close = if open == '(' { ')' } else { '}' };
+                    let mut depth = 0usize;
+                    let mut j = i + 1;
+                    while j < chars.len() {
+                        if chars[j] == open {
+                            depth += 1;
+                        } else if chars[j] == close {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// The targets a `make` step names, or None when the step isn't `make` on the
+// root Makefile (`-C <other>` or `-f <other>`). An empty list is a bare
+// `make`: the default goal. `VAR=value` arguments and flags are skipped.
+// `make -n` and its spellings, before any output plumbing.
+fn task_make_dry_run(step: &str) -> bool {
+    let toks = task_tokens(step);
+    let Some(first) = toks.first() else {
+        return false;
+    };
+    let base = first.rsplit('/').next().unwrap_or(first);
+    if base != "make" && base != "gmake" {
+        return false;
+    }
+    toks.iter()
+        .skip(1)
+        .take_while(|t| !t.starts_with('|') && !t.starts_with('&') && !t.contains('>'))
+        .any(|t| {
+            matches!(*t, "--dry-run" | "--just-print" | "--recon")
+                || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && t.len() > 1
+                    && t[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && t.contains('n'))
+        })
+}
+
+fn task_make_invocation(step: &str) -> Option<Vec<String>> {
+    let toks = task_tokens(step);
+    let first = toks.first().copied()?;
+    let base = first.rsplit('/').next().unwrap_or(first);
+    if base != "make" && base != "gmake" {
+        return None;
+    }
+    let root_dir = |d: &str| matches!(d, "." | "./");
+    let root_file = |f: &str| matches!(f, "Makefile" | "./Makefile" | "makefile" | "GNUmakefile");
+    let mut targets = Vec::new();
+    let mut i = 1usize;
+    while i < toks.len() {
+        let t = toks[i];
+        i += 1;
+        // Output plumbing ends the make arguments.
+        let digits_gt = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        if t.starts_with('|')
+            || t.starts_with('&')
+            || digits_gt.starts_with('>')
+            || t.starts_with('<')
+        {
+            break;
+        }
+        if t == "-C" || t == "--directory" {
+            let d = toks.get(i).copied().unwrap_or("");
+            i += 1;
+            if !root_dir(d) {
+                return None;
+            }
+            continue;
+        }
+        if let Some(d) = t
+            .strip_prefix("--directory=")
+            .or_else(|| t.strip_prefix("-C"))
+        {
+            if !root_dir(d) {
+                return None;
+            }
+            continue;
+        }
+        if t == "-f" || t == "--file" || t == "--makefile" {
+            let f = toks.get(i).copied().unwrap_or("");
+            i += 1;
+            if !root_file(f) {
+                return None;
+            }
+            continue;
+        }
+        if let Some(f) = t
+            .strip_prefix("--file=")
+            .or_else(|| t.strip_prefix("--makefile="))
+        {
+            if !root_file(f) {
+                return None;
+            }
+            continue;
+        }
+        if matches!(
+            t,
+            "-I" | "-o" | "-W" | "--include-dir" | "--old-file" | "--what-if"
+        ) {
+            i += 1;
+            continue;
+        }
+        if matches!(t, "-j" | "-l") {
+            if toks
+                .get(i)
+                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if t.starts_with('-') || t.contains('=') {
+            continue;
+        }
+        targets.push(t.to_string());
+    }
+    Some(targets)
+}
+
+// `#   <spelling>  ->  <invocation>`: two or more spaces either side of `->`.
+fn task_parse_mapping_line(rest: &str) -> Option<(String, String)> {
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut from = 0usize;
+    while let Some(off) = rest[from..].find("->") {
+        let p = from + off;
+        if rest[..p].ends_with("  ") && rest[p + 2..].starts_with("  ") {
+            let spelling = rest[..p].trim();
+            let invocation = rest[p + 2..].trim();
+            if !spelling.is_empty() && !invocation.is_empty() {
+                return Some((spelling.to_string(), invocation.to_string()));
+            }
+        }
+        from = p + 2;
+    }
+    None
+}
+
+// `# Not a task: <spelling> (<why>)`; the why is the final balanced group.
+fn task_parse_not_task_line(rest: &str) -> Option<(String, String)> {
+    let body = rest.trim().strip_prefix("Not a task:")?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    if body.ends_with(')') {
+        let mut depth = 0i32;
+        for (idx, c) in body.char_indices().rev() {
+            if c == ')' {
+                depth += 1;
+            } else if c == '(' {
+                depth -= 1;
+                if depth == 0 {
+                    let spelling = body[..idx].trim();
+                    if spelling.is_empty() {
+                        break;
+                    }
+                    let why = &body[idx + 1..body.len() - 1];
+                    return Some((spelling.to_string(), why.trim().to_string()));
+                }
+            }
+        }
+    }
+    Some((body.to_string(), String::new()))
+}
+
+fn task_push_recipe(parsed: &mut ParsedMakefile, current: &[usize], recipe: &str) {
+    let recipe = recipe.trim().trim_start_matches(['@', '-', '+']).trim();
+    if recipe.is_empty() || recipe.starts_with('#') {
+        return;
+    }
+    let steps = task_split_steps(&task_strip_make_vars(recipe));
+    for &ti in current {
+        let t = &mut parsed.targets[ti];
+        t.body.push(recipe.to_string());
+        t.match_steps.extend(steps.iter().cloned());
+    }
+}
+
+fn task_parse_makefile(text: &str) -> ParsedMakefile {
+    let mut parsed = ParsedMakefile::default();
+    // Backslash continuations joined into one logical line, with the
+    // 1-based physical lines it spans.
+    let mut lines: Vec<(String, usize, usize)> = Vec::new();
+    let mut pending = String::new();
+    let mut pending_start = 0usize;
+    let mut last_no = 0usize;
+    for (i, raw) in text.replace("\r\n", "\n").lines().enumerate() {
+        let no = i + 1;
+        last_no = no;
+        if pending.is_empty() {
+            pending_start = no;
+        }
+        if let Some(s) = raw.strip_suffix('\\') {
+            pending.push_str(s);
+            pending.push(' ');
+            continue;
+        }
+        pending.push_str(raw);
+        lines.push((std::mem::take(&mut pending), pending_start, no));
+    }
+    if !pending.is_empty() {
+        lines.push((pending, pending_start, last_no));
+    }
+    let mut current: Vec<usize> = Vec::new();
+    let mut block: Option<MakeSavedBlock> = None;
+    let mut in_define = false;
+    for (line, l_start, l_end) in &lines {
+        let (l_start, l_end) = (*l_start, *l_end);
+        let trimmed = line.trim();
+        if in_define {
+            if trimmed == "endef" {
+                in_define = false;
+            }
+            continue;
+        }
+        if line.starts_with('\t') {
+            if !current.is_empty() {
+                task_push_recipe(&mut parsed, &current, trimmed);
+                for &ti in &current {
+                    parsed.targets[ti].end_line = l_end;
+                }
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            if rest.trim_start().starts_with("Saved by Bram") {
+                if let Some(b) = block.take() {
+                    parsed.blocks.push(b);
+                }
+                let key = rest
+                    .split('`')
+                    .nth(1)
+                    .map(|k| k.trim().to_string())
+                    .unwrap_or_default();
+                block = Some(MakeSavedBlock {
+                    key,
+                    line: l_start,
+                    ..Default::default()
+                });
+            } else if let Some(b) = block.as_mut() {
+                if let Some(m) = task_parse_mapping_line(rest) {
+                    b.replaces.push(m);
+                } else if let Some(n) = task_parse_not_task_line(rest) {
+                    b.not_tasks.push(n);
+                }
+            }
+            continue;
+        }
+        // Any other line ends a comment block and a recipe.
+        if let Some(b) = block.take() {
+            parsed.blocks.push(b);
+        }
+        current.clear();
+        if trimmed == "define" || trimmed.starts_with("define ") {
+            in_define = true;
+            continue;
+        }
+        let Some((head, tail)) = line.split_once(':') else {
+            continue;
+        };
+        let tail = match tail.strip_prefix(':') {
+            Some(t) if t.starts_with('=') => continue, // `::=`
+            Some(t) => t,                              // double-colon rule
+            None if tail.starts_with('=') => continue, // `:=`
+            None => tail,
+        };
+        if head.contains('=') || head.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let (deps, inline) = match tail.split_once(';') {
+            Some((d, r)) => (d, Some(r)),
+            None => (tail, None),
+        };
+        if deps.contains('=') {
+            continue; // target-specific variable
+        }
+        for name in head.split_whitespace() {
+            if name.starts_with('.')
+                || name.contains('%')
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/'))
+            {
+                continue;
+            }
+            let ti = match parsed.targets.iter().position(|t| t.name == name) {
+                Some(ti) => ti,
+                None => {
+                    parsed.targets.push(MakeTargetDef {
+                        name: name.to_string(),
+                        line: l_start,
+                        ..Default::default()
+                    });
+                    parsed.targets.len() - 1
+                }
+            };
+            parsed.targets[ti].end_line = parsed.targets[ti].end_line.max(l_end);
+            current.push(ti);
+        }
+        if let Some(r) = inline {
+            task_push_recipe(&mut parsed, &current, r);
+        }
+    }
+    if let Some(b) = block.take() {
+        parsed.blocks.push(b);
+    }
+    parsed
+}
+
+fn task_push_unique(v: &mut Vec<String>, s: &str) {
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+// Match candidates to the Makefile and fill each target's usage. Pure.
+// Returns the Makefile's runner targets, in file order.
+fn task_apply_makefile(
+    report: &mut TaskCandidatesReport,
+    mk: &ParsedMakefile,
+    root: &str,
+) -> Vec<TaskRunnerTarget> {
+    let defined = |n: &str| mk.targets.iter().any(|t| t.name == n);
+    // Running a saved task by name isn't a candidate for saving: those runs
+    // are counted on the target and shown as "Run by name" (Jon, 2026-11-12).
+    report
+        .candidates
+        .retain(|c| !(c.key == "make" || c.key.strip_prefix("make ").is_some_and(|n| defined(n))));
+    let mapped_targets = |invocation: &str| -> Vec<String> {
+        let named = match task_make_invocation(invocation) {
+            Some(ts) if ts.is_empty() => {
+                mk.targets.iter().take(1).map(|t| t.name.clone()).collect()
+            }
+            Some(ts) => ts,
+            None => Vec::new(),
+        };
+        named.into_iter().filter(|n| defined(n)).collect()
+    };
+    // Normalized spelling -> (invocation, targets).
+    let mut replaces: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut not_tasks: HashSet<String> = HashSet::new();
+    for b in &mk.blocks {
+        for (spelling, invocation) in &b.replaces {
+            replaces
+                .entry(task_normalize_step(spelling, root))
+                .or_insert_with(|| (invocation.clone(), mapped_targets(invocation)));
+        }
+        for (spelling, _) in &b.not_tasks {
+            not_tasks.insert(task_normalize_step(spelling, root));
+        }
+    }
+    for c in report.candidates.iter_mut() {
+        let mut saved: Vec<String> = Vec::new();
+        for sp in c.spellings.iter_mut() {
+            if let Some((invocation, targets)) = replaces.get(&sp.text) {
+                sp.now = Some(invocation.clone());
+                for t in targets {
+                    task_push_unique(&mut saved, t);
+                }
+            } else if not_tasks.contains(&sp.text) {
+                sp.now = Some("not a task".to_string());
+            }
+        }
+        // A block saved from this cluster covers it even when the mapped
+        // spellings fell outside the top eight shown.
+        for b in mk
+            .blocks
+            .iter()
+            .filter(|b| !b.key.is_empty() && b.key == c.key)
+        {
+            for (_, invocation) in &b.replaces {
+                for t in mapped_targets(invocation) {
+                    task_push_unique(&mut saved, &t);
+                }
+            }
+        }
+        // `make <target>` typed by an agent is running the saved task.
+        if let Some(name) = c.key.strip_prefix("make ") {
+            if defined(name) {
+                task_push_unique(&mut saved, name);
+            }
+        }
+        // Fallback, for targets with no Bram comment: a recipe step whose
+        // head is this candidate's key.
+        if saved.is_empty() {
+            for t in &mk.targets {
+                if t.match_steps
+                    .iter()
+                    .any(|s| task_recipe_key(&task_normalize_step(s, root)) == c.key)
+                {
+                    task_push_unique(&mut saved, &t.name);
+                }
+            }
+        }
+        // The lines a View opens: the Bram comment that recorded this save
+        // (when there is one) through the last saved target's recipe.
+        let tgt: Vec<&MakeTargetDef> = mk
+            .targets
+            .iter()
+            .filter(|t| saved.iter().any(|n| n == &t.name))
+            .collect();
+        c.saved_lines = if tgt.is_empty() {
+            None
+        } else {
+            let spells: HashSet<&String> = c.spellings.iter().map(|sp| &sp.text).collect();
+            let block_line = mk
+                .blocks
+                .iter()
+                .filter(|b| {
+                    (!b.key.is_empty() && b.key == c.key)
+                        || b.replaces
+                            .iter()
+                            .any(|(sp, _)| spells.contains(&task_normalize_step(sp, root)))
+                })
+                .map(|b| b.line)
+                .min();
+            let first = tgt.iter().map(|t| t.line).min().unwrap_or(1);
+            let start = block_line.map_or(first, |b| b.min(first)).max(1);
+            let end = tgt
+                .iter()
+                .map(|t| t.end_line.max(t.line))
+                .max()
+                .unwrap_or(start);
+            Some([start, end])
+        };
+        c.saved_as = saved;
+    }
+    let default_goal = mk.targets.first().map(|t| t.name.as_str());
+    mk.targets
+        .iter()
+        .map(|t| {
+            let mut runs = 0usize;
+            let mut sessions: BTreeSet<String> = BTreeSet::new();
+            let mut keys = vec![t.name.as_str()];
+            if Some(t.name.as_str()) == default_goal {
+                keys.push(""); // a bare `make`
+            }
+            for k in keys {
+                if let Some((n, s)) = report.make_runs.get(k) {
+                    runs += n;
+                    sessions.extend(s.iter().cloned());
+                }
+            }
+            TaskRunnerTarget {
+                name: t.name.clone(),
+                file: "Makefile".to_string(),
+                body: t.body.clone(),
+                runs: Some(runs),
+                sessions: Some(sessions.len()),
+            }
+        })
+        .collect()
+}
+
+// Runner files and their parseable targets. Never shells out. The root
+// Makefile comes back parsed, for matching once the report is built.
+fn task_runner_state(root: &Path) -> (TaskRunnerState, Option<ParsedMakefile>) {
+    let mut state = TaskRunnerState::default();
+    let mut makefile: Option<ParsedMakefile> = None;
+    for name in [
+        "Makefile",
+        "justfile",
+        "dodo.py",
+        "Taskfile.yml",
+        "package.json",
+    ] {
+        let path = root.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut names: Vec<String> = Vec::new();
+        match name {
+            "Makefile" => {
+                state.files.push(name.to_string());
+                makefile = Some(task_parse_makefile(&text));
+            }
+            "justfile" => {
+                state.files.push(name.to_string());
+                for line in text.lines() {
+                    let Some((head, tail)) = line.split_once(':') else {
+                        continue;
+                    };
+                    if tail.starts_with('=') {
+                        continue;
+                    }
+                    let name_part = head.split_whitespace().next().unwrap_or("");
+                    let mut cs = name_part.chars();
+                    if cs.next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+                        && name_part
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        && !head.starts_with(' ')
+                    {
+                        task_push_unique(&mut names, name_part);
+                    }
+                }
+            }
+            "package.json" => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(scripts) = v.get("scripts").and_then(|s| s.as_object()) {
+                        state.files.push(name.to_string());
+                        for k in scripts.keys() {
+                            task_push_unique(&mut names, k);
+                        }
+                    }
+                }
+            }
+            _ => state.files.push(name.to_string()),
+        }
+        for n in names {
+            state.targets.push(TaskRunnerTarget {
+                name: n,
+                file: name.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    (state, makefile)
+}
+
+#[derive(Clone, Debug)]
+struct TaskSessionFile {
+    agent: String,
+    id: String,
+    path: PathBuf,
+    mtime_ms: i64,
+}
+
+fn task_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+// Claude and Codex session files for a project root, from the root alone
+// (no AppHandle), so the headless CLI and the route share it.
+fn task_session_files_for_root(root: &Path) -> Vec<TaskSessionFile> {
+    let mut out: Vec<TaskSessionFile> = Vec::new();
+    let Some(home) = home_dir() else {
+        return out;
+    };
+    if let Ok(canon) = root.canonicalize() {
+        let abs = strip_unc_prefix(canon);
+        let lookup =
+            find_existing_claude_sessions_dir(&home.join(".claude").join("projects"), &abs);
+        if let Ok(entries) = std::fs::read_dir(&lookup.chosen) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let id = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mtime_ms = task_mtime_ms(&path);
+                out.push(TaskSessionFile {
+                    agent: "claude".into(),
+                    id,
+                    path,
+                    mtime_ms,
+                });
+            }
+        }
+        let cwd = canonical_path_string(root);
+        let mut paths = Vec::new();
+        let _ = collect_codex_session_paths(&home.join(".codex").join("sessions"), &mut paths);
+        for path in paths {
+            if let Ok(Some(id)) = codex_main_session_id(&path, &cwd) {
+                let mtime_ms = task_mtime_ms(&path);
+                out.push(TaskSessionFile {
+                    agent: "codex".into(),
+                    id,
+                    path,
+                    mtime_ms,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn task_is_shell_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "Bash" | "Search" | "bash" | "shell" | "exec" | "exec_command" | "shell_command"
+    )
+}
+
+// The shell commands of one session, from the Transcript's own projection
+// (not its cache: this must not disturb the live pane's window).
+fn task_steps_from_session(file: &TaskSessionFile) -> Vec<TaskStep> {
+    let Ok(text) = std::fs::read_to_string(&file.path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for turn in st_parse_lines_to_turns(&text) {
+        let ts_ms = turn
+            .get("ts")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_to_epoch_ms)
+            .unwrap_or(file.mtime_ms);
+        let Some(entries) = turn.get("entries").and_then(|e| e.as_array()) else {
+            continue;
+        };
+        for e in entries {
+            if e.get("kind").and_then(|k| k.as_str()) != Some("tool") {
+                continue;
+            }
+            let name = e.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if !task_is_shell_tool(name) {
+                continue;
+            }
+            let cmd = e
+                .get("commandDisplay")
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            // Heredoc bodies project as fenced Markdown; not a recurring command.
+            if cmd.trim().is_empty() || cmd.trim_start().starts_with("```") {
+                continue;
+            }
+            out.push(TaskStep {
+                command: cmd.to_string(),
+                agent: file.agent.clone(),
+                session: file.id.clone(),
+                ts_ms,
+            });
+        }
+    }
+    out
+}
+
+// What the `[tasks] op=candidates` trace line reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TaskRunStats {
+    sessions: usize,
+    commands: usize,
+    clusters: usize,
+    excluded: usize,
+    targets: usize,
+    saved: usize,
+}
+
+// Returns the JSON document plus the trace line's counts.
+fn task_candidates_run(
+    root: &Path,
+    extra: Vec<TaskSessionFile>,
+    all: bool,
+) -> (serde_json::Value, TaskRunStats) {
+    let started = std::time::Instant::now();
+    let mut files = task_session_files_for_root(root);
+    for f in extra {
+        if !files.iter().any(|g| g.path == f.path) {
+            files.push(f);
+        }
+    }
+    let mut steps: Vec<TaskStep> = Vec::new();
+    for f in &files {
+        steps.extend(task_steps_from_session(f));
+    }
+    let root_str = root
+        .canonicalize()
+        .map(|p| strip_unc_prefix(p).to_string_lossy().to_string())
+        .unwrap_or_else(|_| root.to_string_lossy().to_string());
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    let mut runnable = |word: &str| -> bool {
+        if let Some(&hit) = seen.get(word) {
+            return hit;
+        }
+        let hit = task_first_word_runnable(word, root, &path_dirs);
+        seen.insert(word.to_string(), hit);
+        hit
+    };
+    let mut report = task_candidates_core_with(&root_str, &steps, &mut runnable);
+    report.sessions = files.len();
+    let (mut runner, makefile) = task_runner_state(root);
+    if let Some(mk) = makefile {
+        let mut targets = task_apply_makefile(&mut report, &mk, &root_str);
+        targets.append(&mut runner.targets);
+        runner.targets = targets;
+    }
+    let ms = started.elapsed().as_millis();
+    let doc = task_report_json(&root_str, &report, &runner, all, ms);
+    let stats = TaskRunStats {
+        sessions: report.sessions,
+        commands: report.commands,
+        clusters: report.candidates.len(),
+        excluded: report.excluded.iter().sum(),
+        targets: runner.targets.len(),
+        saved: report
+            .candidates
+            .iter()
+            .filter(|c| !c.saved_as.is_empty())
+            .count(),
+    };
+    (doc, stats)
+}
+
+// Whether a step's first word is something you can run: a file in the
+// project (or at an absolute path), or a program on PATH whose file name
+// matches the word's case as typed. On Windows PATHEXT extensions are tried
+// and the found file's true case comes from its folder's listing, so prose
+// (`OpenCode`, `So`) doesn't match a program by case-folding. PowerShell
+// keywords and cmdlets, hashtable keys and an agent's in-session shell
+// functions resolve to nothing (issue-483-tasks-runnable-first-word).
+fn task_first_word_runnable(word: &str, root: &Path, path_dirs: &[PathBuf]) -> bool {
+    let word = word.trim_matches(|c| c == '"' || c == '\'');
+    if word.is_empty() {
+        return false;
+    }
+    if word.contains('/') || word.contains('\\') || word.starts_with('.') {
+        // Git Bash spells C:\x as /c/x.
+        let native = if cfg!(windows) {
+            let b = word.as_bytes();
+            if b.len() > 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+                format!("{}:/{}", b[1] as char, &word[3..])
+            } else {
+                word.to_string()
+            }
+        } else {
+            word.to_string()
+        };
+        let p = Path::new(&native);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        return full.is_file();
+    }
+    let exts: Vec<String> = if cfg!(windows) {
+        let mut v = vec![String::new()];
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        v.extend(
+            pathext
+                .split(';')
+                .filter(|e| !e.is_empty())
+                .map(|e| e.to_string()),
+        );
+        v
+    } else {
+        vec![String::new()]
+    };
+    for dir in path_dirs {
+        for ext in &exts {
+            let candidate = dir.join(format!("{word}{ext}"));
+            if !candidate.is_file() {
+                continue;
+            }
+            // The entry's own name from its folder's listing: the case on
+            // disk, without following an alias (WindowsApps `python.exe`
+            // is a reparse point that canonicalize may not resolve).
+            let wanted = format!("{word}{ext}");
+            let actual = std::fs::read_dir(dir)
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .find(|n| n.eq_ignore_ascii_case(&wanted))
+                })
+                .unwrap_or_default();
+            // The on-disk name must begin with the word exactly as typed;
+            // only the extension's case may differ.
+            if actual.starts_with(word) && actual.len() == word.len() + ext.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn task_candidates_for_cli(root: &Path) -> serde_json::Value {
+    task_candidates_run(root, Vec::new(), false).0
+}
+
+fn task_candidates_route<R: tauri::Runtime>(app: &AppHandle<R>, all: bool) -> Vec<u8> {
+    let started = std::time::Instant::now();
+    let Some(root) = project_root(Some(app)) else {
+        return br#"{"error":"could not resolve project root"}"#.to_vec();
+    };
+    let mut extra: Vec<TaskSessionFile> = Vec::new();
+    let others = [
+        discover_opencode_sessions(app, None),
+        discover_antigravity_sessions(app, None),
+    ];
+    for recs in others.into_iter().flatten() {
+        for rec in recs {
+            extra.push(TaskSessionFile {
+                agent: session_provider_label(rec.provider).to_string(),
+                id: rec.id,
+                mtime_ms: (rec.mtime as i64).saturating_mul(1000),
+                path: rec.path,
+            });
+        }
+    }
+    let (doc, stats) = task_candidates_run(&root, extra, all);
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "tasks",
+            &format!(
+                "op=candidates sessions={} commands={} clusters={} excluded={} targets={} saved={} ms={}",
+                stats.sessions,
+                stats.commands,
+                stats.clusters,
+                stats.excluded,
+                stats.targets,
+                stats.saved,
+                started.elapsed().as_millis()
+            ),
+        );
+    }
+    serde_json::to_vec(&doc).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod task_candidates_tests {
+    use super::*;
+
+    fn step(cmd: &str, session: &str) -> TaskStep {
+        TaskStep {
+            command: cmd.to_string(),
+            agent: "claude".into(),
+            session: session.into(),
+            ts_ms: 1000,
+        }
+    }
+
+    // issue-483-tasks-runnable-first-word: Windows rows from this repo's
+    // Codex sessions (2026-11-12) that the report listed as commands.
+    #[test]
+    fn only_runnable_first_words_that_are_not_data_are_commands() {
+        let script = "$body = @{\n  route = 'worklist-mutate'\n  ids = @('x')\n  body = @{} } | ConvertTo-Json -Depth 8 -Compress\n}";
+        let guarded = "try {\n  Get-CimInstance Win32_Process\n} catch {\n  Write-Error 'No matching worklist result'\n}";
+        let mut steps = Vec::new();
+        for s in ["a", "b", "c"] {
+            steps.push(step(script, s));
+            steps.push(step(guarded, s));
+            steps.push(step("foreach ($file in $files) {", s));
+            steps.push(step("So the interpretation should be this", s));
+            steps.push(step("OpenCode transcript sync fix applied", s));
+            steps.push(step("mk terminal:start", s));
+            steps.push(step("cargo test --lib", s));
+            steps.push(step("node --check app/main.js", s));
+            steps.push(step("powershell -NoProfile -File scripts/build.ps1", s));
+        }
+        // The machine's programs, as the real lookup would find them:
+        // `route` is a Windows program, but `route = …` is data.
+        let known = ["cargo", "node", "powershell", "route"];
+        let r = task_candidates_core_with("/r", &steps, &mut |w| known.contains(&w));
+        let keys: Vec<&str> = r.candidates.iter().map(|c| c.key.as_str()).collect();
+        for junk in [
+            "route",
+            "ids",
+            "body",
+            "try",
+            "Get-CimInstance",
+            "Write-Error",
+            "foreach",
+            "So",
+            "OpenCode",
+            "mk",
+        ] {
+            assert!(!keys.contains(&junk), "{junk} listed: {keys:?}");
+        }
+        assert!(keys.contains(&"cargo test"), "{keys:?}");
+        assert!(keys.contains(&"node --check"), "{keys:?}");
+        assert!(keys.iter().any(|k| k.contains("build.ps1")), "{keys:?}");
+        assert!(r.excluded[TASK_BUCKET_NOT_A_COMMAND] > 0);
+        assert!(task_step_is_data(&["route", "=", "'x'"]));
+        assert!(!task_step_is_data(&["cargo", "test"]));
+    }
+
+    // issue-483-tasks-unwrap-shell-wrappers: this repo's Windows wrapper rows.
+    #[test]
+    fn wrappers_are_judged_by_the_command_inside() {
+        let texts = |s: &str| -> Vec<(String, Option<usize>)> { task_expand_wrappers(s, 0) };
+        // cmd /c around the VS environment and a test run: the env setup is a
+        // chore, the test run is cargo test.
+        let got = texts(
+            r#"cmd /c 'call "C:\Program Files (x86)\VS\VsDevCmd.bat" -arch=x64 >nul && cargo test --lib --target x86_64-pc-windows-msvc'"#,
+        );
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].1, Some(3));
+        assert_eq!(
+            got[1],
+            (
+                "cargo test --lib --target x86_64-pc-windows-msvc".to_string(),
+                None
+            )
+        );
+        // powershell -Command: the quoted script, output piped after it dropped.
+        assert_eq!(
+            texts(
+                r#"powershell -NoProfile -Command "Get-Process bram -ErrorAction SilentlyContinue | Select-Object Id" | tr -s ' '"#
+            ),
+            vec![(
+                "Get-Process bram -ErrorAction SilentlyContinue | Select-Object Id".to_string(),
+                None
+            )]
+        );
+        // Escaped quotes inside the script come back as plain quotes.
+        assert_eq!(
+            texts(
+                r#"powershell -NoProfile -c "Get-CimInstance Win32_Process -Filter \"Name='bram.exe'\"""#
+            ),
+            vec![(
+                "Get-CimInstance Win32_Process -Filter \"Name='bram.exe'\"".to_string(),
+                None
+            )]
+        );
+        // GNU timeout runs the command after it; Windows' timeout /t waits.
+        assert_eq!(
+            texts("timeout 420 node run5.mjs"),
+            vec![("node run5.mjs".to_string(), None)]
+        );
+        assert_eq!(
+            texts("timeout /t 5"),
+            vec![("timeout /t 5".to_string(), Some(3))]
+        );
+        // -File already keys by its script; not a wrapper.
+        assert_eq!(
+            texts("powershell -NoProfile -File scripts/build.ps1"),
+            vec![(
+                "powershell -NoProfile -File scripts/build.ps1".to_string(),
+                None
+            )]
+        );
+        // End to end: the cmd-wrapped runs count toward cargo test, and the
+        // wrappers aren't rows.
+        let mut steps = Vec::new();
+        for s in ["a", "b", "c"] {
+            steps.push(step(
+                r#"cmd /c 'call "C:\VS\VsDevCmd.bat" >nul && cargo test --lib'"#,
+                s,
+            ));
+            steps.push(step(
+                r#"powershell -NoProfile -Command "Get-Process bram | Format-Table""#,
+                s,
+            ));
+            steps.push(step(
+                "timeout 120 python -I -m unittest discover -s scripts/tests",
+                s,
+            ));
+        }
+        let r = task_candidates_core("/r", &steps);
+        let keys: Vec<&str> = r.candidates.iter().map(|c| c.key.as_str()).collect();
+        assert!(keys.contains(&"cargo test"), "{keys:?}");
+        assert!(keys.contains(&"python -m unittest"), "{keys:?}");
+        for w in ["cmd", "powershell -Command", "timeout", "call"] {
+            assert!(!keys.contains(&w), "{w} listed: {keys:?}");
+        }
+    }
+
+    #[test]
+    fn first_word_runnable_needs_a_file_or_a_program_in_its_typed_case() {
+        let root =
+            std::env::temp_dir().join(format!("bram-task-runnable-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join("scripts").join("build.ps1"), "").unwrap();
+        std::fs::write(bin.join("mytool"), "").unwrap();
+        let path = vec![bin.clone()];
+        assert!(task_first_word_runnable("scripts/build.ps1", &root, &path));
+        assert!(task_first_word_runnable(
+            "./scripts/build.ps1",
+            &root,
+            &path
+        ));
+        assert!(!task_first_word_runnable(
+            "scripts/missing.sh",
+            &root,
+            &path
+        ));
+        assert!(task_first_word_runnable("mytool", &root, &path));
+        // Prose that case-folds to a program is not that program.
+        assert!(!task_first_word_runnable("MyTool", &root, &path));
+        assert!(!task_first_word_runnable("foreach", &root, &path));
+        assert!(!task_first_word_runnable("", &root, &path));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn splits_on_and_and_semicolon_not_pipes_or_quotes() {
+        assert_eq!(
+            task_split_steps("cd a && cargo test; echo done"),
+            vec!["cd a", "cargo test", "echo done"]
+        );
+        assert_eq!(
+            task_split_steps("echo 'a && b; c' && ls"),
+            vec!["echo 'a && b; c'", "ls"]
+        );
+        assert_eq!(
+            task_split_steps("cat f | grep x | wc -l"),
+            vec!["cat f | grep x | wc -l"]
+        );
+        // The Transcript's pipe-broken display is one step again.
+        assert_eq!(task_split_steps("cat f |\ngrep x"), vec!["cat f | grep x"]);
+        // A backslash continuation joins lines.
+        assert_eq!(
+            task_split_steps("sqlite3 \\\n  studio.db \"select 1\""),
+            vec!["sqlite3 studio.db \"select 1\""]
+        );
+        // A heredoc body is not split into steps.
+        assert_eq!(
+            task_split_steps("cat > f <<'EOF'\nfn a() {}\n}\nEOF"),
+            vec!["cat > f <<'EOF'"]
+        );
+    }
+
+    #[test]
+    fn normalizes_paths_vars_and_whitespace() {
+        let root = "/Users/me/proj";
+        assert_eq!(
+            task_normalize_step(
+                "cargo   test --manifest-path /Users/me/proj/src-tauri/Cargo.toml",
+                root
+            ),
+            "cargo test --manifest-path src-tauri/Cargo.toml"
+        );
+        assert_eq!(task_normalize_step("cd /Users/me/proj", root), "cd .");
+        assert_eq!(
+            task_normalize_step("cargo test --manifest-path $M/Cargo.toml", root),
+            "cargo test --manifest-path $M/Cargo.toml"
+        );
+        assert_eq!(
+            task_normalize_step("ls /Users/me/proj-other/x", root),
+            "ls /Users/me/proj-other/x"
+        );
+    }
+
+    fn bucket(cmd: &str) -> Option<&'static str> {
+        task_bucket(&task_normalize_step(cmd, "/r")).map(|b| TASK_BUCKETS[b])
+    }
+
+    #[test]
+    fn exclusion_buckets() {
+        assert_eq!(
+            bucket("curl -4 -sS http://127.0.0.1:49775/__worklist"),
+            Some("bramProtocol")
+        );
+        assert_eq!(bucket("cat .bram/worklist.json"), Some("bramProtocol"));
+        assert_eq!(
+            bucket("tail resources/bram-traces/bram-trace.log"),
+            Some("bramProtocol")
+        );
+        assert_eq!(bucket("cat .bram/.bram-port"), Some("bramProtocol"));
+        assert_eq!(
+            bucket("curl -X POST --data @/tmp/claude/scratchpad/b.json http://127.0.0.1:1/x"),
+            Some("bramProtocol")
+        );
+        assert_eq!(
+            bucket("jq -n --arg a 1 '{a:$a}' > /tmp/x/scratchpad/body.json"),
+            Some("bramProtocol")
+        );
+        assert_eq!(bucket("gh issue view 3"), Some("forge"));
+        assert_eq!(bucket("glab mr list"), Some("forge"));
+        assert_eq!(bucket("git status"), Some("git"));
+        for c in [
+            "ls -la",
+            "cat x",
+            "grep a b",
+            "rg a",
+            "head f",
+            "tail f",
+            "find . -name x",
+            "wc -l f",
+            "jq . f",
+            "sed -n 1,5p f",
+            "stat f",
+            "which x",
+            "echo hi",
+            "readlink f",
+            "awk 1 f",
+            "sort f",
+            "uniq f",
+            "cut -d, -f1 f",
+            "tr a b",
+        ] {
+            assert_eq!(bucket(c), Some("shell"), "{}", c);
+        }
+        assert_eq!(bucket("sed -i s/a/b/ f"), Some("shell"));
+        assert_eq!(bucket("touch x"), Some("shell"));
+        assert_eq!(bucket("cargo test"), None);
+        assert_eq!(bucket("curl http://localhost:3000/health"), Some("shell"));
+        assert_eq!(
+            bucket("curl http://localhost:3000/__x"),
+            Some("bramProtocol")
+        );
+        assert_eq!(bucket("curl https://example.com/a"), None);
+        // inline one-liners, chores and leaked fragments
+        for c in [
+            "python3 -I -c 'print(1)'",
+            "perl -e 'print 1'",
+            "node -e \"x\"",
+            "bash -c ls",
+            "date -u",
+            "lsof -nP",
+            "ps -p 1",
+            "rm -rf x",
+            "i<rs.length",
+            "$M/foo",
+            "hostname -s",
+        ] {
+            assert_eq!(bucket(c), Some("shell"), "{}", c);
+        }
+        assert_eq!(bucket("/tmp/x/helper.sh run"), Some("shell"));
+        assert_eq!(bucket("F=$(sqlite3 studio.db \"select 1\")"), Some("shell"));
+        assert_eq!(bucket("/private/tmp/claude/scratchpad/a.py"), Some("shell"));
+        // the same paths behind an interpreter (xmlui's report, 2026-11-09)
+        assert_eq!(
+            bucket("node /private/tmp/review-truncate-howto.mjs"),
+            Some("shell")
+        );
+        assert_eq!(bucket("python3 $S/harness/serve.py 8080"), Some("shell"));
+        assert_eq!(bucket("python3 -I $T/probe.py"), Some("shell"));
+        assert_eq!(bucket("python3 -I scripts/x.py"), None);
+        assert_eq!(
+            bucket("sqlite3 studio.db \"select count(*) from takes;\""),
+            Some("shell")
+        );
+        // wrappers do not hide a real task
+        assert_eq!(bucket("env -u A -u B scripts/x.sh"), None);
+        assert_eq!(bucket("env -u A git status"), Some("git"));
+    }
+
+    #[test]
+    fn recipe_keys() {
+        let k = |s: &str| task_recipe_key(s);
+        assert_eq!(k("scripts/build.sh"), "scripts/build.sh");
+        assert_eq!(k("./scripts/build.sh --fast"), "scripts/build.sh");
+        assert_eq!(k("python3 -I scripts/x.py --a"), "scripts/x.py");
+        assert_eq!(k("bash scripts/x.sh"), "scripts/x.sh");
+        assert_eq!(k("cargo test --lib -q -- foo"), "cargo test");
+        assert_eq!(k("cargo +nightly fmt"), "cargo fmt");
+        assert_eq!(k("RUST_LOG=1 cargo build"), "cargo build");
+        assert_eq!(k("npm run lint -- --fix"), "npm run lint");
+        assert_eq!(k("make -j4 build"), "make build");
+        assert_eq!(k("just test"), "just test");
+        assert_eq!(k("./bram /tmp/x"), "./bram");
+        assert_eq!(k("pytest -q tests"), "pytest");
+        assert_eq!(k("ffmpeg -v quiet -i a b"), "ffmpeg");
+        assert_eq!(k("ffmpeg -hide_banner -i a"), "ffmpeg");
+        assert_eq!(k("curl -sS https://x.org/a"), "curl");
+        assert_eq!(k("docker compose up"), "docker compose");
+        assert_eq!(k("docker build ."), "docker build");
+        assert_eq!(k("../render.py a"), "../render.py");
+        assert_eq!(k("serve_media.py"), "serve_media.py");
+        assert_eq!(k("node --check app/main.js"), "node --check");
+        assert_eq!(k("xmllint --noout app/x.xmlui"), "xmllint");
+        assert_eq!(k("/usr/bin/time -l cargo test"), "cargo test");
+        assert_eq!(k("python3 -m py_compile a.py"), "python3 -m py_compile");
+        assert_eq!(k("python3 -m unittest foo"), "python3 -m unittest");
+        assert_eq!(
+            k("env -u ANTHROPIC_API_KEY scripts/demo-instance.sh launch"),
+            "scripts/demo-instance.sh"
+        );
+        assert_eq!(k("BRAM_TRACE=1 ./bram /tmp/x"), "./bram");
+        assert_eq!(k("sudo -E time cargo build"), "cargo build");
+        assert_eq!(k("caffeinate -d cargo test"), "cargo test");
+        assert_eq!(k("nice -n 5 make build"), "make build");
+        assert_eq!(k("python3 -m http.server 8000"), "python3 -m http.server");
+    }
+
+    #[test]
+    fn clusters_min_runs_spellings_and_exclusions() {
+        let mut steps = Vec::new();
+        for i in 0..5 {
+            steps.push(step("cargo test --lib", &format!("s{}", i % 2)));
+        }
+        steps.push(step("cargo test", "s0"));
+        steps.push(step("cargo test", "s0"));
+        steps.push(step("make deploy && make deploy", "s1")); // 2 runs: dropped
+        steps.push(step("git status", "s0"));
+        steps.push(step("gh pr list; ls", "s0"));
+        steps.push(step("curl http://127.0.0.1:1/__x", "s0"));
+        let r = task_candidates_core("/r", &steps);
+        assert_eq!(r.commands, 11);
+        assert_eq!(r.excluded, [1, 1, 1, 1, 0]);
+        assert_eq!(r.candidates.len(), 1);
+        let c = &r.candidates[0];
+        assert_eq!(c.key, "cargo test");
+        assert_eq!(c.runs, 7);
+        assert_eq!(c.sessions, 2);
+        assert_eq!(c.spellings[0].text, "cargo test --lib");
+        assert_eq!(c.spellings[0].runs, 5);
+        assert_eq!(c.spellings[1].runs, 2);
+        assert!(r.excluded_steps.iter().any(|(_, b, _)| *b == "forge"));
+    }
+
+    #[test]
+    fn ranked_by_sessions_then_spellings_then_runs() {
+        let mut steps = Vec::new();
+        // 20 runs, 1 session, 1 spelling: an afternoon's loop
+        for _ in 0..20 {
+            steps.push(step("show", "s0"));
+        }
+        // 6 runs, 3 sessions, 1 spelling
+        for s in ["s0", "s1", "s2"] {
+            steps.push(step("ffprobe a", s));
+            steps.push(step("ffprobe a", s));
+        }
+        // 5 runs, 3 sessions, 3 spellings: typed many ways, many places
+        for (i, s) in ["s0", "s1", "s2", "s0", "s1"].iter().enumerate() {
+            steps.push(step(&format!("ffmpeg -i a{} b", i % 3), s));
+        }
+        let r = task_candidates_core("/r", &steps);
+        let keys: Vec<&str> = r.candidates.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, vec!["ffmpeg", "ffprobe", "show"]);
+    }
+
+    #[test]
+    fn spellings_capped_at_eight() {
+        let steps: Vec<TaskStep> = (0..12)
+            .map(|i| step(&format!("make build V={}", i), "s"))
+            .collect();
+        let r = task_candidates_core("/r", &steps);
+        assert_eq!(r.candidates[0].spellings.len(), 8);
+        assert_eq!(r.candidates[0].runs, 12);
+    }
+
+    #[test]
+    fn suggested_names() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("ffmpeg", "ffmpeg -hide_banner -nostats -i ~/Desktop/x.mp4 -vn -af ebur128=peak=true -f null - 2>&1 | grep -A14 Summary", "ffmpeg-ebur128"),
+            ("ffmpeg", "ffmpeg -hide_banner -i \"$f\" -af \"loudnorm=print_format=summary\" -f null -", "ffmpeg-loudnorm"),
+            ("ffmpeg", "ffmpeg -v info -i $f -af silencedetect=n=-40dB:d=0.7 -f null - 2>&1 | grep x", "ffmpeg-silencedetect"),
+            ("ffmpeg", "c=$(ffmpeg -ss $2 -t $3 -i \"$1\" -vn -af \"pan=mono|c0=c0,highpass=f=8000,astats\" -f null - 2>&1)", "ffmpeg-pan-highpass"),
+            ("ffmpeg", "ffmpeg -i a.mp4 b.mp4", "ffmpeg"),
+            ("curl", "curl -sS $B/record/status", "curl-record-status"),
+            ("curl", "curl -4 -sS $B/projects | jq .", "curl-projects"),
+            ("cargo test", "cargo test --manifest-path src-tauri/Cargo.toml --lib", "cargo-test-lib"),
+            ("cargo test", "cargo test", "cargo-test"),
+            ("scripts/demo-instance.sh", "scripts/demo-instance.sh launch", "demo-instance-launch"),
+            ("scripts/demo-instance.sh", "env -u A scripts/demo-instance.sh stop 2>&1", "demo-instance-stop"),
+            ("scripts/build.sh", "scripts/build.sh 2>&1 | tail -3", "build"),
+            ("python3 -m py_compile", "python3 -m py_compile a.py", "py-compile"),
+            ("python3 -m unittest", "python3 -m unittest tests.test_foo", "unittest-tests-test-foo"),
+            ("node --check", "node --check app/__shell/helpers.js", "node-check-helpers"),
+        ];
+        for (key, text, want) in cases {
+            assert_eq!(task_suggest_name(key, text), *want, "{}", text);
+        }
+    }
+
+    #[test]
+    fn duplicate_names_get_suffixes() {
+        let steps: Vec<TaskStep> = [
+            "make deploy -k",
+            "make deploy -v",
+            "make deploy -x",
+            "make deploy -y",
+        ]
+        .iter()
+        .map(|c| step(c, "s"))
+        .collect();
+        let r = task_candidates_core("/r", &steps);
+        let names: Vec<&str> = r.candidates[0]
+            .spellings
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "make-deploy",
+                "make-deploy-2",
+                "make-deploy-3",
+                "make-deploy-4"
+            ]
+        );
+    }
+
+    // issue-483-save-as-task: the comment block a save writes.
+    const SAVED_MAKEFILE: &str = "\
+# Saved by Bram from the agents' `cargo test` runs. Replaces:
+#   cargo test  ->  make rust-tests-all
+#   cargo test --manifest-path src-tauri/Cargo.toml  ->  make rust-tests-all
+#   cargo test pty_menu_tests  ->  make rust-tests-module M=pty_menu_tests
+#   cargo test send_ledger    ->  make rust-tests-module M=send_ledger
+# Not a task: cargo test 2>&1 | grep \"test result\" | head -1 (reads the output)
+# An unknown line the parser ignores.
+.PHONY: rust-tests-all rust-tests-module
+rust-tests-all:
+\t@cargo test --manifest-path src-tauri/Cargo.toml
+
+rust-tests-module:
+\tcargo test --manifest-path src-tauri/Cargo.toml $(M)
+
+build:
+\t-cargo build --manifest-path src-tauri/Cargo.toml
+";
+
+    #[test]
+    fn parses_makefile_comment_block() {
+        let mk = task_parse_makefile(SAVED_MAKEFILE);
+        let names: Vec<&str> = mk.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["rust-tests-all", "rust-tests-module", "build"]);
+        assert_eq!(
+            mk.targets[1].body,
+            vec!["cargo test --manifest-path src-tauri/Cargo.toml $(M)"]
+        );
+        assert_eq!(
+            mk.targets[1].match_steps,
+            vec!["cargo test --manifest-path src-tauri/Cargo.toml"]
+        );
+        assert_eq!(
+            mk.targets[2].body,
+            vec!["cargo build --manifest-path src-tauri/Cargo.toml"]
+        );
+        assert_eq!(mk.blocks.len(), 1);
+        let b = &mk.blocks[0];
+        assert_eq!(b.key, "cargo test");
+        assert_eq!(b.replaces.len(), 4);
+        assert_eq!(
+            b.replaces[2],
+            (
+                "cargo test pty_menu_tests".to_string(),
+                "make rust-tests-module M=pty_menu_tests".to_string()
+            )
+        );
+        assert_eq!(
+            b.not_tasks,
+            vec![(
+                "cargo test 2>&1 | grep \"test result\" | head -1".to_string(),
+                "reads the output".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn make_invocation_targets() {
+        assert_eq!(
+            task_make_invocation("make rust-tests-module M=x"),
+            Some(vec!["rust-tests-module".to_string()])
+        );
+        assert_eq!(
+            task_make_invocation("make -C . build 2>&1 | tail -5"),
+            Some(vec!["build".to_string()])
+        );
+        assert_eq!(task_make_invocation("make"), Some(vec![]));
+        assert_eq!(task_make_invocation("make -C sub build"), None);
+        assert_eq!(task_make_invocation("cargo test"), None);
+    }
+
+    fn saved_report() -> (TaskCandidatesReport, Vec<TaskRunnerTarget>) {
+        let steps: Vec<TaskStep> = vec![
+            step("cargo test", "a"),
+            step("cargo test pty_menu_tests", "a"),
+            step("cargo test pty_menu_tests", "b"),
+            step("cargo test 2>&1 | grep \"test result\" | head -1", "b"),
+            step("cargo test --lib odd_new_spelling", "c"),
+            step("cargo build --manifest-path src-tauri/Cargo.toml", "a"),
+            step("cargo build --manifest-path src-tauri/Cargo.toml", "b"),
+            step("cargo build", "c"),
+            step("make rust-tests-module M=x", "a"),
+            step("make rust-tests-module M=y", "c"),
+            step("make -C . rust-tests-all", "b"),
+            step("make", "c"),
+        ];
+        let mut r = task_candidates_core("/r", &steps);
+        let mk = task_parse_makefile(SAVED_MAKEFILE);
+        let targets = task_apply_makefile(&mut r, &mk, "/r");
+        (r, targets)
+    }
+
+    #[test]
+    fn saved_as_and_now_from_comment_block() {
+        let (r, _) = saved_report();
+        let c = r.candidates.iter().find(|c| c.key == "cargo test").unwrap();
+        assert_eq!(c.saved_as, vec!["rust-tests-module", "rust-tests-all"]);
+        // The View range: the Bram comment (line 1) through rust-tests-module's
+        // recipe (line 13).
+        assert_eq!(c.saved_lines, Some([1, 13]));
+        let now = |text: &str| {
+            c.spellings
+                .iter()
+                .find(|s| s.text == text)
+                .and_then(|s| s.now.clone())
+        };
+        assert_eq!(
+            now("cargo test pty_menu_tests").as_deref(),
+            Some("make rust-tests-module M=pty_menu_tests")
+        );
+        assert_eq!(now("cargo test").as_deref(), Some("make rust-tests-all"));
+        assert_eq!(
+            now("cargo test 2>&1 | grep \"test result\" | head -1").as_deref(),
+            Some("not a task")
+        );
+        assert_eq!(now("cargo test --lib odd_new_spelling"), None);
+        // `build` carries no Bram comment: matched by its recipe instead.
+        let b = r
+            .candidates
+            .iter()
+            .find(|c| c.key == "cargo build")
+            .unwrap();
+        assert_eq!(b.saved_as, vec!["build"]);
+    }
+
+    #[test]
+    fn counts_make_runs_per_target() {
+        let (_, targets) = saved_report();
+        let get = |n: &str| targets.iter().find(|t| t.name == n).unwrap().clone();
+        let m = get("rust-tests-module");
+        assert_eq!((m.runs, m.sessions), (Some(2), Some(2)));
+        assert_eq!(m.file, "Makefile");
+        // `make -C . rust-tests-all` plus a bare `make` (the default goal).
+        let a = get("rust-tests-all");
+        assert_eq!((a.runs, a.sessions), (Some(2), Some(2)));
+        let b = get("build");
+        assert_eq!((b.runs, b.sessions), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn windows_shell_chores_are_not_candidates() {
+        // A Windows report (2026-11-12) listed PowerShell cmdlets as tasks.
+        for c in [
+            "Get-Content src-tauri\\src\\lib.rs",
+            "Get-ChildItem -Recurse",
+            "gci .bram",
+            "Select-String -Pattern foo lib.rs",
+            "C:\\Windows\\System32\\findstr.exe /s foo *",
+        ] {
+            assert_eq!(task_bucket(c), Some(3), "{c}");
+        }
+        assert_eq!(task_bucket("C:\\Git\\cmd\\git.exe status"), Some(2));
+        assert_eq!(task_bucket("cargo test"), None);
+    }
+
+    #[test]
+    fn dry_runs_and_saved_task_runs_are_not_candidates() {
+        // Jon, 2026-11-12: `make rust-tests-module` showed up as its own
+        // saved row, and a `make -n` counted as a run.
+        assert!(task_make_dry_run("make -n rust-tests-module M=x"));
+        assert!(task_make_dry_run("make --dry-run build"));
+        assert!(!task_make_dry_run(
+            "make rust-tests-module M=x 2>&1 | grep -n ok"
+        ));
+        let steps: Vec<TaskStep> = vec![
+            step("make -n rust-tests-module M=x", "a"),
+            step("make rust-tests-module M=x", "a"),
+            step("make rust-tests-module M=y", "b"),
+            step("make rust-tests-module M=z", "c"),
+        ];
+        let mut r = task_candidates_core("/r", &steps);
+        let mk = task_parse_makefile(SAVED_MAKEFILE);
+        let targets = task_apply_makefile(&mut r, &mk, "/r");
+        let m = targets
+            .iter()
+            .find(|t| t.name == "rust-tests-module")
+            .unwrap();
+        assert_eq!((m.runs, m.sessions), (Some(3), Some(3)));
+        assert!(r.candidates.iter().all(|c| !c.key.starts_with("make")));
+    }
+
+    #[test]
+    fn makefile_without_bram_comments_matches_by_body() {
+        let text = "test:\n\tcargo test --manifest-path src-tauri/Cargo.toml $(FILTER)\n\
+                    check: ; @cd src-tauri && cargo check\n";
+        let mk = task_parse_makefile(text);
+        assert!(mk.blocks.is_empty());
+        let steps: Vec<TaskStep> = ["cargo test", "cargo test x", "cargo test y"]
+            .iter()
+            .map(|c| step(c, "s"))
+            .chain(
+                ["cargo check", "cargo check", "cargo check"]
+                    .iter()
+                    .map(|c| step(c, "t")),
+            )
+            .collect();
+        let mut r = task_candidates_core("/r", &steps);
+        task_apply_makefile(&mut r, &mk, "/r");
+        let saved = |k: &str| {
+            r.candidates
+                .iter()
+                .find(|c| c.key == k)
+                .unwrap()
+                .saved_as
+                .clone()
+        };
+        assert_eq!(saved("cargo test"), vec!["test"]);
+        assert_eq!(saved("cargo check"), vec!["check"]);
+        let c = r.candidates.iter().find(|c| c.key == "cargo test").unwrap();
+        assert!(c.spellings.iter().all(|s| s.now.is_none()));
+    }
+
+    #[test]
+    fn candidate_row_wire_shape() {
+        let mut r = task_candidates_core("/r", &vec![step("cargo test", "s"); 3]);
+        r.candidates[0].spellings[0].now = Some("make t".into());
+        r.candidates[0].saved_as = vec!["t".into()];
+        let runner = TaskRunnerState {
+            files: vec!["Makefile".into()],
+            targets: vec![TaskRunnerTarget {
+                name: "t".into(),
+                file: "Makefile".into(),
+                body: vec!["cargo test".into()],
+                runs: Some(0),
+                sessions: Some(0),
+            }],
+        };
+        let doc = task_report_json("/r", &r, &runner, false, 7);
+        assert_eq!(
+            serde_json::to_string(&doc["candidates"][0]).unwrap(),
+            r#"{"agents":["claude"],"firstSeenMs":1000,"key":"cargo test","lastSeenMs":1000,"runs":3,"savedAs":["t"],"sessions":1,"spellings":[{"name":"cargo-test","now":"make t","runs":3,"text":"cargo test"}]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&doc["runner"]).unwrap(),
+            r#"{"files":["Makefile"],"targets":[{"body":["cargo test"],"file":"Makefile","name":"t","runs":0,"sessions":0}]}"#
+        );
+    }
+}
+
+#[cfg(test)]
+mod status_fetch_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn scratch_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bram-status-fetch-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        dir
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {:?} failed", args);
+    }
+
+    #[test]
+    fn fetch_error_returns_first_stderr_line() {
+        let dir = scratch_repo("err");
+        git(&dir, &["remote", "add", "origin", "/nonexistent/x"]);
+        let started = Instant::now();
+        let err = status_fetch(&dir, Duration::from_secs(10)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!err.is_empty() && !err.contains('\n'), "got {:?}", err);
+        assert_ne!(err, "timed out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_success_is_ok() {
+        let remote = scratch_repo("ok-remote");
+        let dir = scratch_repo("ok-local");
+        git(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        assert!(status_fetch(&dir, Duration::from_secs(10)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    // A remote helper that never answers (`ext::` runs a command as the
+    // transport) stands in for a hung SSH agent.
+    #[cfg(unix)]
+    #[test]
+    fn fetch_timeout_kills_and_reports() {
+        let dir = scratch_repo("hang");
+        git(&dir, &["config", "protocol.ext.allow", "always"]);
+        // The marker rides in the transport's command line, so a leaked
+        // grandchild (issue-399: git's ssh) is findable after the call.
+        let marker = format!(
+            "bram-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        // ext:: honours no quoting, so the command is a script whose path
+        // (and so the shell's command line) carries the marker.
+        let script = dir.join(format!("hang-{}.sh", marker));
+        std::fs::write(&script, "sleep 8\ntrue\n").unwrap();
+        git(
+            &dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("ext::sh {}", script.display()),
+            ],
+        );
+        let started = Instant::now();
+        let err = status_fetch(&dir, Duration::from_secs(1)).unwrap_err();
+        let took = started.elapsed();
+        assert_eq!(err, "timed out");
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(300));
+        let ps = std::process::Command::new("ps")
+            .args(["-axo", "command"])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&ps.stdout);
+        let survivors: Vec<&str> = listing.lines().filter(|l| l.contains(&marker)).collect();
+        assert!(survivors.is_empty(), "leaked: {:?}", survivors);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod iterate_delegation_note_tests {
+    use super::*;
+
+    const TURN: &str =
+        r#"iterate: {"items":[{"id":"dependency-prepare","feedbackRef":"1-dependency-prepare"}]}"#;
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn none_when_nothing_bound() {
+        assert_eq!(iterate_turn_with_delegation_note(TURN, &[]), None);
+    }
+
+    #[test]
+    fn none_when_bound_only_to_own_item() {
+        assert_eq!(
+            iterate_turn_with_delegation_note(TURN, &ids(&["dependency-prepare"])),
+            None
+        );
+    }
+
+    #[test]
+    fn adds_note_naming_both_and_keeps_items() {
+        let out = iterate_turn_with_delegation_note(
+            TURN,
+            &ids(&["dependency-prepare", "subagent-holds-claim"]),
+        )
+        .expect("note");
+        assert!(out.starts_with("iterate: "));
+        let v: serde_json::Value =
+            serde_json::from_str(out.strip_prefix("iterate: ").unwrap()).expect("valid json");
+        let orig: serde_json::Value =
+            serde_json::from_str(TURN.strip_prefix("iterate: ").unwrap()).unwrap();
+        assert_eq!(v["items"], orig["items"]);
+        let note = v["hostNote"].as_str().expect("hostNote");
+        assert!(note.contains("subagent-holds-claim"));
+        assert!(note.contains("dependency-prepare"));
+        assert!(!note.contains('\n'));
+        assert_eq!(item_turn_ids(&out), item_turn_ids(TURN));
+    }
+
+    #[test]
+    fn none_for_non_iterate_and_malformed() {
+        let b = ids(&["other"]);
+        assert_eq!(
+            iterate_turn_with_delegation_note(r#"approved: {"items":[{"id":"a"}]}"#, &b),
+            None
+        );
+        assert_eq!(iterate_turn_with_delegation_note("hello", &b), None);
+        assert_eq!(
+            iterate_turn_with_delegation_note("iterate: {oops", &b),
+            None
+        );
     }
 }

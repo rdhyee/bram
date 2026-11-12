@@ -731,6 +731,9 @@
          above Settings (nav-history-files-above-settings), so the Worklist
          tab's History button no longer depends on that. -->
     <NavGroup label="More">
+      <!-- issue-483-task-candidates-report: under More, as agreed (Jon,
+           2026-11-09); a measurement, not yet a working surface. -->
+      <NavLink label="Tasks" to="/tasks" tooltip="Commands the agents keep running, and how many ways they've been typed" />
       <NavLink label="Tips" to="/tips" tooltip="All the footer tips, including ones you dismissed" />
       <NavLink label="Context" to="/context" tooltip="What the agent reads: CLAUDE.md, memory, hooks and settings" />
       <NavLink label="Status" to="/status" tooltip="Bram&apos;s health: guards, session size, state checks" />
@@ -887,6 +890,44 @@
       and then
       <Text inline="true" fontFamily="$fontFamily-monospace" value="bram" />.
     </Text>
+  </VStack>
+  <!-- issue-469-retire-resources: a held start. Bram's files are still in
+       resources/ and the startup move couldn't run, so nothing started (no
+       agent, Setup, port or trace). The words and the button come from
+       window.__bramStateHeld per obstacle; the button is migrate-relaunch
+       (Retry, or Move for a mixed folder). Button `enabled`:
+       https://www.xmlui.org/docs/reference/components/Button -->
+  <PushSource
+    id="stateHeldAct"
+    initial="{null}"
+    subscribe="{window.__bramSubscribePaneAction('stateHeldRelaunch')}" />
+  <VStack
+    when="{window.__bramProjectFolderIs(enhanceStatus.value, 'state-held')}"
+    backgroundColor="$color-warn-100"
+    padding="$space-3"
+    gap="$space-2">
+    <Text fontWeight="$fontWeight-bold" value="{window.__bramStateHeld(enhanceStatus.value, 'heading')}" />
+    <Text fontSize="$fontSize-sm" value="{window.__bramStateHeld(enhanceStatus.value, 'text')}" />
+    <Text
+      when="{window.__bramStateHeld(enhanceStatus.value, 'command')}"
+      fontSize="$fontSize-sm"
+      fontFamily="$fontFamily-monospace"
+      value="{window.__bramStateHeld(enhanceStatus.value, 'command')}" />
+    <Text
+      when="{window.__bramStateHeld(enhanceStatus.value, 'then')}"
+      fontSize="$fontSize-sm"
+      value="{window.__bramStateHeld(enhanceStatus.value, 'then')}" />
+    <HStack verticalAlignment="center" gap="$space-2" wrapContent="true">
+      <Button
+        label="{window.__bramStateHeld(enhanceStatus.value, 'button')}"
+        size="xs"
+        enabled="{!window.__bramStateHeldBusy(stateHeldAct.value)}"
+        onClick="window.__bramStateHeldRelaunch()" />
+      <Text
+        when="{window.__bramStateHeldError(stateHeldAct.value)}"
+        fontSize="$fontSize-sm"
+        value="{window.__bramStateHeldError(stateHeldAct.value)}" />
+    </HStack>
   </VStack>
   <!-- issue-353: a stray Setup scaffold in the home directory (from an
        earlier mis-launch at $HOME). The host computes strayHomeScaffold
@@ -1063,6 +1104,7 @@
       <Page url="/queue"><AgentMessageQueue /></Page>
       <Page url="/status"><Status /></Page>
       <Page url="/log"><Log /></Page>
+      <Page url="/tasks"><Tasks /></Page>
       <Page url="/settings"><Settings /></Page>
       <Page url="/sessions"><Sessions /></Page>
       <Page url="/tips"><Tips /></Page>
@@ -1413,7 +1455,13 @@
           <HStack
             when="{window.__bramVisibleFooterAgents(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length > 0 || (window.__bramDismissedInRoster ? window.__bramDismissedInRoster(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length : 0) > 0}"
             gap="$space-1"
+            wrapContent="true"
             verticalAlignment="center">
+            <!-- footer-transcript-chips-wrap-centered: wrapContent lets chips flow
+                 onto another row instead of squeezing; the two DropdownMenus use a
+                 triggerTemplate Button size="xs" so they match the chips.
+                 https://www.xmlui.org/docs/howto/wrap-items-across-multiple-rows
+                 https://www.xmlui.org/docs/reference/components/DropdownMenu#triggertemplate -->
             <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="· Transcripts:" />
             <!-- subagent-chips-show-selection: one signal per axis. Selection
                  is the fill: the chip whose stream the Transcript is showing
@@ -1454,8 +1502,15 @@
             <DropdownMenu
               when="{window.__bramVisibleFooterAgents(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length > 3}"
               label="{'+' + (window.__bramVisibleFooterAgents(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length - 3) + ' more'}"
-              alignment="end"
-              triggerButtonVariant="outlined">
+              alignment="end">
+              <property name="triggerTemplate">
+                <Button
+                  size="xs"
+                  variant="outlined"
+                  icon="chevrondown"
+                  iconPosition="end"
+                  label="{'+' + (window.__bramVisibleFooterAgents(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length - 3) + ' more'}" />
+              </property>
               <Items data="{window.__bramFooterOverflowAgents(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds, transcriptAgentId)}">
                 <MenuItem
                   label="{window.__bramAgentChipLabel($item)}"
@@ -1471,8 +1526,15 @@
             <DropdownMenu
               when="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length : 0) > 0}"
               label="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length : 0) + ' hidden'}"
-              alignment="end"
-              triggerButtonVariant="ghost">
+              alignment="end">
+              <property name="triggerTemplate">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="chevrondown"
+                  iconPosition="end"
+                  label="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).length : 0) + ' hidden'}" />
+              </property>
               <Items data="{window.__bramDismissedInRoster ? window.__bramDismissedInRoster(window.__bramRosterForSession(footerAgents.value, footerSessions.value), dismissedAgentIds).slice().reverse() : []}">
                 <MenuItem
                   label="{'↩ ' + window.__bramAgentChipLabel($item)}"

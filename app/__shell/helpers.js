@@ -409,8 +409,9 @@ window.__bramBusyDuring = function (windowStart) {
 // pane-idle-flush-when-degraded: WORKAROUND (judell/bram#482 for the
 // underlying leak). The agent pane's focused heartbeat-drift spikes climb
 // with age since last reload (~20 to ~121 per active hour over two hours) and
-// a reload clears them. Opt-in via ui.paneIdleFlush: once the pane has
-// measurably degraded AND nobody is using it, ask the host (POST
+// a reload clears them. On by default; an explicit ui.paneIdleFlush false
+// turns it off. Once the pane has measurably degraded AND nobody is using
+// it, ask the host (POST
 // /__pane/flush) for the existing forced reload, which honors the turn-end
 // hold. Constants are tuned here.
 var PANE_FLUSH_WINDOW_MIN = 20; // rolling window for counting spikes
@@ -457,7 +458,7 @@ window.__bramPaneFlushDecision = function (state) {
     window
       .fetch("/__settings", { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (s) { enabled = !!(s && s.ui && s.ui.paneIdleFlush === true); })
+      .then(function (s) { enabled = !(s && s.ui && s.ui.paneIdleFlush === false); })
       .catch(function () {});
   }
   loadSetting();
@@ -628,7 +629,7 @@ window.__bramPaneFlushDecision = function (state) {
           });
         } catch (e) {}
       }
-      batch = { fires: 0, sumDrift: 0, maxDrift: 0, spikes: 0, sinceMs: 0 };
+      batch = { fires: 0, sumDrift: 0, maxDrift: 0, spikes: 0, sinceMs: 0, bgFires: 0 };
     }
   }
   setInterval(function () {
@@ -1896,14 +1897,14 @@ window.__bramNewSessionBrief = function (words, predecessor) {
   // so name the digest Bram wrote; its header names the full transcript.
   if (predecessor && predecessor.digest) {
     prev += ", whose latest turns Bram wrote to `" + predecessor.digest +
-      "` in its state folder (`.bram/` if it exists, else `resources/`; the header names the full transcript if you need more)";
+      "` in its state folder (`.bram/`; the header names the full transcript if you need more)";
   }
   return [
     "You're starting a new session for this line of work, in my words:",
     "",
     String(words || "").trim(),
     "",
-    "Before anything else, build your context for it. Search the project history (/__search; the port is in .bram-port in Bram's state folder: .bram/ if it exists, else resources/) for what bears on it, and read " + prev + " where it's relevant.",
+    "Before anything else, build your context for it. Search the project history (/__search; the port is in .bram/.bram-port) for what bears on it, and read " + prev + " where it's relevant.",
     "",
     "Then tell me what you found, with citations; what you looked for and didn't find; and what you think should frame this work. Don't change files or propose worklist items yet. We'll settle the framing together first.",
   ].join("\n");
@@ -2544,6 +2545,28 @@ function __bramDraftTrace(subkind, fields) {
   try { window.__bramIframeTrace && window.__bramIframeTrace(subkind, fields); } catch (e) {}
 }
 
+// next-move-offers-delegation: a person emptying the box (select-all, then
+// Delete or Cut) produced one empty input with no typing before it, so the
+// "untyped-empty" guard skipped saving it and the old draft came back on
+// reload (Jon, 2026-11-10: "emptying the box should persist the
+// emptiness"). A key, cut or drop inside the message box is evidence a
+// person edited it, which is what the guard needs; a program emptying the
+// box sends none of these. The box is the footer's textarea, matched as in
+// __bramComposerDirectEnterKeydown.
+function __bramDraftMarkUserEdit(e) {
+  try {
+    var t = e && e.target;
+    if (t && t.tagName === "TEXTAREA" && t.closest && t.closest('[data-testid="app-footer"]')) {
+      __bramDraftTyped = true;
+    }
+  } catch (x) {}
+}
+try {
+  document.addEventListener("keydown", __bramDraftMarkUserEdit, true);
+  document.addEventListener("cut", __bramDraftMarkUserEdit, true);
+  document.addEventListener("drop", __bramDraftMarkUserEdit, true);
+} catch (e) {}
+
 function __bramDraftSaveToHost(text) {
   __bramDraftHostText = text;
   try {
@@ -3124,14 +3147,18 @@ window.__bramMisaddressedAccept = function (d) {
 window.__bramMisaddressedLabel = function (v) {
   var p = v && v.pending;
   if (!p || !p.itemId) return "";
-  return p.kind === "chat" ? "About " + p.itemId + "?" : "Not about " + p.itemId + "?";
+  return p.kind === "chat" || p.kind === "item" ? "About " + p.itemId + "?" : "Not about " + p.itemId + "?";
 };
 window.__bramMisaddressedButton = function (v) {
   var p = v && v.pending;
+  if (p && p.kind === "item") return "Resend to " + p.itemId;
   return p && p.kind === "chat" ? "Resend as feedback" : "Resend as chat";
 };
 window.__bramMisaddressedTooltip = function (v) {
   var p = v && v.pending;
+  if (p && p.kind === "item") {
+    return "Untick " + String(p.fromId || "the first item") + ", tick " + p.itemId + " alone, and send the same message to it as feedback, noting it was first sent to " + String(p.fromId || "the other item");
+  }
   return p && p.kind === "chat"
     ? "Tick the item, send the same message and its images to it as feedback, and note that it was first sent as chat"
     : "Untick the item, send the same message as chat, and note on the item's feedback record that it was resent";
@@ -3150,6 +3177,7 @@ function __bramMisaddressedPost(body) {
 window.__bramMisaddressedResend = function (ds) {
   var pending = ds && ds.value && ds.value.pending;
   if (pending && pending.kind === "chat") return window.__bramMisaddressedResendAsFeedback(ds, pending);
+  if (pending && pending.kind === "item") return window.__bramMisaddressedResendToItem(ds, pending);
   if (!pending || !pending.feedbackRef) return;
   window.__bramIframeTrace("click", { target: "resend-as-chat", op: "act", item: String(pending.itemId || "") });
   __bramMisaddressedPost({ op: "resend", feedbackRef: pending.feedbackRef }).then(function (res) {
@@ -3181,6 +3209,26 @@ window.__bramMisaddressedResendAsFeedback = function (ds, pending) {
     }
     var markers = (res.images || []).map(function (p) { return "Read this screenshot: @" + p + "\n[Image: source: " + p + "]"; }).join("\n");
     var body = (markers ? markers + "\n\n" : "") + (res.text || "") + (res.note || "");
+    if (typeof window.__bramW2SetSelection === "function") window.__bramW2SetSelection([res.itemId]);
+    window.__bramWorklist2BatchIterate([res.itemId], body);
+    if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript();
+  });
+};
+// footer-selection-label-follows-selection: the item direction. Feedback
+// that went to X but is about Y: the host returns the draft's text and a note
+// naming X; the pane ticks Y alone (which unticks X) and sends the text to Y
+// as feedback through the same path as the chat direction.
+window.__bramMisaddressedResendToItem = function (ds, pending) {
+  if (!pending || !pending.feedbackRef) return;
+  window.__bramIframeTrace("click", { target: "resend-to-item", op: "act", item: String(pending.itemId || ""), from: String(pending.fromId || "") });
+  __bramMisaddressedPost({ op: "resend-to-item", feedbackRef: pending.feedbackRef }).then(function (res) {
+    window.__bramMisaddressedPending = null;
+    if (ds && typeof ds.refetch === "function") ds.refetch();
+    if (!res || !res.ok || !res.itemId || !res.text) {
+      window.__bramIframeTrace("click", { target: "resend-to-item", op: "refused", reason: String((res && res.error) || "no-response") });
+      return;
+    }
+    var body = res.text + (res.note || "");
     if (typeof window.__bramW2SetSelection === "function") window.__bramW2SetSelection([res.itemId]);
     window.__bramWorklist2BatchIterate([res.itemId], body);
     if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript();
@@ -3351,11 +3399,24 @@ function __bramPlanSteps(board) {
 // issue-420: once per plan, so a plan the host served but nobody saw can be
 // told apart from one the host withheld (op=plan-withheld, host side).
 var __bramPlanShown = {};
+// plan-line-shows-feedback-text: the opening of what a feedback step will
+// send, so the line says what the words are. First maxWords (default 8)
+// words, whitespace collapsed, "…" when cut, in curly quotes; "" when empty.
+window.__bramPlanExcerpt = function (text, maxWords) {
+  var words = String(text == null ? "" : text).trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "";
+  var n = maxWords > 0 ? maxWords : 8;
+  var cut = words.length > n;
+  return "\u201C" + words.slice(0, n).join(" ") + (cut ? "\u2026" : "") + "\u201D";
+};
 window.__bramPlanLine = function (board) {
   var steps = __bramPlanSteps(board);
   var parts = steps.map(function (s) {
     var ids = (s.ids || []).join(", ");
-    if (s.verb === "feedback") return "Send feedback to " + ids;
+    if (s.verb === "feedback") {
+      var quote = window.__bramPlanExcerpt(s.text);
+      return "Send feedback to " + ids + (quote ? ": " + quote : "");
+    }
     var verb = s.verb === "drop" ? "Drop" : s.verb === "commit" ? "Commit"
       : s.verb === "start" ? "Start" : String(s.verb || "");
     return verb + " " + ids;
@@ -3392,8 +3453,30 @@ window.__bramPlanTooltip = function (board) {
 // recommendation when there is only one or zero items selected ... That's
 // when the sequence matters"): the plan line shows only while two or more
 // items are ticked.
+// next-move-offers-delegation (Jon, 2026-11-10: "i deselect the first three
+// and selected the rest. the do recommended and why did not catch up"): the
+// plan answers the selection it was asked about, so it shows only while
+// every item it names is still ticked. Change the selection away from it and
+// it steps aside; What's my next move? takes its slot for the new set.
+// next-move-offers-delegation (Jon, 2026-11-10: the shared-files line "is
+// now redundant, and visual clutter, we cover this in the Recommended line
+// and in detail in the Why"): the start-consequence line shows only while no
+// plan answers the selection. Before a plan it is still the warning at the
+// decision point (the 2026-09-03 case in WorklistGateBar.xmlui).
+window.__bramShowStartConsequence = function (board, sel, claim) {
+  if (window.__bramPlanVisible(board, sel)) return false;
+  return !!window.__bramStartConsequence(board && board.items, sel, claim);
+};
 window.__bramPlanVisible = function (board, sel) {
-  return (sel || []).length > 1 && !!window.__bramPlanLine(board);
+  if ((sel || []).length < 2 || !window.__bramPlanLine(board)) return false;
+  var ticked = {};
+  (sel || []).forEach(function (id) { ticked[id] = true; });
+  var steps = (board && board.plan && board.plan.steps) || [];
+  for (var i = 0; i < steps.length; i++) {
+    var ids = (steps[i] && steps[i].ids) || [];
+    for (var j = 0; j < ids.length; j++) if (!ticked[ids[j]]) return false;
+  }
+  return true;
 };
 // whats-my-sequence-button: what the plan line's Why? button opens: why this
 // order, nothing else. The agent's `why` (Markdown, posted with the plan),
@@ -3914,7 +3997,7 @@ window.settingsInfoBodies = {
     "## Mirror Worklist lifecycle to GitHub issues\n\nPost Worklist lifecycle comments to linked GitHub issues.\n\n*Project setting, saved in `.bram.json` as `mirrorWorklistLifecycleToIssue` and shared with everyone who works in this repo. Default: off.*" +
     "\n\n## Pause Worklist enforcement for Claude\n\nAn advanced, experimental setting. While it is on, Bram's guard stops denying Claude's edits that no Worklist item covers, and Claude is told the Worklist is paused, so it edits directly and proposes no items. You define the work and manage commits yourself. The guard's other checks (session URLs, forge signatures) still apply. Codex, OpenCode and Antigravity stay enforced. Edits made while paused belong to no item: before turning enforcement back on, commit or stash them, or the next whole-file commit of a begun item may take them.\n\n*Project setting, saved in `.bram.json` as `worklist.enforcement` (`paused` or `on`) and shared with everyone who works in this repo. Default: on.*",
   ui:
-    "## Show target app\n\nShow the embedded target-app preview pane. Usually off.\n\n*Project setting, saved in `.bram.json` as `ui.showTargetApp` and shared with everyone who works in this repo. Default: off.*\n\n## Terminal open at startup\n\nOpen the terminal pane when Bram launches. The agent pane's Worklist and Transcript are the main surface; the toolbar's terminal button still opens and closes it for the current session.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: off.*\n\n## Agent-pane hot-reload\n\nAuto-reload the agent pane as you edit Bram's own source. For developing Bram.\n\n*Project setting, saved in `.bram.json` as `ui.toolsPaneHotReload` and shared with everyone who works in this repo. Default: off.*\n\n## Reload a slowed pane when idle\n\nA workaround for an unexplained slowdown: the agent pane gets sluggish the longer it stays loaded, and a reload clears it. With this on, the pane reloads itself once it has measurably slowed down and you are not using it. It never reloads while you are using the pane: not while the window is focused, a turn is running, a dialog is open, the message box has focus, or a Worklist click is queued.\n\n*Project setting, saved in `.bram.json` as `ui.paneIdleFlush` and shared with everyone who works in this repo. Default: off.*\n\n## Show tips in the footer\n\nShow rotating tips in the footer.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Soft beep on menus and turn completion\n\nPlay a soft beep when a permission menu appears or a turn finishes.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Dismissed tips return after\n\nHow long a dismissed tip stays hidden before showing again.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: 1 week.*\n\n## Search badges start all on\n\nWhether the Search tab opens with all facet badges selected, or none.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*",
+    "## Show target app\n\nShow the embedded target-app preview pane. Usually off.\n\n*Project setting, saved in `.bram.json` as `ui.showTargetApp` and shared with everyone who works in this repo. Default: off.*\n\n## Terminal open at startup\n\nOpen the terminal pane when Bram launches. The agent pane's Worklist and Transcript are the main surface; the toolbar's terminal button still opens and closes it for the current session.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: off.*\n\n## Agent-pane hot-reload\n\nAuto-reload the agent pane as you edit Bram's own source. For developing Bram.\n\n*Project setting, saved in `.bram.json` as `ui.toolsPaneHotReload` and shared with everyone who works in this repo. Default: off.*\n\n## Reload a slowed pane when idle\n\nA workaround for an unexplained slowdown: the agent pane gets sluggish the longer it stays loaded, and a reload clears it. With this on, the pane reloads itself once it has measurably slowed down and you are not using it. It never reloads while you are using the pane: not while the window is focused, a turn is running, a dialog is open, the message box has focus, or a Worklist click is queued.\n\n*Project setting, saved in `.bram.json` as `ui.paneIdleFlush` and shared with everyone who works in this repo. Default: on.*\n\n## Review overlaps in the Worklist\n\nShow the Worklist header's overlap summary line, its Review overlaps button and the disclosure beneath it. While this is off, all three are hidden. The commit gate's entanglement checks and the row strips don't read this setting, so they work the same either way.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.worklistReviewOverlaps` in localStorage). Default: off.*\n\n## Show tips in the footer\n\nShow rotating tips in the footer.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Soft beep on menus and turn completion\n\nPlay a soft beep when a permission menu appears or a turn finishes.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Dismissed tips return after\n\nHow long a dismissed tip stays hidden before showing again.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: 1 week.*\n\n## Search badges start all on\n\nWhether the Search tab opens with all facet badges selected, or none.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*",
   // tool-descriptions-prompt-names-the-agent (Jon, 2026-11-05: "i can
   // barely understand this, peggy never would"). Facts and sources are in
   // that item's draft: per-agent behaviour measured on real sessions; cost
@@ -4408,11 +4491,29 @@ window.__bramAlertsShouldPulse = function (needsYou, pathname) {
 
 // Round 2 (Jon, from the field): COMPOSE the facts, don't choose one —
 // "Selected in Worklist: a, b · Proposing a new item…" when both hold.
+// footer-selection-label-follows-selection: "Selected in Worklist:" names only
+// what's ticked. A subagent holds its item's claim after the turn ends while
+// the user ticks other rows (622252f1), so the claim is no longer the
+// selection. Its items get their own note instead (__bramFooterDelegationNote).
+// The claim's ids stand in only when nothing is ticked and a main turn holds
+// them (the gate clears the selection at submit).
 window.__bramFooterContextLine = function (claim, proposing, sel, agentStatus) {
   var parts = [];
   var ids = (claim && claim.ids) || [];
   var selection = sel || [];
-  if (ids.length) {
+  var note = window.__bramFooterDelegationNote(claim, selection);
+  if (selection.length) {
+    var claimed = ids.length && selection.every(function (id) { return ids.indexOf(id) >= 0; });
+    parts.push(
+      "Selected in Worklist: " + selection.join(", ") +
+        (claimed && window.__bramAgentWorking(agentStatus)
+          ? " (" + window.__bramClaimVerb(claim.kind, claim.statusLabel) + "…)"
+          : "")
+    );
+  } else if (ids.length && !(claim && claim.heldByDelegation)) {
+    var bound = window.__bramFooterBoundIds(claim);
+    var own = ids.filter(function (id) { return bound.indexOf(id) < 0; });
+    if (own.length) ids = own;
     // The parenthesised verb asserts work in flight, so it needs the same
     // evidence the row surfaces now require: a claim names WHO is claimed,
     // agent status says whether anything is happening. Without it this line
@@ -4426,11 +4527,33 @@ window.__bramFooterContextLine = function (claim, proposing, sel, agentStatus) {
           ? " (" + window.__bramClaimVerb(claim.kind, claim.statusLabel) + "…)"
           : "")
     );
-  } else if (selection.length) {
-    parts.push("Selected in Worklist: " + selection.join(", "));
   }
+  if (note) parts.push(note);
   if (proposing) parts.push("Proposing a new item…");
   return parts.join(" · ");
+};
+
+// "Subagent working on a, b": items a subagent holds that aren't ticked.
+// "" when there are none. /__inflight's `delegated` lists each binding.
+window.__bramFooterDelegationNote = function (claim, sel) {
+  var selection = sel || [];
+  var away = window.__bramFooterBoundIds(claim).filter(function (id) {
+    return selection.indexOf(id) < 0;
+  });
+  return away.length ? "Subagent working on " + away.join(", ") : "";
+};
+
+// Every item id a subagent is bound to, from /__inflight's `delegated`.
+window.__bramFooterBoundIds = function (claim) {
+  var bound = [];
+  var list = (claim && claim.delegated) || [];
+  for (var i = 0; i < list.length; i++) {
+    var bids = (list[i] && list[i].ids) || [];
+    for (var j = 0; j < bids.length; j++) {
+      if (bound.indexOf(bids[j]) < 0) bound.push(bids[j]);
+    }
+  }
+  return bound;
 };
 
 // footer-selection-uncheck-in-place: the footer offers each selected id as a
@@ -4438,9 +4561,10 @@ window.__bramFooterContextLine = function (claim, proposing, sel, agentStatus) {
 // While a claim is live the line names the claimed ids instead, and a claimed
 // row can't be unticked in the Worklist either (__bramWorklist2RowSelectable),
 // so the footer doesn't offer it.
+// footer-selection-label-follows-selection: also while only a subagent holds
+// a claim, since rows stay tickable then (__bramWorklist2RowSelectable).
 window.__bramFooterSelectionEditable = function (claim, sel) {
-  var ids = (claim && claim.ids) || [];
-  return !ids.length && !!(sel && sel.length);
+  return !!(sel && sel.length) && window.__bramWorklist2RowSelectable(claim);
 };
 
 // Untick one id from the footer. Writes the shared store the gate bar already
@@ -7655,6 +7779,47 @@ window.__bramOverlapAny = function (items, claim) {
   return window.__bramOverlapDisplayIndex(items, claim).length > 0;
 };
 
+// review-overlaps-optional-setting: Settings → "Review overlaps in the
+// Worklist". Default OFF; only a stored '1' turns it on, so a missing key
+// reads as off. DECISION, per-user and unscoped (a review-aid preference, not
+// about any one project), localStorage-backed like the tips and
+// terminal-at-startup switches: the host's /__settings view is a typed
+// projection that drops ui keys it doesn't know, so a ui.* key would save but
+// never read back without a Rust change. Pushed so the Worklist pane shown
+// under the Settings tab follows the switch without a reload. Hides a review
+// aid only: the commit gate's entanglement checks and the row strips don't
+// read it.
+var __bramReviewOverlapsSubscribers = new Set();
+window.__bramReviewOverlapsEnabled = function () {
+  return __bramReadLS('bram.worklistReviewOverlaps', '0') === '1';
+};
+window.__bramSetReviewOverlapsEnabled = function (on) {
+  __bramWriteLS('bram.worklistReviewOverlaps', on ? '1' : '0');
+  var v = !!on;
+  __bramReviewOverlapsSubscribers.forEach(function (fn) {
+    try { fn(v); } catch (e) { console.error("[bramSubscribeReviewOverlaps] subscriber threw:", e); }
+  });
+  return v;
+};
+window.bramSubscribeReviewOverlaps = (function () {
+  var factory;
+  return function () {
+    if (factory) return factory;
+    factory = function (emit) {
+      var fire = function () { emit(window.__bramReviewOverlapsEnabled()); };
+      __bramReviewOverlapsSubscribers.add(fire);
+      fire();
+      return function () { __bramReviewOverlapsSubscribers.delete(fire); };
+    };
+    return factory;
+  };
+})();
+// The header's Review-overlaps button and disclosure gate: the pushed
+// preference (reviewOverlapsPref.value) AND an overlap existing.
+window.__bramOverlapReviewShown = function (enabled, items, claim) {
+  return enabled === true && window.__bramOverlapAny(items, claim);
+};
+
 
 // One index row. `all N items` for a universal file.
 window.__bramOverlapRowCount = function (entry, items) {
@@ -7871,6 +8036,78 @@ window.__bramProjectFolderIs = function (status, kind) {
 };
 window.__bramProjectFolderIsOk = function (status) {
   return window.__bramProjectFolderKind(status) === "ok";
+};
+
+// issue-469-retire-resources: the held-start banner (projectFolder.kind
+// "state-held"). Bram's files are still in resources/ and the startup move
+// couldn't run, so nothing started. `part` is heading | text | command | then
+// | button. One obstacle code per case, from the host's state_hold_obstacle.
+window.__bramStateHeld = function (status, part) {
+  var pf = (status && status.projectFolder) || {};
+  var ob = pf.obstacle || "";
+  var files = pf.trackedFiles || [];
+  var lead = "Bram keeps its working files in .bram/ now, but this project's are still in resources/, " +
+    "and Bram couldn't move them";
+  var cases = {
+    blocked: {
+      text: lead + ": another program had one of them open.",
+      then: "Close any program using files in resources/, then click Retry.",
+    },
+    "tracked-unknown": {
+      text: lead + ": git couldn't say which files it tracks.",
+      then: "Click Retry. If this keeps happening, run git status in the terminal below to see what git reports.",
+    },
+    "tracked-bram-files": {
+      text: lead + ", because git tracks some of them. Bram won't move files git tracks. " +
+        "Run this in the terminal below to stop tracking them (the files stay on disk):",
+      command: files.length ? "git rm --cached -- " + files.join(" ") : "",
+      then: "Then click Retry. Commit that change when you're ready.",
+    },
+    "foreign-dot-bram": {
+      text: "This project already has a .bram folder, and it belongs to another tool, so Bram won't touch it. " +
+        "Rename that folder in the terminal below, for example:",
+      command: "mv .bram .bram-othertool",
+      then: "Use a name that says which tool it belongs to, and tell that tool its new name. Then click Retry.",
+    },
+    mixed: {
+      text: lead + " without asking: resources/ also holds files that aren't Bram's. " +
+        "Bram will move only its own files and leave yours where they are.",
+      then: "",
+    },
+    "live-claim": {
+      text: lead + ": Bram is already open on this project in another window, part-way through a Worklist item.",
+      then: "Quit that Bram (⌘Q on a Mac), then click Retry.",
+    },
+    "staging-left": {
+      text: lead + ": an earlier move stopped part-way, and some of Bram's files are in .bram-moving/.",
+      then: "Move everything in .bram-moving/ back into resources/, delete the empty .bram-moving/, then click Retry.",
+    },
+  };
+  cases["rollback-failed"] = cases["staging-left"];
+  var c = cases[ob] || {
+    text: lead + " (" + (ob || "unknown reason") + ").",
+    then: "Click Retry.",
+  };
+  if (part === "heading") return "Bram hasn't started: its files need to move first";
+  if (part === "text") return c.text;
+  if (part === "command") return c.command || "";
+  if (part === "then") return c.then;
+  if (part === "button") return ob === "mixed" ? "Move Bram's files and relaunch" : "Retry";
+  return "";
+};
+
+// The banner's button: the same migrate-relaunch route as Status's Migrate
+// and relaunch. Under a hold the host relaunches without an offer (Retry), and
+// records the "move" answer first when the folder is mixed.
+window.__bramStateHeldRelaunch = function () {
+  return window.__bramPaneAction("stateHeldRelaunch", "/__state-dir/migrate-relaunch", { method: "POST", body: {} });
+};
+window.__bramStateHeldBusy = function (act) {
+  return !!(act && (act.busy || (act.ok && act.data && act.data.relaunching)));
+};
+window.__bramStateHeldError = function (act) {
+  if (!act || act.busy || act.ok) return "";
+  return "Bram couldn't relaunch: " + (act.error || "error " + act.status) + ".";
 };
 
 // issue-465: the Setup banner's heading, text, button label, tooltip and
@@ -10068,6 +10305,12 @@ window.voiceStart = function (onStarted, onFailed) {
     "voice-" + Date.now() + "-" + Math.random().toString(36).slice(2);
   window._voiceSession = requestId;
   window._voiceSessionTarget = meta.target || "";
+  window.__bramVoicePendingTarget = window._voiceSessionTarget;
+  window.__bramVoicePendingSel = {};
+  try {
+    var pendSel = window.__bramVoiceCaptureSelection(window._voiceSessionTarget);
+    if (pendSel) window.__bramVoicePendingSel[window._voiceSessionTarget] = pendSel;
+  } catch (e) {}
   _voiceLog("voiceStart", { requestId: requestId, target: window._voiceSessionTarget });
   function onStartedMsg(ev) {
     var data = ev && ev.data;
@@ -11119,6 +11362,177 @@ window.bramSubscribeEnhanceStatusTick = (function () {
 // window.bumpWorklistVoiceSeq calls returned without entering the
 // function body. Defining the append helper directly on window
 // guarantees the call lands.
+// Dictating over a selection (voice-replaces-selection). The mic click can
+// move focus off the textarea, so a document-level listener remembers the
+// last textarea that had a non-empty selection; voiceStart captures from
+// the focused one, else from the remembered one (within 15 s), into a
+// pending slot keyed by target. The live record (or the non-live append)
+// consumes it. The base is the DOM textarea's own value, never the
+// component's (a frozen snapshot, #417).
+window.__bramVoicePendingSel = {};
+window.__bramVoicePendingTarget = "";
+window.__bramLastTextSel = null;
+// The last few selection events (type, active tag, start, end, age), for the
+// selection-skipped trace: when a selection never reaches the mic click, the
+// ring says what happened to it (judell/bram: voice-over-selection duplicates).
+window.__bramSelRing = [];
+// Names a textarea in a trace line: tag, then its aria-label, placeholder or
+// class (first 24 chars), then its text length. The pane has more than one
+// (the message box, the draft editor, hidden sizing textareas), and a
+// selection read from the wrong one looks like an empty box.
+window.__bramSelElTag = function (el) {
+  if (!el) return "none";
+  if (el.tagName !== "TEXTAREA") return el.tagName;
+  var attr = function (k) { try { return el.getAttribute ? el.getAttribute(k) : null; } catch (e) { return null; } };
+  var name = attr("aria-label") || attr("placeholder") || el.className || el.id || "";
+  return "TA[" + String(name).replace(/\s+/g, "_").slice(0, 24) + "|" + String(el.value || "").length + "]";
+};
+(function () {
+  // A non-empty range is remembered from any event; a collapsed caret only
+  // from a user gesture (mouseup, keyup, select), since a restored or
+  // code-focused textarea can report selectionStart 0 unplaced. A range is
+  // also kept apart (m.range): a collapse that no gesture of ours saw
+  // (a value rewrite puts the caret at the end) must not erase it, but a
+  // click or key that places a caret does.
+  var rangeOf = function (el) {
+    return { start: el.selectionStart, end: el.selectionEnd, text: String(el.value || "").slice(el.selectionStart, el.selectionEnd), at: Date.now() };
+  };
+  var remember = function (ev) {
+    try {
+      var el = document.activeElement;
+      try {
+        var ring = window.__bramSelRing;
+        ring.push((ev ? ev.type : "?") + ":" + window.__bramSelElTag(el) + ":" + (el && typeof el.selectionStart === "number" ? el.selectionStart + "-" + el.selectionEnd : "-") + "@" + (Date.now() % 100000));
+        if (ring.length > 8) ring.shift();
+      } catch (e) {}
+      if (!el || el.tagName !== "TEXTAREA") return;
+      var gesture = !!ev && (ev.type === "mouseup" || ev.type === "keyup" || ev.type === "select");
+      if (typeof el.selectionStart !== "number") return;
+      var prev = window.__bramLastTextSel;
+      if (el.selectionStart < el.selectionEnd) {
+        window.__bramLastTextSel = { el: el, start: el.selectionStart, end: el.selectionEnd, at: Date.now(), gesture: gesture || (!!prev && prev.el === el && prev.gesture), range: rangeOf(el) };
+      } else if (gesture) {
+        window.__bramLastTextSel = { el: el, start: el.selectionStart, end: el.selectionEnd, at: Date.now(), gesture: true, range: null };
+      } else if (prev && prev.el === el) {
+        // Caret moved without a gesture we saw: keep the position, not the claim.
+        prev.start = el.selectionStart; prev.end = el.selectionEnd;
+      }
+    } catch (e) {}
+  };
+  document.addEventListener("selectionchange", remember);
+  document.addEventListener("select", remember, true);
+  document.addEventListener("mouseup", remember, true);
+  document.addEventListener("keyup", remember, true);
+  // Focus leaving the textarea (the mic click): its selection is still set.
+  document.addEventListener("focusout", function (ev) {
+    try {
+      var el = ev && ev.target;
+      if (el && el.tagName === "TEXTAREA" && el.selectionStart < el.selectionEnd) {
+        var prev = window.__bramLastTextSel;
+        window.__bramLastTextSel = { el: el, start: el.selectionStart, end: el.selectionEnd, at: Date.now(), gesture: !!prev && prev.el === el && prev.gesture, range: rangeOf(el) };
+      }
+    } catch (e) {}
+  }, true);
+})();
+window.__bramVoiceCaptureSelection = function (target) {
+  var diag = function () {
+    var d = {};
+    try {
+      var m = window.__bramLastTextSel;
+      var a = document.activeElement;
+      var t = (a && a.tagName === "TEXTAREA") ? a : (m && m.el);
+      d.memAge = m ? Date.now() - m.at : -1;
+      d.mem = m ? m.start + "-" + m.end + (m.gesture ? ",gesture" : "") + (m.range ? ",range" : "") + ",el=" + window.__bramSelElTag(m.el) : "none";
+      d.active = window.__bramSelElTag(a);
+      d.textareas = Array.prototype.map.call(document.querySelectorAll("textarea"), function (x) { return window.__bramSelElTag(x); }).join(" ");
+      d.elSel = t && typeof t.selectionStart === "number" ? t.selectionStart + "-" + t.selectionEnd : "none";
+      d.baseLen = t ? String(t.value || "").length : -1;
+      d.ring = window.__bramSelRing.join(" ");
+    } catch (e) {}
+    return d;
+  };
+  var skip = function (reason) {
+    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", Object.assign({ stage: "selection-skipped", target: target, reason: reason }, diag())); } catch (e) {}
+    return null;
+  };
+  try {
+    var el = document.activeElement;
+    var m = window.__bramLastTextSel;
+    var now = Date.now();
+    var attached = !!m && !!m.el && document.contains(m.el);
+    var fresh = attached && now - m.at <= 15000;
+    // A range outlives the 15 s caret window while the text under it is
+    // unchanged: selecting, thinking, then clicking the mic is ordinary.
+    var rg = attached && m.range && now - m.range.at <= 120000 &&
+      String(m.el.value || "").slice(m.range.start, m.range.end) === m.range.text ? m.range : null;
+    var start, end, via = "live";
+    if (el && el.tagName === "TEXTAREA" && el.selectionStart < el.selectionEnd) {
+      start = el.selectionStart; end = el.selectionEnd;
+    } else if (el && el.tagName === "TEXTAREA" && typeof el.selectionStart === "number") {
+      // Collapsed caret in the focused box: only if a gesture placed it.
+      if (!(fresh && m.el === el && m.gesture)) return skip("caret-no-gesture");
+      start = end = el.selectionStart;
+    } else {
+      var why = "active:" + (el ? el.tagName : "none");
+      if (!m) return skip(why + ",no-memory");
+      var liveRange = attached && m.el.selectionStart < m.el.selectionEnd;
+      if (liveRange && (fresh || rg)) {
+        start = m.el.selectionStart; end = m.el.selectionEnd; via = "memory";
+      } else if (rg) {
+        // The box lost the selection (a rewrite collapsed it) but no click
+        // or key placed a caret since: the selection is still the target.
+        start = rg.start; end = rg.end; via = "restored";
+      } else if (!fresh) {
+        return skip("stale");
+      } else if (m.start === m.end && !m.gesture) {
+        return skip("caret-no-gesture");
+      } else if (m.start === m.end && m.el.selectionStart === m.el.selectionEnd) {
+        start = end = m.el.selectionStart; via = "memory";
+      } else {
+        return skip("empty");
+      }
+      el = m.el;
+    }
+    var base = String(el.value || "");
+    if (start === end && start >= base.length) return skip("at-end");
+    var sel = { el: el, start: start, end: end, base: base };
+    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "selection-captured", target: target, kind: start === end ? "caret" : "range", start: start, end: end, len: end - start, via: via }); } catch (e) {}
+    return sel;
+  } catch (e) { return skip("error"); }
+};
+// before + cleaned + after, with a space at either edge that needs one.
+// Returns { text, caret }.
+window.__bramVoiceReplaceSpan = function (sel, cleaned) {
+  var before = sel.base.slice(0, sel.start);
+  var after = sel.base.slice(sel.end);
+  if (!cleaned) return { text: sel.base, caret: sel.end };
+  // The dictated text takes the shape of what it replaces: whisper frames a
+  // lone utterance as a sentence ("However..."), which is wrong mid-sentence.
+  var span = sel.base.slice(sel.start, sel.end);
+  var trail = /(\.\.\.|\u2026|[.,;:!?])+$/;
+  var lowerRule = function (prev, t) {
+    return window.BramDictation && window.BramDictation.lowerAfterPause
+      ? window.BramDictation.lowerAfterPause(prev, t)
+      : t;
+  };
+  if (span) {
+    if (/^[a-z]/.test(span)) cleaned = lowerRule("x", cleaned);
+    else if (/^[A-Z]/.test(span) && /^[a-z]/.test(cleaned)) cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  } else {
+    cleaned = lowerRule(before, cleaned);
+  }
+  var spanTrail = span.match(trail);
+  var cleanedTrail = cleaned.match(trail);
+  if (spanTrail) {
+    if (!cleanedTrail) cleaned = cleaned + spanTrail[0];
+  } else if (after && cleanedTrail) {
+    var stripped = cleaned.replace(trail, "");
+    if (stripped) cleaned = stripped;
+  }
+  var sp1 = before && !/\s$/.test(before) ? " " : "";
+  var sp2 = after && !/^\s/.test(after) ? " " : "";
+  return { text: before + sp1 + cleaned + sp2 + after, caret: before.length + sp1.length + cleaned.length };
+};
 window.__bramAppendVoiceToBox = function (component, transcript) {
   try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-enter", tLen: (transcript || "").length, hasComponent: !!component }); } catch (e) {}
   if (!component || !transcript) {
@@ -11133,6 +11547,14 @@ window.__bramAppendVoiceToBox = function (component, transcript) {
   }
   var spacer = current && !/\s$/.test(current) ? " " : "";
   var next = current + spacer + cleaned;
+  var caretAt = next.length;
+  var selCap = window.__bramVoicePendingSel[window.__bramVoicePendingTarget];
+  delete window.__bramVoicePendingSel[window.__bramVoicePendingTarget];
+  if (selCap && selCap.el && document.contains(selCap.el) && String(selCap.el.value || "") === selCap.base) {
+    var rep = window.__bramVoiceReplaceSpan(selCap, cleaned);
+    next = rep.text;
+    caretAt = rep.caret;
+  }
   try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-calling-setValue", currentLen: current.length, nextLen: next.length }); } catch (e) {}
   try {
     component.setValue(next);
@@ -11143,7 +11565,7 @@ window.__bramAppendVoiceToBox = function (component, transcript) {
   }
   try {
     if (typeof component.focus === "function") component.focus();
-    if (typeof component.setSelectionRange === "function") component.setSelectionRange(next.length, next.length);
+    if (typeof component.setSelectionRange === "function") component.setSelectionRange(caretAt, caretAt);
   } catch (e) {}
   return next;
 };
@@ -11314,9 +11736,50 @@ window.bramSubscribeVoicePartial = (function () {
 window.__bramVoiceLiveBase = {};
 function __bramVoiceNewRec(requestId, target) {
   var rec = { requestId: requestId, box: null };
+  // With a selection captured at dictation start, the field still works in
+  // "base + text" terms; set() maps that onto before + text + after, and
+  // get() maps the box's value back, so the field doesn't read its own
+  // write as an edit. A real edit drops the selection (your edits win).
+  rec.sel = window.__bramVoicePendingSel[target] || null;
+  delete window.__bramVoicePendingSel[target];
+  rec.map = [];
+  // With a selection, the field's text is read from the DOM textarea, so
+  // its base is the full text the selection sits in.
+  rec.get = function () {
+    var v = rec.box ? String(rec.box.value || "") : "";
+    if (!rec.sel) return v;
+    if (!document.contains(rec.sel.el)) { rec.sel = null; return v; }
+    v = String(rec.sel.el.value || "");
+    for (var i = 0; i < rec.map.length; i++) {
+      if (rec.map[i].out === v) return rec.map[i].inn;
+    }
+    if (rec.fieldBase === undefined) {
+      rec.fieldBase = v;
+      rec.map.push({ inn: v, out: v }); // the box can lag its first write
+      if (v !== rec.sel.base) rec.sel = null; // edited since the mic click
+    } else {
+      rec.sel = null; // a real edit: your edits win
+    }
+    return v;
+  };
+  rec.set = function (text) {
+    var out = text;
+    if (rec.sel && rec.fieldBase !== undefined && String(text).indexOf(rec.fieldBase) === 0) {
+      var cleaned = String(text).slice(rec.fieldBase.length).replace(/^\s+/, "");
+      var rep = window.__bramVoiceReplaceSpan(rec.sel, cleaned);
+      out = rep.text;
+      rec.caret = rep.caret;
+      rec.map.unshift({ inn: text, out: out });
+      rec.map.length = Math.min(rec.map.length, 3);
+    } else if (rec.sel) {
+      rec.sel = null;
+    }
+    rec.lastOut = out;
+    rec.box.setValue(out);
+  };
   rec.field = window.BramDictation.createField({
-    get: function () { return rec.box ? rec.box.value : ""; },
-    set: function (text) { rec.box.setValue(text); },
+    get: function () { return rec.get(); },
+    set: function (text) { rec.set(text); },
     trace: function (stage, info) {
       try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", Object.assign({ stage: stage, target: target }, info)); } catch (e) {}
     },
@@ -11489,11 +11952,13 @@ window.__bramVoiceFinalizeInto = function (box, target, transcript) {
   var parts = last && last.requestId === rec.requestId ? last.parts : [];
   var done = rec.field.finalize(transcript, parts);
   if (!done) return false;
+  var finalText = rec.sel && rec.lastOut != null ? rec.lastOut : done.next;
+  var finalCaret = rec.sel && typeof rec.caret === "number" ? rec.caret : finalText.length;
   try {
     if (typeof box.focus === "function") box.focus();
-    if (typeof box.setSelectionRange === "function") box.setSelectionRange(done.next.length, done.next.length);
+    if (typeof box.setSelectionRange === "function") box.setSelectionRange(finalCaret, finalCaret);
   } catch (e) {}
-  return done.added ? done.next : false;
+  return done.added ? finalText : false;
 };
 
 // Parent → agent-pane bridge for whisper-server failure notices.
@@ -11921,7 +12386,8 @@ window.__bramLocalLinkPreviewMeta = function (preview) {
   if (preview.error) return preview.displayPath || preview.href || "";
   var bits = [];
   if (preview.displayPath) bits.push(preview.displayPath);
-  if (preview.line) bits.push("line " + preview.line);
+  if (preview.line && preview.endLine) bits.push("lines " + preview.line + "\u2013" + preview.endLine);
+  else if (preview.line) bits.push("line " + preview.line);
   if (preview.truncated) bits.push("truncated");
   return bits.join(" · ");
 };
@@ -11942,12 +12408,66 @@ window.__bramLocalLinkPreviewOverflow = function (preview) {
 // With allowHtml="false" an HTML comment (Bram's <!-- bram:start --> markers)
 // renders as literal text. Drop comments outside fenced code; a comment shown
 // inside a code sample stays.
+// files-preview-details-summary: the same goes for <details> / <summary>
+// (README's collapsible sections, Jon 2026-11-10: "Stray /details?"). Outside
+// fenced code, a line that is only <details …> or </details> is dropped, and
+// <summary>X</summary> (with or without <b>…</b> inside) becomes a bold line,
+// so the section reads as an open section under a heading. The preview keeps
+// allowHtml="false": file contents are data
+// (https://www.xmlui.org/docs/reference/components/Markdown#allowhtml).
+function __bramPreviewDetailsLine(line) {
+  if (/^\s*<\/?details(\s[^>]*)?>\s*$/i.test(line)) return null;
+  var m = line.match(/^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>\s*$/i);
+  if (m) {
+    var title = m[1].replace(/<\/?b>/gi, "").replace(/<\/?strong>/gi, "").trim();
+    return title ? "**" + title + "**" : null;
+  }
+  return line;
+}
+// files-preview-links-and-images: the README's demo poster
+// (<a href><img alt src></a>) printed as raw tags too (Jon, 2026-11-10:
+// "different prob now"). Outside inline code, <a href="X">inner</a> becomes
+// [label](X), its label the inner text with any <img> reduced to its alt;
+// a remaining <img alt="A"> becomes *[image: A]* (dropped with no alt). The
+// image isn't rendered: its src is repo-relative and the pane can't load it.
+// Other tags stay literal, as allowHtml="false" intends.
+function __bramPreviewImgAlt(tag) {
+  var m = String(tag).match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  return m ? (m[1] != null ? m[1] : m[2]).trim() : "";
+}
+function __bramPreviewInlineHtml(text) {
+  return String(text).split(/(`+[^`]*`+)/).map(function (seg, i) {
+    if (i % 2 === 1) return seg;
+    seg = seg.replace(
+      /<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi,
+      function (_, h1, h2, inner) {
+        var href = h1 != null ? h1 : h2;
+        var label = inner
+          .replace(/<img\b[^>]*>/gi, function (img) { return __bramPreviewImgAlt(img); })
+          .replace(/<[^>]+>/g, "")
+          .trim();
+        return "[" + (label || href) + "](" + href + ")";
+      }
+    );
+    return seg.replace(/<img\b[^>]*>/gi, function (img) {
+      var alt = __bramPreviewImgAlt(img);
+      return alt ? "*[image: " + alt + "]*" : "";
+    });
+  }).join("");
+}
 function __bramStripMarkdownComments(text) {
   var out = [], inFence = false, fence = "";
   var lines = String(text).split("\n");
   var buf = [];
   var flush = function () {
-    if (buf.length) out.push(buf.join("\n").replace(/<!--[\s\S]*?-->/g, ""));
+    if (buf.length) {
+      var kept = [];
+      for (var j = 0; j < buf.length; j++) {
+        var l = __bramPreviewDetailsLine(buf[j]);
+        if (l !== null) kept.push(l);
+      }
+      out.push(__bramPreviewInlineHtml(kept.join("\n").replace(/<!--[\s\S]*?-->/g, "")));
+    }
     buf = [];
   };
   for (var i = 0; i < lines.length; i++) {
@@ -12018,7 +12538,7 @@ window.__bramLocalLinkRequestFromHref = function (href) {
   // opens a "File unavailable" preview instead of the page (the /queue
   // launch bug, 2026-07-23).
   var routeMatch = raw.match(
-    /^\/(needs-you|worklist2?|transcript|search|issues|commits|queue|history|files|sessions|tips|settings|status|context|log)(\/.*)?$/
+    /^\/(needs-you|worklist2?|transcript|search|issues|commits|queue|history|files|sessions|tips|settings|status|context|log|tasks)(\/.*)?$/
   );
   if (routeMatch) {
     var rest = routeMatch[2] ? routeMatch[2].slice(1) : "";
@@ -12140,6 +12660,15 @@ window.__bramOpenLocalLinkPreview = function (request) {
           error: payload.error || "",
         });
       } catch (e) {}
+      // A range request (Tasks' View on a saved row) shows only those lines.
+      if (request.line && request.endLine && payload.ok && typeof payload.content === "string") {
+        var all = payload.content.split("\n");
+        var a = Math.max(1, Number(request.line)), b = Math.min(all.length, Number(request.endLine));
+        if (b >= a) {
+          payload.content = all.slice(a - 1, b).join("\n");
+          payload.endLine = b;
+        }
+      }
       window.__bramSetLocalLinkPreview(payload);
     })
     .catch(function (e) {
@@ -13818,7 +14347,7 @@ window.bramSubscribeW2Selection = (function () {
   // "… queued"; the row says when it runs and offers Cancel. To have it run
   // sooner, stop the agent's turn: the turn ending is what delivers it.
   window.__bramGateQueueMessage = function (q) {
-    return q ? "Runs when the agent finishes its current turn." : "";
+    return q ? "Runs when the agent finishes." : "";
   };
   window.__bramGateQueueCancel = function () {
     window.__bramGateQueueClear("cancelled");
@@ -15741,7 +16270,10 @@ window.bramSubscribeYouNav = (function () {
 // (__bramTranscriptOnMount), like the top/bottom arrows do.
 window.__bramTranscriptYouStep = function (dir) {
   var a = window.__bramTranscriptScrollActions;
-  if (!a || !a.you) return;
+  if (!a || !a.you) {
+    window.__bramIframeTrace("transcript-you", { op: "step-unregistered", dir: dir });
+    return;
+  }
   try { a.you(dir); } catch (e) { /* ignore */ }
 };
 
@@ -15749,6 +16281,12 @@ window.__bramTranscriptYouStep = function (dir) {
 // that changes only when the You nav's state does.
 window.__bramSetVisibleRangeYou = function (range, listRef, agentId, shown) {
   window.__bramSetVisibleRange(range, listRef, agentId);
+  // transcript-you-first-step-noop: cache the fresh list, keyed by agent. The
+  // onMount-registered step closure holds the `events` captured at mount
+  // (before the projection filled), so the first click after a mount scanned
+  // a stale list and found no row (trace 2026-11-09 18:14:16, to=-1). This
+  // handler's arrow is re-created per render, so its list is current.
+  if (shown) window.__bramYouShown = { agentId: agentId || "main", list: shown };
   window.__bramYouNavState(shown);
   return __bramYouNavCache.key;
 };
@@ -15758,6 +16296,13 @@ window.__bramSetVisibleRangeYou = function (range, listRef, agentId, shown) {
 var __bramYouStepSeq = 0;
 window.__bramYouStep = function (dir, shown, list, agentId) {
   shown = shown || [];
+  var src = "arg";
+  var cached = window.__bramYouShown;
+  if (cached && cached.agentId === (agentId || "main") && cached.list.length >= shown.length) {
+    shown = cached.list; src = "cache";
+  }
+  var userRows = 0;
+  for (var u = 0; u < shown.length; u++) if (shown[u] && shown[u].kind === "user") userRows++;
   var ref = __bramYouRefIndex(shown);
   var target = __bramYouTarget(dir, shown, ref);
   window.__bramFollowTransition(false, "you-step", agentId);
@@ -15766,7 +16311,7 @@ window.__bramYouStep = function (dir, shown, list, agentId) {
     try { list.scrollToIndex(target); } catch (e) { /* ignore */ }
   }
   window.__bramIframeTrace("transcript-you", {
-    op: "step", dir: dir, from: ref, to: target, agentId: agentId || "main",
+    op: "step", dir: dir, from: ref, to: target, shownLen: shown.length, userRows: userRows, src: src, agentId: agentId || "main",
   });
   __bramYouStepSeq += 1;
   return __bramYouStepSeq;
@@ -16007,7 +16552,128 @@ window.__bramIssueBlockRows = function (issue, _pendingTick) {
   // issue-comment-optimistic-and-reindexed: pending comments after the real
   // ones. `_pendingTick` is unused here; IssueDetail passes it so the binding
   // re-evaluates when a pending comment is added, posted or dropped.
-  return rows.concat(__bramPendingCommentRows(issue));
+  return rows.concat(__bramPendingCommentRows(issue)).map(__bramIssueRowForms);
+};
+// issue-view-details-summary-folds: each row carries two renderings of its
+// body. bodyFolded turns <details> into XMLUI's native `> [!DETAILS]` fold
+// (allowHtml stays false); bodyOpen is the Files preview's flattening, shown
+// while a find query is active so matches inside a fold are visible.
+// GitHub's pasted screenshots arrive as <img … src="…" />, which prints as
+// text with HTML off: turn each into a Markdown image, outside fenced code.
+function __bramImgTagsToMarkdown(text) {
+  var inFence = false, fch = "";
+  return String(text || "").split("\n").map(function (l) {
+    var fm = l.match(/^\s*(`{3,}|~{3,})/);
+    if (fm) {
+      if (!inFence) { inFence = true; fch = fm[1].charAt(0); }
+      else if (fm[1].charAt(0) === fch) inFence = false;
+      return l;
+    }
+    if (inFence) return l;
+    return l.replace(/<img\b[^>]*>/gi, function (tag) {
+      var src = /\bsrc\s*=\s*"([^"]*)"/i.exec(tag) || /\bsrc\s*=\s*'([^']*)'/i.exec(tag);
+      if (!src) return "";
+      var alt = /\balt\s*=\s*"([^"]*)"/i.exec(tag);
+      return "![" + (alt ? alt[1].replace(/[\[\]]/g, "") : "image") + "](" + src[1] + ")";
+    });
+  }).join("\n");
+}
+function __bramIssueRowForms(row) {
+  var body = __bramImgTagsToMarkdown(String((row && row.body) || ""));
+  return Object.assign({}, row, {
+    bodyFolded: window.__bramDetailsToMarkdown(body),
+    bodyOpen: __bramStripMarkdownComments(body),
+  });
+}
+// Row template binding: open form on rows the find matched, folded otherwise.
+window.__bramIssueBodyFor = function (row) {
+  if (!row) return "";
+  var open = !!row.__needle;
+  var t = open ? row.bodyOpen : row.bodyFolded;
+  return t == null ? (row.body || "") : t;
+};
+// <details>/<summary> -> `> [!DETAILS] summary` blockquote folds
+// (https://www.xmlui.org/docs/howto/align-values-in-collapsible-summaries#collapsible-sections-in-markdown).
+// Outside fenced code only; nesting adds one "> " per level; missing summary
+// reads "Details"; an unclosed block closes at the end of the text.
+function __bramDetailsSummaryInline(html) {
+  var s = String(html || "")
+    .replace(/<\/?(?:b|strong)\b[^>]*>/gi, "**")
+    .replace(/<\/?(?:i|em)\b[^>]*>/gi, "*")
+    .replace(/<\/?code\b[^>]*>/gi, "`")
+    .replace(/<[^>]*>/g, "");
+  s = s.replace(/\s+/g, " ").trim();
+  return s || "Details";
+}
+window.__bramDetailsToMarkdown = function (text) {
+  var src = String(text == null ? "" : text);
+  if (!/<details\b/i.test(src)) return src;
+  // Pass 1: outside fences, put each details/summary tag on its own line.
+  var lines = src.split("\n"), segs = [], buf = [], fenced = [], inFence = false, fch = "";
+  var flushText = function () {
+    if (!buf.length) return;
+    var t = buf.join("\n")
+      .replace(/<summary\b[^>]*>([\s\S]*?)<\/summary\s*>/gi, function (m, inner) {
+        return "\n<summary>" + inner.replace(/\s*\n\s*/g, " ") + "</summary>\n";
+      })
+      .replace(/<details\b[^>]*>/gi, "\n<details>\n")
+      .replace(/<\/details\s*>/gi, "\n</details>\n");
+    t.split("\n").forEach(function (l) { segs.push({ line: l, code: false }); });
+    buf = [];
+  };
+  for (var i = 0; i < lines.length; i++) {
+    var fm = lines[i].match(/^\s*(`{3,}|~{3,})/);
+    if (!inFence && fm) { flushText(); inFence = true; fch = fm[1].charAt(0); segs.push({ line: lines[i], code: true }); continue; }
+    if (inFence) {
+      segs.push({ line: lines[i], code: true });
+      if (fm && fm[1].charAt(0) === fch) inFence = false;
+      continue;
+    }
+    buf.push(lines[i]);
+  }
+  flushText();
+  // Pass 2: walk, tracking depth.
+  var out = [], depth = 0, atBodyStart = false;
+  var pre = function (d) { var p = ""; for (var k = 0; k < d; k++) p += "> "; return p; };
+  var emit = function (line) {
+    out.push(line === "" ? pre(depth).replace(/\s+$/, "") : pre(depth) + line);
+  };
+  var lastBlank = function () { return !out.length || /^[>\s]*$/.test(out[out.length - 1]); };
+  for (var j = 0; j < segs.length; j++) {
+    var sg = segs[j], ln = sg.line;
+    if (!sg.code) {
+      var t = ln.trim();
+      if (t === "<details>") {
+        if (!lastBlank()) emit("");
+        var summary = "Details";
+        var nx = j + 1;
+        while (nx < segs.length && !segs[nx].code && segs[nx].line.trim() === "") nx++;
+        if (nx < segs.length && !segs[nx].code) {
+          var sm = segs[nx].line.trim().match(/^<summary>([\s\S]*)<\/summary>$/i);
+          if (sm) { summary = __bramDetailsSummaryInline(sm[1]); j = nx; }
+        }
+        depth++;
+        emit("[!DETAILS] " + summary);
+        emit("");
+        atBodyStart = true;
+        continue;
+      }
+      if (t === "</details>") {
+        if (depth === 0) continue; // stray close
+        if (!lastBlank()) emit("");
+        depth--;
+        emit("");
+        atBodyStart = false;
+        continue;
+      }
+      if (depth > 0) {
+        if (t === "" && (atBodyStart || lastBlank())) continue;
+        atBodyStart = false;
+      }
+    } else if (depth > 0) atBodyStart = false;
+    emit(ln);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "");
 };
 // issue-detail-comment-timestamps: a comment's header line, "author · about 4
 // hours ago". The age is worded like XMLUI's getDateUntilNow (date-fns
@@ -16042,7 +16708,7 @@ function __bramDistanceAgo(iso) {
 }
 // Marked surface (counted == highlighted): the body text for both kinds.
 window.__bramIssueMarkedText = function (row) {
-  return (row && row.body) || "";
+  return (row && (row.bodyOpen != null ? row.bodyOpen : row.body)) || "";
 };
 // findable-list-udc HistoryDetail: flat typed rows for FindableList, preserving
 // the current section order. Computed metadata is baked in (frozen row-scope
@@ -17564,6 +18230,15 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   var p = snapshot && snapshot.payload;
   var text = p && p.text;
   if (!text) return;
+  // next-move-offers-delegation: the gate bar's What's my next move? sends
+  // its own question straight to the agent. Refused (no agent yet), it is
+  // not the user's words, so it doesn't go back into the message box (Jon,
+  // 2026-11-10: "do not echo the message to the box"); say to click again.
+  if (window.__bramSequenceQuestion && text.indexOf(window.__bramSequenceQuestion) === 0) {
+    try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "sequence-question" }); } catch (e) {}
+    if (typeof toastApi === "function") toastApi("The agent wasn't ready, so What's my next move? wasn't sent. Click it again in a moment.");
+    return;
+  }
   var existing = "";
   try {
     if (box && typeof box.value === "string") {
@@ -17712,11 +18387,50 @@ window.__bramStoryTranscriptHref = function (item, story) {
 // and handlers. Parent state alone changed without updating visible rows in
 // the vendored XMLUI bundle; reproduced with both plain and arrow handlers.
 // https://www.xmlui.org/docs/howto/keep-per-item-state-in-a-loop
-window.__bramLogRows = function (entries, expanded) {
+window.__bramLogRows = function (entries, expanded, focusId) {
   var open = new Set(expanded || []);
   return (entries || []).map(function (entry) {
-    return Object.assign({}, entry, { isExpanded: open.has(entry.id) });
+    return Object.assign({}, entry, {
+      isExpanded: open.has(entry.id),
+      isFocused: !!focusId && entry.id === focusId,
+    });
   });
+};
+// The Log's deep link (/log?focus=<row id>): a queue-send row's sentence
+// links to the queue-add row for the message it sent. The focused row is
+// expanded (__bramLogFocusExpand), scrolled to (List.scrollToId) and tinted.
+// A quoted message (a turn's text, a queued message) as a Markdown
+// blockquote, every line prefixed so blank lines stay inside the quote.
+window.__bramBlockquote = function (text) {
+  var s = String(text == null ? "" : text).replace(/\s+$/, "");
+  return s ? s.split("\n").map(function (l) { return "> " + l; }).join("\n") : "";
+};
+// A queued message's body: the blockquote, ending in ↗ to Open in Queue
+// while the message is still queued.
+window.__bramLogQuotedMessage = function (item) {
+  var q = window.__bramBlockquote(item && item.message);
+  if (q && item.context && item.inQueue) q += " [↗](/queue?focus=" + encodeURIComponent(item.queueId) + ' "Open in Queue")';
+  return q;
+};
+window.__bramLogFocusParam = function (focus) {
+  // The ↗ click also toggles its own row; that expansion lands in the same
+  // render and must not clear the focus it set.
+  if (focus) window.__bramLogFocusGraceUntil = Date.now() + 600;
+  return focus ? String(focus) : null;
+};
+window.__bramLogFocusExpand = function (expanded, focusId) {
+  if (!focusId) return expanded || [];
+  var arr = expanded || [];
+  if (arr.indexOf(focusId) >= 0) return arr;
+  window.__bramLogFocusArmed = true; // this expansion is the focus's own
+  return arr.concat([focusId]);
+};
+// Any expand or collapse clears the highlight, except the one the focus
+// itself made: that change arrives once, armed, and keeps the focus.
+window.__bramLogFocusAfterExpand = function (focusId) {
+  if (window.__bramLogFocusArmed) { window.__bramLogFocusArmed = false; return focusId; }
+  if (Date.now() < (window.__bramLogFocusGraceUntil || 0)) return focusId;
+  return null;
 };
 // A sentence click toggles its entry. The current plain handler passes no
 // event, so embedded links navigate and also toggle. Event-aware callers
@@ -17744,12 +18458,211 @@ window.__bramLogExpandedTrace = function (expanded) {
 };
 // The expanded detail's line for a demo entry: which saved demo board it ran.
 window.__bramStoryScenarioLine = function (item) {
+  // log-collapses-demo-runs: a folded row lists its runs in one line.
+  if (item && item.runs && item.runs.length) {
+    var scen = [];
+    item.runs.forEach(function (r) { if (r.scenario && scen.indexOf(r.scenario) < 0) scen.push(r.scenario); });
+    return "Runs: " + item.runs.map(function (r) {
+      return r.at + " " + String(r.text).replace(/^(A|The) demo instance /, "").replace(/\.$/, "");
+    }).join(" \u00b7 ") + (scen.length ? ". Scenarios: " + scen.join(", ") : "");
+  }
   return item && item.scenario ? "Scenario: " + item.scenario + " (a saved demo board)" : "";
 };
 window.__bramToggleInArray = function (arr, id) {
   arr = arr || [];
   if (arr.indexOf(id) >= 0) return arr.filter(function (x) { return x !== id; });
   return arr.concat([id]);
+};
+
+// Tasks page (issue-483-task-candidates-report; tasks-page-prioritizes,
+// Jon 2026-11-09: "the output is pretty overwhelming. how can we help people
+// prioritize?"). The host ranks candidates by sessions, then ways typed,
+// then runs; the sort is repeated here so a pane served by an older host
+// reads the same. The open view shows the rows that recur widely (3+
+// sessions, falling back to 2+ and then all when a small project has
+// fewer than 5 such rows), capped at 10; the rest fold under one line.
+// In the 2026-11-09 runs this took xmlui from 33 rows to 8 and bram-studio
+// from 54 to 8; Bram's 159 rows (62 in 3+ sessions) hit the cap.
+window.__bramTaskIsSaved = function (c) {
+  return c && c.savedAs && c.savedAs.length > 0 ? 1 : 0;
+};
+window.__bramTaskRanked = function (report) {
+  var rows = (report && report.candidates) || [];
+  return rows.slice().sort(function (a, b) {
+    // issue-483-save-as-task: a saved row (non-empty savedAs) sorts above
+    // every unsaved one (Jon, 2026-11-12: "put saved items at the top");
+    // an older host sends no savedAs, so all are unsaved.
+    return (window.__bramTaskIsSaved(b) - window.__bramTaskIsSaved(a))
+      || (b.sessions - a.sessions)
+      || ((b.spellings || []).length - (a.spellings || []).length)
+      || (b.runs - a.runs)
+      || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  });
+};
+window.__bramTaskRows = function (report, showAll) {
+  var ranked = window.__bramTaskRanked(report);
+  if (showAll) return ranked;
+  var MIN_ROWS = 5, CAP = 10;
+  var picked = ranked;
+  for (var min = 3; min >= 1; min--) {
+    picked = ranked.filter(function (c) { return (c.sessions || 0) >= min; });
+    if (picked.length >= MIN_ROWS) break;
+  }
+  // Saved rows come first and don't count against the cap.
+  var open = picked.filter(function (c) { return !window.__bramTaskIsSaved(c); });
+  var saved = picked.filter(function (c) { return window.__bramTaskIsSaved(c); });
+  return saved.concat(open.slice(0, CAP));
+};
+window.__bramTaskHidden = function (report, showAll) {
+  var all = (report && report.candidates) || [];
+  return all.length - window.__bramTaskRows(report, showAll).length;
+};
+// One sentence that does the prioritizing: which few commands hold most of
+// the repetition. Empty when the table itself is short enough to be the
+// answer (5 rows or fewer), or when nothing recurs.
+window.__bramTaskHeadline = function (report) {
+  var all = (report && report.candidates) || [];
+  if (all.length <= 5) return "";
+  var total = all.reduce(function (n, c) { return n + (c.runs || 0); }, 0);
+  if (!total) return "";
+  var top = all.slice().sort(function (a, b) { return b.runs - a.runs; }).slice(0, 5);
+  var share = top.reduce(function (n, c) { return n + (c.runs || 0); }, 0);
+  var pct = Math.round(share * 100 / total);
+  return "Five commands account for " + pct + "% of the repeated runs: "
+    + top.map(function (c) { return c.key; }).join(", ") + ".";
+};
+// Save as task (issue-483-save-as-task): one turn carrying the cluster; the
+// agent sorts the spellings into jobs and proposes a Worklist item.
+// The save-task turn, written for the person reading the Transcript (Jon,
+// 2026-11-12: "make this human-friendly"), and plain enough for the agent:
+// the command, its counts, and each way typed as a code line with its runs.
+// The host's placeholder names are left out, as the page left them out.
+window.__bramSaveTaskTurn = function (row) {
+  if (!row) return;
+  var plural = function (n, one, many) { return n + " " + (n === 1 ? one : many); };
+  var lines = ["save-task: Save `" + row.key + "` as a task. It ran " +
+    plural(row.runs || 0, "time", "times") + " in " + plural(row.sessions || 0, "session", "sessions") +
+    ", typed these ways:", ""];
+  (row.spellings || []).forEach(function (sp) {
+    lines.push("- `" + String(sp.text).replace(/`/g, "'") + "` (" + plural(sp.runs || 0, "run", "runs") + ")");
+  });
+  try { window.__bramIframeTrace("tasks-save-click", { key: row.key }); } catch (e) {}
+  window.toTurn(lines.join("\n"));
+  // The agent answers in the Transcript: go there, as the gate buttons do
+  // (Jon, 2026-11-12: "that's where you need to be looking next").
+  window.__bramGateGoTranscript();
+};
+window.__bramTaskSavedLine = function (row) {
+  return "saved as " + ((row && row.savedAs) || []).join(", ");
+};
+// What a spelling maps to today on a saved row (host field `now`).
+window.__bramTaskSpellings = function (row) {
+  return ((row && row.spellings) || []).map(function (sp) {
+    return Object.assign({}, sp, { nowLine: window.__bramTaskNowLine(row, sp) });
+  });
+};
+window.__bramTaskNowLine = function (row, sp) {
+  if (!window.__bramTaskIsSaved(row)) return "";
+  if (sp && sp.now === "not a task") return "not a task";
+  if (sp && sp.now) return "\u2192 " + sp.now;
+  return "typed by hand, not one of the saved tasks";
+};
+// The expanded row's note (issue-483-save-as-task, Jon 2026-11-12): a saved
+// row names what it was saved as; an unsaved row says what saving does.
+window.__bramTaskRowNote = function (row, report) {
+  var saved = (row && row.savedAs) || [];
+  if (saved.length) {
+    var names = saved.length === 1 ? saved[0] : saved.slice(0, -1).join(", ") + " and " + saved[saved.length - 1];
+    return "Saved in the Makefile as " + names + ". Runs by name are in the table; the list below it is how often each way was typed by hand.";
+  }
+  return "Some of these are one job typed differently, some are different jobs with the same tool. Click Save as task and the agent sorts them out and proposes saved tasks as a Worklist item.";
+};
+// Tasks' View on a saved row: the Makefile, cut to the saved rules' lines.
+window.__bramTaskViewSaved = function (row) {
+  var r = row && row.savedLines;
+  try { window.__bramIframeTrace("tasks-view-click", { key: row && row.key, lines: r || null }); } catch (e) {}
+  window.__bramOpenLocalLinkPreview({ path: "Makefile", line: r ? r[0] : null, endLine: r ? r[1] : null });
+};
+// While a row is open, the page shows only that row, the way the Worklist's
+// files table narrows to an open diff (Jon, 2026-11-12: "hide the other
+// stuff when expanded").
+window.__bramTaskVisibleRows = function (report, showAll, expanded) {
+  var rows = window.__bramTaskRows(report, showAll);
+  var open = (expanded || []).filter(function (k) { return rows.some(function (r) { return r.key === k; }); });
+  if (!open.length) return rows;
+  return rows.filter(function (r) { return open.indexOf(r.key) >= 0; });
+};
+window.__bramTaskAnyOpen = function (report, showAll, expanded) {
+  return window.__bramTaskVisibleRows(report, showAll, expanded).length < window.__bramTaskRows(report, showAll).length;
+};
+// The disclosure glyph, full size like the Worklist files table's.
+window.__bramTaskChevron = function (expanded, key) {
+  return (expanded || []).indexOf(key) >= 0 ? "\u25BC" : "\u25B6";
+};
+// A saved row's by-name counts, one row per saved task, for a small table.
+window.__bramTaskByNameRows = function (row, report) {
+  var saved = (row && row.savedAs) || [];
+  return ((report && report.runner && report.runner.targets) || []).filter(function (t) {
+    return t && typeof t === "object" && saved.indexOf(t.name) >= 0 && typeof t.runs === "number";
+  }).map(function (t) {
+    return { name: t.name, runs: t.runs, sessions: t.sessions || 0 };
+  });
+};
+// Tasks header ⓘ (Jon, 2026-11-12: "explain whatever additional detail is
+// useful"). The Command and Saved entries carry what the page used to show
+// as two summary lines.
+window.__bramTaskInfoTitle = function (key) {
+  return { command: "Command", runs: "Runs", sessions: "Sessions", agents: "Agents", ways: "Ways typed", saved: "Saved" }[key] || "";
+};
+window.__bramTaskInfoText = function (key, report) {
+  var r = report || {};
+  var x = r.excluded || {};
+  if (key === "command") {
+    return "Each row is a command the agents ran in this project's sessions, from every agent, " +
+      "counted from " + (r.commands || 0) + " shell commands in " + (r.sessions || 0) + " sessions. " +
+      "A compound line is split into its steps first.\n\n" +
+      "Left out, because a saved task wouldn't help:\n\n" +
+      "- " + (x.bramProtocol || 0) + " steps that talk to Bram\n" +
+      "- " + (x.shell || 0) + " that look around or tidy up (`ls`, `cat`, `grep`, `rm` and the like)\n" +
+      "- " + (x.git || 0) + " git\n" +
+      "- " + (x.forge || 0) + " GitHub or GitLab\n" +
+      "- " + (x.notACommand || 0) + " that aren't commands at all (lines of a script, or text split out of a message)\n\n" +
+      "Rows seen in the most sessions come first; the rest fold under **Show all**.";
+  }
+  if (key === "runs") return "How many times the command ran, every way it was typed added together. On a saved row, runs by name are in the row's own table.";
+  if (key === "sessions") return "How many sessions it ran in. Repetition across sessions is what a saved task fixes; a command run many times in one session is usually one afternoon's loop.";
+  if (key === "agents") return "Which agents ran it: Claude, Codex, OpenCode or Antigravity.";
+  if (key === "ways") return "How many different ways the command was typed. Some are one job typed differently (output trimmed, a different folder); some are different jobs with the same tool. Open a row to see them. Sorting them is the agent's work when you click **Save as task**.";
+  if (key === "saved") {
+    var targets = ((r.runner && r.runner.targets) || []).filter(function (t) { return t && typeof t === "object"; });
+    if (!targets.length) return "Nothing is saved yet. **Save as task** on a row asks the agent to propose saved tasks for it, in the project's `Makefile`, as a Worklist item.";
+    return "Saved tasks in the `Makefile`, with how often agents ran each by name:\n\n" + targets.map(function (t) {
+      if (t.runs === null || t.runs === undefined) return "- `" + t.name + "`";
+      return "- `" + t.name + "`: " + (t.runs ? t.runs + (t.runs === 1 ? " run" : " runs") + " in " + (t.sessions || 0) + (t.sessions === 1 ? " session" : " sessions") : "not run yet");
+    }).join("\n");
+  }
+  return "";
+};
+// The saved-file line; targets are [{name,file,body,runs,sessions}] (older
+// hosts send plain names).
+window.__bramTaskFileLine = function (runner) {
+  var files = (runner && runner.files) || [];
+  if (!files.length) return "";
+  var parts = ((runner && runner.targets) || []).map(function (t) {
+    if (typeof t === "string") return t;
+    // runs null: a runner file the host doesn't count (only the Makefile is).
+    if (t.runs === null || t.runs === undefined) return t.name;
+    var r = t.runs || 0;
+    return t.name + ", " + (r ? "run " + r + (r === 1 ? " time" : " times") + " in " + (t.sessions || 0) + (t.sessions === 1 ? " session" : " sessions") : "never run");
+  });
+  return "Saved tasks, in " + files.join(", ") + ": " + parts.join("; ");
+};
+window.__bramTaskFoldLine = function (report, showAll) {
+  var hidden = window.__bramTaskHidden(report, showAll);
+  var all = ((report && report.candidates) || []).length;
+  if (showAll) return "Showing all " + all + ".";
+  if (hidden <= 0) return "";
+  return hidden + " more recur in fewer sessions.";
 };
 
 // ai-describe (haiku-command-descriptions): tool-row expand handler.
@@ -18500,8 +19413,72 @@ window.__bramStateDirPlanMoved = function (p, part) {
   }
   var when = String(m.at || "").replace("T", " ").replace(/:\d\d(\.\d+)?Z$/, " UTC");
   var how = m.selective ? " (selective)" : (m.how === "demo-hydrate" ? " (demo hydrate)" : "");
-  var from = String(m.from || "").replace(/^.*\//, "") || "resources";
+  var from = String(m.from || "").replace(/^.*[\\/]/, "") || "resources";
   return "Moved from " + from + "/ on " + when + how + ".";
+};
+
+// issue-469-leftover-folder-reported: Status says when Bram's state is still
+// in resources/ (the startup move didn't happen), why, and whether a relaunch
+// can finish it. Reads the host's structured p.startupMove / p.retry only.
+window.__bramStateDirLeftover = function (p, part) {
+  var r = (p && p.retry) || {};
+  if (p && p.foreignDotBram) {
+    // Warning color is earned here: plain words and a clear action.
+    if (part === "show" || part === "warn") return true;
+    if (part === "line") {
+      return "A folder named .bram/ that isn't Bram's is in the way, so Bram hasn't started on this project. To let Bram move its files, rename that folder and relaunch.";
+    }
+    return part === "offer" ? false : "";
+  }
+  if (part === "warn") return false;
+  if (part === "show") return !!r.leftover;
+  if (!r.leftover) return part === "offer" ? false : "";
+  if (part === "offer") return !!r.offer;
+  if (part === "line") {
+    return "This project's Bram state is still in resources/, an older Bram's folder. Bram won't run on it: it has to move to .bram/ first.";
+  }
+  if (part === "tip") {
+    return "Bram restarts and tries the move again. Another program holding a file open in resources/ can still block it.";
+  }
+  if (part === "obstacle") {
+    var o = {
+      "live-claim": "Finish or release the Worklist item in progress, then try again.",
+      "tracked-unknown": "Fix the git error (try git status here), then try again.",
+      "tracked-bram-files": "Git tracks some of Bram's files in resources/. Remove them from git first (git rm --cached), then try again.",
+      "staging-left": "A previous move left a staging folder behind. It needs a look before Bram moves anything.",
+      "rollback-failed": "A previous move failed and couldn't roll back. Check resources/ and .bram/ by hand before moving."
+    };
+    return r.obstacle ? (o[r.obstacle] || "Not movable yet: " + r.obstacle + ".") : "";
+  }
+  if (part === "why") {
+    var m = p.startupMove;
+    if (!m) return "";
+    if (m.outcome === "blocked") {
+      return "The move at the last launch was blocked: another program had a file open in resources/" +
+        (m.osError ? " (OS error " + m.osError + ")" : "") + ".";
+    }
+    if (m.outcome === "abandoned") {
+      return "The move at the last launch stopped partway (" + m.reason + ") and put everything back.";
+    }
+    if (m.outcome === "selective-failed") {
+      return "The move of Bram's own files stopped at " + m.entry +
+        (m.rolledBack ? " and was rolled back." : "; the rollback failed.");
+    }
+    if (m.outcome === "skipped") {
+      if (m.reason === "declined") return "You chose Not now for the move.";
+      if (m.reason === "live-claim") return "The move at the last launch waited: a Worklist item was mid-work.";
+      if (m.reason === "mixed" || m.reason === "tracked") {
+        return "resources/ also holds files that aren't Bram's, so Bram needs your OK to move only its own.";
+      }
+      if (m.reason === "tracked-unknown") return "Git couldn't say which files it tracks.";
+    }
+    return "";
+  }
+  return "";
+};
+
+window.__bramStateMigrateRelaunch = function () {
+  return window.__bramPaneAction("state-migrate-relaunch", "/__state-dir/migrate-relaunch", { method: "POST", body: {} });
 };
 
 window.__bramStateDirPlanFolderLine = function (p) {
@@ -18545,8 +19522,13 @@ window.__bramStateDirPlanLiveClaimLine = function (p) {
 // Windows (issue-469-state-move-pane-fixes; APICall lastResult:
 // https://www.xmlui.org/docs/reference/components/APICall#lastresult).
 window.__bramStateMoveBanner = function (p, part, last) {
-  if (part === "pending") return !!(p && p.pending);
+  // status-one-state-move-offer: while the leftover block (__bramStateDirLeftover)
+  // shows, it owns Status's offer; Migrate and relaunch records the same
+  // "move". Only Status reads `pending` / `offer` (Windows found both shown, #488).
+  if (part === "pending") return !!(p && p.pending) && !(p.retry && p.retry.leftover);
   if (!p || !p.pending) return part === "text" || part === "stays" ? "" : false;
+  // issue-469-retire-resources: a held start's banner owns the question.
+  if (part === "show" && p.stateHold) return false;
   var recorded = p.decision || {};
   var latest = last && last.choice && (last.atMs || 0) >= (recorded.atMs || 0) ? last : recorded;
   var choice = latest.choice || "";
@@ -21020,7 +22002,7 @@ window.__bramStoryTell = (function () {
       }
       var surprising = false;
       if (ep.d.released) s += " I released the claim.";
-      else if (ids.length) { s += " I did not see the claim released, so the item may still read as running."; surprising = true; }
+      else if (ids.length) { s += " I did not see the claim released, so the item may still read as running."; }
       rec.shown = true; rec.queued = queued; rec.quote = snd && snd.quote;
       rec.text = s; rec.surprising = surprising;
       say(ep, "turn", s, surprising);
@@ -21046,8 +22028,12 @@ window.__bramStoryTell = (function () {
         var g = gateNow(t);
         if (!g || g.d.ids) { g = Ep("gate", t); g.d.target = null; g.d.count = 0; g.deadline = t + 8000; open.push(g); }
         g.d.ids = idsOf(rest); g.d.recorded = true; g.deadline = Math.max(g.deadline, t + 8000);
+      } else if (op === "write" && kind === "drop") {
+        // The Drop click's line names no items; this one does.
+        var gd = gateNow(t);
+        if (gd && gd.d.target === "drop" && !(gd.d.ids && gd.d.ids.length)) gd.d.ids = idsOf(rest);
       } else if (op === "write" && kind === "direct-edit") {
-        simple(t, "gate", "You sent a turn that skips the Worklist (skip-worklist: prefix), so I allowed direct edits with no item.");
+        simple(t, "gate", "You sent a message that skips the Worklist, so I allowed direct edits.").d.turnLink = true;
       } else if (op === "refuse") {
         var m = /expired \((\d+) ms old, TTL (\d+) ms\)/.exec(rest);
         var what = kv(rest, "mutate_op") || "request", ids = idsOf(rest);
@@ -21057,7 +22043,7 @@ window.__bramStoryTell = (function () {
         } else {
           var dm = /detail=(.*?) ids=/.exec(rest);
           simple(t, "refusal", "I refused to " + what + " " + names(ids) + " and gave this reason: " +
-            (dm ? dm[1] : "none given") + ". I have no standard sentence for that, so it may be new.", true);
+            (dm ? dm[1] : "none given") + ". I have no standard sentence for that, so it may be new.");
         }
       }
     }
@@ -21094,24 +22080,19 @@ window.__bramStoryTell = (function () {
         s = "An approval for " + who + " was recorded, but I saw no click on the gate bar for it" +
           (d.handed ? "; the turn was handed to Claude" : "") + ".";
       } else if (tg === "drop") {
-        s = "You clicked Drop on " + who + ". Feedback-less drops finish in the host, so there's no turn to tell about.";
+        s = "You clicked Drop on " + who + ".";
       } else {
         var label = { start: "Start", commit: "Commit", "start-commit": "Start & commit" }[tg] || tg;
         s = "You clicked " + label + " on " + who + ".";
         if (tg === "commit" || tg === "start-commit") {
           if (d.sha) {
             s += d.files ? " I staged " + plural(+d.files, "file") + " and committed " + shaLink(d.sha) + "." : " I committed " + shaLink(d.sha) + ".";
-            (d.unowned || []).forEach(function (u) {
-              s += " That commit also took lines no item owned in " + u[0] + " (+" + u[1] + "/-" + u[2] +
-                "); that's disclosed, not hidden, but worth a look.";
-              surprising = true;
-            });
           } else if (flushNow < ep.deadline) {
             // Told before its deadline, by the flush at the end of the
             // window: the commit may still be on its way.
             s += " The commit hasn't landed yet.";
           } else if (tg === "commit") {
-            s += " I did not see a commit land within a minute."; surprising = true;
+            s += " I did not see a commit land within a minute.";
           } else {
             s += " No commit had landed " + dur(START_COMMIT_MS / 1000) + " later.";
           }
@@ -21144,7 +22125,8 @@ window.__bramStoryTell = (function () {
       } else {
         var lines = err.split("\n").map(function (l) { return l.trim(); }).filter(Boolean);
         var why = lines.filter(function (l) { return /^(error|fatal):/.test(l); })[0] || lines[lines.length - 1] || "git gave no error text";
-        simple(t, "push", "Your push of " + branch + " failed at the " + stage + " stage: " + why, true);
+        simple(t, "push", "Your push of " + branch + " failed at the " + stage + " stage: " + why.replace(/\.$/, "") +
+          ". Push again from the Commits tab, or pull first if it says the branch moved.", true);
       }
     }
 
@@ -21169,11 +22151,16 @@ window.__bramStoryTell = (function () {
         total += d.hits[b];
         if (d.hits[b]) parts.push(d.hits[b] + " " + (LABEL[b] || b));
       });
+      // The query links to the Search tab with it run again (/search?q=,
+      // Search.xmlui reads $queryParams.q and .mode).
+      var href = "/search?q=" + encodeURIComponent(d.q) +
+        (d.mode && d.mode !== "and" ? "&mode=" + encodeURIComponent(d.mode) : "");
       var s = "You searched for “" + window.__bramStoryLeadingSentence(d.q) + "”" +
         (d.mode && d.mode !== "and" ? " (" + d.mode + " mode)" : "");
       s += total
         ? " and got " + plural(total, "hit") + (parts.length > 1 ? " (" + parts.join(", ") + ")" : "") + "."
         : " and found nothing.";
+      s += " [↗](" + href + ' "Run this search again in Search")';
       say(ep, "search", s);
     }
 
@@ -21218,7 +22205,7 @@ window.__bramStoryTell = (function () {
         s = "The pane had trouble over " + (span >= 1 ? dur(span) : "a moment") + ": " + parts.join(" and ");
       }
       s += top ? ", while I was " + top + "." : ". I can't say what I was busy with; the trace doesn't name the work.";
-      say(ep, "stall", s, true);
+      say(ep, "stall", s, false);
     }
 
     // -- refusal (guard)
@@ -21240,7 +22227,7 @@ window.__bramStoryTell = (function () {
       else if (base === "crossboundary-stale-version") s = "I refused a forge post: its signature named Bram " + arg + ", which isn't the running version." + works;
       else if (base === "crossboundary-unparsed") s = "I refused a forge post because I couldn't check it (" + (arg || "unparsed") + ")." + works;
       else if (base === "subagent-lifecycle-call") s = "I refused a worklist lifecycle call that came from a subagent." + works;
-      else { s = "I refused Claude's " + d.tool + at + " with reason '" + d.reason + "'. I have no standard sentence for that one, so it may be new."; surprising = true; }
+      else { s = "I refused Claude's " + d.tool + at + " with reason '" + d.reason + "'. I have no standard sentence for that one, so it may be new."; }
       if (d.n > 1) s += " (It happened " + d.n + " times in a row.)";
       say(ep, "refusal", s, surprising);
     }
@@ -21249,14 +22236,15 @@ window.__bramStoryTell = (function () {
     function onQueueSend(t, rest) {
       var j = jsonTail(rest);
       qsends.push(t);
-      var ep = Ep("queue", t); ep.deadline = t + 2500; ep.d.mode = j.mode;
+      var ep = Ep("queue", t); ep.deadline = t + 2500; ep.d.mode = j.mode; ep.d.qid = j.id || null;
       open.push(ep);
     }
     function endQueue(ep) {
       var snd = null, best = 1e12;
       sends.forEach(function (s) { if (Math.abs(s.t - ep.t) <= 2000 && Math.abs(s.t - ep.t) < best) { snd = s; best = Math.abs(s.t - ep.t); } });
       if (snd) snd.q = true;
-      var what = ep.d.mode && ep.d.mode !== "message" ? "a queued " + ep.d.mode : "a queued message";
+      var what = ep.d.mode === "iterate" ? "queued feedback" :
+        ep.d.mode && ep.d.mode !== "message" ? "a queued " + ep.d.mode : "a queued message";
       var q = snd && snd.quote ? ' ("' + snd.quote + '")' : "";
       say(ep, "queue", "You sent " + what + q + ", and I handed it to Claude.", false);
     }
@@ -21309,7 +22297,7 @@ window.__bramStoryTell = (function () {
         if (pendingSwitch && pendingSwitch.provider === prov && pendingSwitch.why !== "launch") {
           var how = op === "launch-timeout" ? "the launch timed out" : "it exited as it launched";
           var away = lastSet && lastSet.provider !== prov ? " from " + agentName(lastSet.provider) : "";
-          pushSwitch(t, "You switched" + away + " to " + agentName(prov) + ", but it didn't start (" + how + ").", true);
+          pushSwitch(t, "You switched" + away + " to " + agentName(prov) + ", but it didn't start (" + how + "). Try the switch again from Sessions.", true);
           pendingSwitch = null;
         }
       } else if (op === "live-session-set") {
@@ -21480,7 +22468,12 @@ window.__bramStoryTell = (function () {
       }
     });
     out.sort(function (a, b) { return b.t - a.t; });
-    return out
+    // A queue-send row links to its add row only when that row is shown.
+    var shownAdds = {};
+    out.forEach(function (o) {
+      if (o.kind === "queue-add" && o.queueId && STORY_SHOW.indexOf("queue-add") >= 0) shownAdds[o.queueId] = true;
+    });
+    return foldDemoRuns(out
       .filter(function (o) { return STORY_SHOW.indexOf(o.kind) >= 0; })
       .map(function (o) {
         var draft = o.queueId && payload.queueDrafts && payload.queueDrafts[o.queueId];
@@ -21488,9 +22481,33 @@ window.__bramStoryTell = (function () {
         var quote = window.__bramStoryLeadingSentence(message);
         var text = o.text;
         if (quote) text = (o.kind === "queue-delete" ? "Deleted queue message: “" : "New queue message: “") + quote + "”";
+        // A sent message: an inline ↗ to the row that added it (when shown),
+        // and its target (Claude, a Worklist item) from the saved draft.
+        var qid = o.kind === "queue" && o._ep && o._ep.d && o._ep.d.qid;
+        if (qid && shownAdds[qid]) text += " [↗](/log?focus=" + encodeURIComponent("queue-add:" + qid) + ' "Show the message this sent")';
+        // A turn told in the Log (skip-worklist) links to that turn in the
+        // Transcript, when it's in the session the Transcript shows.
+        var curSid = payload.currentSession && payload.currentSession.sessionId;
+        if (o._ep && o._ep.d && o._ep.d.turnLink && curSid && o.sessionId === curSid) text += " [↗](/transcript?at=" + o.t + ' "Open this turn in the Transcript")';
+        // Its text, for the expanded preview: the host's outboundTurns,
+        // matched by time (the turn file is written just before the line).
+        var turnPreview = null;
+        if (o._ep && o._ep.d && o._ep.d.turnLink) {
+          var best = null;
+          (payload.outboundTurns || []).forEach(function (ot) {
+            var dt = Math.abs((ot.createdAtMs || 0) - o.t);
+            if (dt <= 3000 && (!best || dt < best.dt)) best = { dt: dt, text: ot.text };
+          });
+          if (best && best.text) turnPreview = best.text.length > 600 ? best.text.slice(0, 597) + "…" : best.text;
+        }
+        var sentDraft = qid && payload.queueDrafts && payload.queueDrafts[qid];
         return {
           id: o.kind + ":" + (o.queueId || o.t),
           at: o.at, text: text, kind: o.kind, surprising: o.surprising, queueId: o.queueId || null,
+          sentContext: sentDraft ? window.__bramQueueDraftContext(sentDraft) : null,
+          turnPreview: turnPreview,
+          // Open in Queue only while the message is still queued.
+          inQueue: !!draft && !draft.sentAtMs && !draft.deletedAtMs,
           // For the expanded detail: when it happened (the board-then fetch
           // keys on it) and the agent and session in force at the time.
           t: o.t, agent: o.agent || null, sessionId: o.sessionId || null, sessionTitle: o.sessionTitle || null,
@@ -21506,7 +22523,42 @@ window.__bramStoryTell = (function () {
           context: window.__bramQueueDraftContext(draft || null),
           images: (draft && Array.isArray(draft.images)) ? draft.images : [],
         };
+      }));
+  }
+
+  // log-collapses-demo-runs (Jon, 2026-11-11: "collapse repetition of this
+  // pattern"). Rows are newest-first; a run of 2+ adjacent demo rows (as
+  // shown, so any other shown entry splits it) becomes one row with the
+  // newest row's id, time and t. A restart counts as one start and one stop.
+  // Its `runs` (oldest-first) feed the expanded detail's line.
+  function foldDemoRuns(rows) {
+    var res = [], i = 0;
+    while (i < rows.length) {
+      if (rows[i].kind !== "demo") { res.push(rows[i++]); continue; }
+      var j = i;
+      while (j < rows.length && rows[j].kind === "demo") j++;
+      if (j - i < 2) { res.push(rows[i++]); continue; }
+      var run = rows.slice(i, j).reverse(), starts = 0, stops = 0, scen = [];
+      run.forEach(function (r) {
+        if (/started|restarted/.test(r.text)) starts++;
+        if (/stopped|restarted/.test(r.text)) stops++;
+        if (r.scenario && scen.indexOf(r.scenario) < 0) scen.push(r.scenario);
       });
+      var times = function (n) { return n === 1 ? "once" : n + " times"; };
+      var parts = [];
+      if (starts) parts.push("started " + times(starts));
+      if (stops) parts.push("stopped " + times(stops));
+      var top = rows[i];
+      var folded = {};
+      Object.keys(top).forEach(function (k) { folded[k] = top[k]; });
+      folded.text = (starts && stops ? "The" : "A") + " demo instance " + parts.join(" and ") +
+        ", " + run[0].at + "\u2013" + top.at + ".";
+      folded.scenario = scen.join(", ") || "(unnamed)";
+      folded.runs = run.map(function (r) { return { at: r.at, text: r.text, scenario: r.scenario || null }; });
+      res.push(folded);
+      i = j;
+    }
+    return res;
   }
 
   // What the Log shows, opt-in (Jon, 2026-11-05: "show nothing until I ask
@@ -21518,7 +22570,9 @@ window.__bramStoryTell = (function () {
   // (log-shows-start-commit-push-search: "Start, Commit, Push, Search").
   // demo: asked for 2026-11-07 (log-records-demo-instances, "log when we
   // run a demo instance").
-  var STORY_SHOW = ["queue-add", "queue-delete", "selection", "gate", "push", "search", "demo", "switch"];
+  // queue: asked for by Jon, 2026-11-08 (log-shows-queue-sends,
+  // "I sent a queue message that should have been logged.").
+  var STORY_SHOW = ["queue-add", "queue", "queue-delete", "selection", "gate", "push", "search", "demo", "switch"];
   // log-reads-across-trace-rotation: the Log's URL names these kinds, and the
   // host sends only the lines they're told from (story_kind_wants in lib.rs),
   // so held-back kinds cost nothing until they're shown.

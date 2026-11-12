@@ -168,7 +168,7 @@ fn deny_coverage_parts(
     let mut msg = format!(
         "Blocked: writing to {target} requires either a proposed/applied item in {sd}/worklist.json covering this path, or an explicit opt-out phrase in your last message.\n  - Propose the change in {sd}/worklist.json first (item with file=\"{target}\", non-empty before and after, status proposed). Wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.",
         target = target_rel,
-        sd = project_root.map_or(STATE_DIR_LEGACY, state_dir_name)
+        sd = STATE_DIR_NEW
     );
     if opt_out_attempted {
         msg.push_str("\n  - (Detected what looked like opt-out language, but it didn't match the expected phrasing. The verbal opt-out is exactly \"just do it\"; otherwise use the Skip worklist button.)");
@@ -211,8 +211,8 @@ fn claude_coverage_root_line(project_root: &Path) -> String {
 /// judell/bram#287's deny text as the Bash-redirect (python:2087-2096) and MCP
 /// (python:2179-2187) surfaces print it. The Write/Edit surface's copy carries
 /// an extra clause and is spelled out at that site instead. A template: the
-/// call sites pass it through `sd_text` for the root in question.
-const SUBAGENT_WORKLIST_WRITE_BODY: &str = "Worklist proposals and claim edits (resources/worklist.json, resources/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287.";
+/// call sites print it as is.
+const SUBAGENT_WORKLIST_WRITE_BODY: &str = "Worklist proposals and claim edits (.bram/worklist.json, .bram/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287.";
 
 /// `_BYPASS_DETAIL_LABELS` (python:1175-1180), with its `.get(detail, detail)`
 /// fallback to the raw detail token.
@@ -232,7 +232,7 @@ fn bypass_detail_label(root: &Path, detail: &str) -> String {
 
 // Every state path below is a LEAF inside the project's state folder, joined
 // onto the folder resolved for the root in question (`state_rel` /
-// `state_path`), never a literal `resources/…` prefix (issue-469).
+// `state_path`), never a literal folder prefix (issue-469).
 const WORKLIST_LEAF: &str = "worklist.json";
 const WORKLIST_DRAFTS_LEAF: &str = "worklist-drafts/";
 const WORKTREE_PREFIX: &str = ".claude/worktrees/";
@@ -262,17 +262,17 @@ const LIFECYCLE_LEAVES_PREFIXES: &[&str] = &[
 
 // --- state folder resolution (issue-469) -------------------------------------
 //
-// Bram's per-project state folder is moving from `resources/` to `.bram/`
-// (judell/bram#469). While projects run different Brams, this one shared
-// guard serves both: a root's state folder is `.bram/` when that directory
-// exists, else `resources/`. With no `.bram/` (every project before the
-// move) every path, message and verdict is what it was.
+// Bram's per-project state folder is `.bram/` (judell/bram#469). Since
+// issue-469-retire-resources the guard reads nothing from the pre-0.8.4
+// `resources/`: a 0.8.7 host either moved a project's state at startup or
+// held the start, and a held start runs no agent. A project with no Bram
+// `.bram/` is unmanaged here.
 //
 // `~/.bram` is the machine folder (it holds `bram-guard`), never a project's
-// state folder, so a root at the home directory still resolves `resources/`
-// and a breadcrumb never lands beside the guard binary.
+// state folder, and a `.bram/` without Bram's marker belongs to another tool:
+// neither is a state folder (`has_state_dir`), so no breadcrumb lands beside
+// the guard binary or in another tool's folder, and no walk-up stops there.
 pub const STATE_DIR_NEW: &str = ".bram";
-pub const STATE_DIR_LEGACY: &str = "resources";
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -294,58 +294,78 @@ fn is_home(dir: &Path, home: Option<&Path>) -> bool {
     }
 }
 
-/// Whether `dir/.bram` is a project state folder (exists, and isn't `~/.bram`).
+/// Whether `dir/.bram` is Bram's (judell/bram#469): it carries one of the two
+/// markers every Bram-made state folder has, `.migrated-from` (the mover) or a
+/// `.gitignore` whose content is exactly `*` (`ensure_new_state_dir`, the
+/// demo hydrator). A `.bram/` without either belongs to something else (a
+/// CodeExam index, say) and is never adopted. This is the one rule: the
+/// host's `is_bram_state_dir` calls it.
+pub fn is_bram_state_dir(root: &Path) -> bool {
+    let dir = root.join(STATE_DIR_NEW);
+    dir.join(".migrated-from").exists()
+        || std::fs::read_to_string(dir.join(".gitignore")).is_ok_and(|s| s.trim() == "*")
+}
+
+/// Whether `dir/.bram` is a project state folder (it is Bram's, and isn't
+/// `~/.bram`).
 fn has_project_bram_dir(dir: &Path, home: Option<&Path>) -> bool {
-    dir.join(STATE_DIR_NEW).is_dir() && !is_home(dir, home)
+    dir.join(STATE_DIR_NEW).is_dir() && !is_home(dir, home) && is_bram_state_dir(dir)
 }
 
-fn state_dir_name_with_home(root: &Path, home: Option<&Path>) -> &'static str {
-    if has_project_bram_dir(root, home) {
-        STATE_DIR_NEW
-    } else {
-        STATE_DIR_LEGACY
+/// Whether `root` has a state folder: Bram's `.bram/`, not `~/.bram`. The test
+/// before any write into it (the breadcrumb).
+pub fn has_state_dir(root: &Path) -> bool {
+    has_project_bram_dir(root, home_dir().as_deref())
+}
+
+/// One line for the `bash-write-no-coverage` denial when a `.bram/` that isn't
+/// Bram's sits at the root: the host holds that start, so there is no board
+/// to cover the write. Deny path only.
+fn foreign_dot_bram_hint(root: &Path) -> Option<String> {
+    let dot = root.join(STATE_DIR_NEW);
+    if !dot.is_dir() || is_bram_state_dir(root) || is_home(root, home_dir().as_deref()) {
+        return None;
     }
+    Some("\n  - A folder named .bram/ that isn't Bram's is in the way, so Bram hasn't started on this project and there is no worklist to cover this. The user can rename that folder and relaunch Bram (judell/bram#469).".to_string())
 }
 
-/// The resolved state folder's name for `root`: `.bram` if it exists, else
-/// `resources`.
-pub fn state_dir_name(root: &Path) -> &'static str {
-    state_dir_name_with_home(root, home_dir().as_deref())
+/// The state folder's name: `.bram`. Kept as a function of the root for its
+/// callers, which ask per root.
+pub fn state_dir_name(_root: &Path) -> &'static str {
+    STATE_DIR_NEW
 }
 
-/// `<root>/.bram` if it exists, else `<root>/resources`.
+/// `<root>/.bram`.
 pub fn state_dir(root: &Path) -> PathBuf {
-    root.join(state_dir_name(root))
+    root.join(STATE_DIR_NEW)
 }
 
-/// `leaf` inside `root`'s resolved state folder, as an absolute-ish path.
+/// `leaf` inside `root`'s state folder, as an absolute-ish path.
 pub fn state_path(root: &Path, leaf: &str) -> PathBuf {
     state_dir(root).join(leaf)
 }
 
-/// `leaf` inside `root`'s resolved state folder, root-relative with `/`
-/// separators — the shape `normalize_target` produces.
+/// `leaf` inside `root`'s state folder, root-relative with `/` separators —
+/// the shape `normalize_target` produces.
 pub fn state_rel(root: &Path, leaf: &str) -> String {
     format!("{}/{}", state_dir_name(root), leaf)
 }
 
 fn state_dir_candidates_with_home(dir: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut v = Vec::with_capacity(2);
     if has_project_bram_dir(dir, home) {
-        v.push(dir.join(STATE_DIR_NEW));
+        vec![dir.join(STATE_DIR_NEW)]
+    } else {
+        Vec::new()
     }
-    v.push(dir.join(STATE_DIR_LEGACY));
-    v
 }
 
-/// For walk-ups: the state folders to try at one level, `.bram/` first, then
-/// `resources/`, so a level is checked under both names before moving up and
-/// a nested instance is found before its parent.
+/// For walk-ups: the state folder to try at one level (Bram's `.bram/`, or
+/// none), so a nested instance is found before its parent.
 pub fn state_dir_candidates(dir: &Path) -> Vec<PathBuf> {
     state_dir_candidates_with_home(dir, home_dir().as_deref())
 }
 
-/// `rel`'s path inside `root`'s resolved state folder, if it is inside it.
+/// `rel`'s path inside `root`'s state folder, if it is inside it.
 fn state_leaf<'a>(root: &Path, rel: &'a str) -> Option<&'a str> {
     rel.strip_prefix(state_dir_name(root))?.strip_prefix('/')
 }
@@ -354,31 +374,24 @@ fn is_worklist_rel(root: &Path, rel: &str) -> bool {
     state_leaf(root, rel) == Some(WORKLIST_LEAF)
 }
 
-// The legacy `resources/` spellings, for the tests that build fixtures in a
-// project with no `.bram/` (each has a `.bram/` twin below).
+// The state paths the tests build fixtures with.
 #[cfg(test)]
-const WORKLIST_REL: &str = "resources/worklist.json";
+const WORKLIST_REL: &str = ".bram/worklist.json";
 #[cfg(test)]
-const AUTH_REL: &str = "resources/.worklist-authorization.json";
+const AUTH_REL: &str = ".bram/.worklist-authorization.json";
 #[cfg(test)]
-const DIRECT_EDIT_REL: &str = "resources/.worklist-direct-edit.json";
+const DIRECT_EDIT_REL: &str = ".bram/.worklist-direct-edit.json";
 #[cfg(test)]
-const WORKLIST_INTENT_REL: &str = "resources/.worklist-intent.json";
+const WORKLIST_INTENT_REL: &str = ".bram/.worklist-intent.json";
 #[cfg(test)]
-const WORKLIST_RESULT_REL: &str = "resources/.worklist-result.json";
+const WORKLIST_RESULT_REL: &str = ".bram/.worklist-result.json";
 
-/// Rewrite a fixed message template's `resources/` mentions to the resolved
-/// folder. Only applied to template text (whose interpolations, if any, are
-/// tool names, item ids or numbers), never to text carrying a user path, so a
-/// project file under some other `resources/` is never renamed in a message;
-/// templates that quote a path use `state_rel` in their format args instead.
-fn sd_text(root: &Path, template: &str) -> String {
-    let sd = state_dir_name(root);
-    if sd == STATE_DIR_LEGACY {
-        template.to_string()
-    } else {
-        template.replace("resources/", &format!("{}/", sd))
-    }
+/// A test fixture's state folder as Bram makes it: `<root>/.bram` with a
+/// `.gitignore` of `*` (the marker `is_bram_state_dir` reads).
+#[cfg(test)]
+pub(crate) fn test_make_state_dir(root: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(root.join(STATE_DIR_NEW))?;
+    std::fs::write(root.join(STATE_DIR_NEW).join(".gitignore"), "*\n")
 }
 
 const MCP_WRITE_TOKENS: &[&str] = &[
@@ -2077,9 +2090,27 @@ fn normalize_repo_locator(remote: &str) -> Option<String> {
     Some(format!("{}/{}", host.to_ascii_lowercase(), path))
 }
 
+/// guard-git-no-window: a `git` command that opens no console window on
+/// Windows. The guard is GUI-subsystem (`bin/bram-guard.rs`), so it has no
+/// console for a console-subsystem child to inherit; without
+/// CREATE_NO_WINDOW every `git` it runs gets a new, visible console. On
+/// 2026-11-09 that popped 3–4 windows per `guard_selftest` case at every
+/// Windows launch (judell/bram#469, Windows recovery acceptance).
+fn guard_git_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub(crate) fn expected_repo_locator(cwd: &Path) -> Option<String> {
     let safe_directory = format!("safe.directory={}", cwd.display());
-    let output = std::process::Command::new("git")
+    let output = guard_git_command("git")
         .args(["-c", &safe_directory, "remote", "get-url", "origin"])
         .current_dir(cwd)
         .output()
@@ -2123,6 +2154,13 @@ pub(crate) struct AgentSignature<'a> {
     // locator is what identity comparisons use.
     pub(crate) project: &'a str,
     pub(crate) locator: &'a str,
+    // "<owner>'s <Agent>", the speaker label the Awaiting You sweep shows.
+    pub(crate) speaker: &'a str,
+    // Expander-only optional bullets (the one-line form carries none).
+    // `commit` is the HEAD short sha with any `+dirty` suffix stripped.
+    pub(crate) commit: Option<&'a str>,
+    pub(crate) item: Option<&'a str>,
+    pub(crate) agent_cli: Option<&'a str>,
 }
 
 pub(crate) fn parse_agent_signature(line: &str) -> Option<AgentSignature<'_>> {
@@ -2135,6 +2173,7 @@ pub(crate) fn parse_agent_signature(line: &str) -> Option<AgentSignature<'_>> {
         return None;
     }
     let (agent, rest) = rest.split_once(" (")?;
+    let speaker = line[..owner.len() + 3 + agent.len()].trim();
     if !matches!(agent, "Claude" | "Codex" | "OpenCode" | "Antigravity") {
         return None;
     }
@@ -2163,30 +2202,175 @@ pub(crate) fn parse_agent_signature(line: &str) -> Option<AgentSignature<'_>> {
         machine,
         project: project.trim(),
         locator: locator.trim(),
+        speaker,
+        commit: None,
+        item: None,
+        agent_cli: None,
     })
 }
 
-fn signature_line_locator(line: &str) -> Option<&str> {
-    parse_agent_signature(line).map(|s| s.locator)
+/// forge-signature-as-expander: the summary of the expander form,
+/// `<owner>'s <Agent> speaking from <locator>`. The fields come from the
+/// block's bullets (`parse_expander_signature`).
+fn parse_agent_summary(summary: &str) -> Option<AgentSignature<'_>> {
+    let summary = summary.trim();
+    if summary.contains('\n') {
+        return None;
+    }
+    let (owner, rest) = summary.split_once("'s ")?;
+    if owner.trim().is_empty() {
+        return None;
+    }
+    let (agent, locator) = rest.split_once(" speaking from ")?;
+    if !matches!(agent, "Claude" | "Codex" | "OpenCode" | "Antigravity") {
+        return None;
+    }
+    let locator = locator.trim();
+    if locator.is_empty() {
+        return None;
+    }
+    let project = locator
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(locator);
+    Some(AgentSignature {
+        version: None,
+        model: "",
+        os: None,
+        machine: None,
+        project,
+        locator,
+        speaker: &summary[..owner.len() + 3 + agent.len()],
+        commit: None,
+        item: None,
+        agent_cli: None,
+    })
 }
 
-/// True iff the first non-empty line carries the full canonical signature and
+/// The expander form starting at `body[at..]` (which begins with `<details`):
+/// summary grammar plus the labeled bullets. Returns the signature and the
+/// end offset (in `body`) of the closing `</details>`.
+fn parse_expander_signature(body: &str, at: usize) -> Option<(AgentSignature<'_>, usize)> {
+    let after = &body[at..];
+    let sum_open = after.find("<summary>")? + "<summary>".len();
+    let sum_close = sum_open + after[sum_open..].find("</summary>")?;
+    let mut sig = parse_agent_summary(&after[sum_open..sum_close])?;
+    let details_close = sum_close + after[sum_close..].find("</details>")?;
+    for raw in after[sum_close + "</summary>".len()..details_close].lines() {
+        let line = raw
+            .trim()
+            .trim_start_matches(|ch| matches!(ch, '-' | '*' | ' '));
+        let Some((label, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match label.trim().to_ascii_lowercase().as_str() {
+            "bram" => {
+                let v = value
+                    .strip_prefix(['v', 'V'])
+                    .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+                    .unwrap_or(value);
+                sig.version = Some(v);
+            }
+            "model" => sig.model = value,
+            "os" => sig.os = Some(value),
+            "machine" => sig.machine = Some(value),
+            "commit" => {
+                let c = value.strip_suffix("+dirty").unwrap_or(value).trim();
+                sig.commit = Some(c).filter(|c| !c.is_empty());
+            }
+            "item" => sig.item = Some(value),
+            "agent cli" => sig.agent_cli = Some(value),
+            _ => {}
+        }
+    }
+    if sig.model.is_empty() {
+        return None;
+    }
+    Some((sig, at + details_close + "</details>".len()))
+}
+
+/// issue-484-details-summary-prs: the most text a details-summary body may
+/// carry above its fold. Willison's opener is a sentence or two of the
+/// human's own judgement; the cap keeps a whole agent-written description
+/// from sitting unsigned above it.
+const DETAILS_SUMMARY_OPENER_MAX: usize = 600;
+
+/// forge-body-fold-enforced: a forge body longer than either limit, measured
+/// after its signature line, must carry at least one `<details>` fold with a
+/// `<summary>`. The rule (environment.md §Forge posts in details-summary
+/// form) was missed on 2026-11-09 when it lived only in prose: the Windows
+/// reply on #488 went up as ~70 expanded lines and was refolded by hand.
+const FORGE_BODY_UNFOLDED_MAX_LINES: usize = 30;
+const FORGE_BODY_UNFOLDED_MAX_CHARS: usize = 2_500;
+
+/// The signature of `body` and its byte span. Forms, in order:
+///
+/// 1. The one-line form as the first non-empty line (span: that line).
+/// 2. The expander form (forge-signature-as-expander): the first `<details>`
+///    whose `<summary>` is `<owner>'s <Agent> speaking from <locator>`, first
+///    in the body or under an opener of at most `DETAILS_SUMMARY_OPENER_MAX`
+///    characters (span: the whole `<details>...</details>` block).
+/// 3. The details-summary form (issue-484): the one-line form as the
+///    `<summary>` of the first `<details>` block, same opener cap (span: the
+///    summary text, so the block still counts as the post's fold).
+///
+/// None when no shape holds. Every consumer reads the signature here, so
+/// there is one grammar.
+pub(crate) fn parse_body_signature(
+    body: &str,
+) -> Option<(AgentSignature<'_>, std::ops::Range<usize>)> {
+    let first = body.split('\n').find(|l| !l.trim().is_empty())?;
+    if let Some(sig) = parse_agent_signature(first) {
+        // `first` is a subslice of `body`, so its offset is exact.
+        let start = first.as_ptr() as usize - body.as_ptr() as usize;
+        return Some((sig, start..start + first.len()));
+    }
+    let mut from = 0usize;
+    let mut nth = 0usize;
+    while let Some(rel) = body[from..].find("<details") {
+        let at = from + rel;
+        if body[..at].trim().chars().count() > DETAILS_SUMMARY_OPENER_MAX {
+            return None;
+        }
+        if let Some((sig, end)) = parse_expander_signature(body, at) {
+            return Some((sig, at..end));
+        }
+        if nth == 0 {
+            let after = &body[at..];
+            let open = after.find("<summary>")? + "<summary>".len();
+            let close = after[open..].find("</summary>")?;
+            let raw = &after[open..open + close];
+            let summary = raw.trim();
+            if !summary.contains('\n') {
+                if let Some(sig) = parse_agent_signature(summary) {
+                    let start = at + open + (raw.len() - raw.trim_start().len());
+                    return Some((sig, start..start + summary.len()));
+                }
+            }
+        }
+        nth += 1;
+        from = at + "<details".len();
+    }
+    None
+}
+
+/// True iff the body is signed (see `parse_body_signature`) and the signature
 /// names this checkout's normalized origin when one is discoverable.
 fn body_is_signed(body: &str, cwd: &Path) -> bool {
     let expected = expected_repo_locator(cwd);
-    for line in body.split('\n') {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some(actual) = signature_line_locator(line) else {
-            return false;
-        };
-        return expected
-            .as_deref()
-            .map(|want| actual.eq_ignore_ascii_case(want))
-            .unwrap_or(true);
-    }
-    false
+    let Some((sig, _)) = parse_body_signature(body) else {
+        return false;
+    };
+    expected
+        .as_deref()
+        .map(|want| sig.locator.eq_ignore_ascii_case(want))
+        .unwrap_or(true)
 }
 
 /// The `crossboundary-unsigned` deny text, shared by the Claude and Codex
@@ -2206,7 +2390,7 @@ fn crossboundary_unsigned_message(cwd: &Path) -> String {
         }
     };
     format!(
-        "This agent-authored forge artifact lacks the full repository-qualified signature.\nOpen the first line with:\n    <owner>'s <Agent> (<thread>, <model>, <os>, <machine>) speaking from the <Project> project (<origin-host>/<path>):\n{expectation}\nSee conventions.md, 'Signing agent-authored forge artifacts' — every artifact, every comment, not just the first in a thread."
+        "This agent-authored forge artifact lacks the full repository-qualified signature.\nSign it with this expander, first in the body or right after a short opener:\n<details>\n<summary><owner>'s <Agent> speaking from <origin-host>/<path></summary>\n\n- Bram: v<version>\n- Model: <model>\n- Subagent: none (or the task name)\n- OS: <os>\n- Machine: <hostname -s>\n</details>\n{expectation}\nThe older one-line form is still accepted.\nSee conventions.md, 'Signing agent-authored forge artifacts' — every artifact, every comment, not just the first in a thread."
     )
 }
 
@@ -2252,16 +2436,38 @@ fn crossboundary_signature_verdict(command: &str, cwd: &Path) -> (&'static str, 
 /// was caught by a person reading the line, which is the only mechanism there
 /// was.
 ///
-/// Compared against `env!("CARGO_PKG_VERSION")` rather than a loopback call to
-/// `/__app-info`: `~/.bram/bram-guard` points at the binary built beside the app
-/// and is re-ensured on a ticker, so the guard's own compiled version IS the
-/// running build's. No port lookup, nothing to fail while the route is busy.
+/// Compared against the version the RUNNING instance recorded in its
+/// `.bram-port.json` sidecar (a plain file read), falling back to
+/// `env!("CARGO_PKG_VERSION")`, this guard's own build, when no instance has
+/// recorded one. Not a loopback call to `/__app-info`: no port lookup, nothing
+/// to fail while the route is busy.
+///
+/// The earlier premise was that `~/.bram/bram-guard` points at the binary built
+/// beside the app, so the guard's own compiled version IS the running build's.
+/// That breaks whenever the binary is rebuilt under a running instance: the
+/// guard link picks up the new build at once while the app, and its
+/// `/__app-info`, keeps the version it launched with. On 2026-11-10 the running
+/// instance reported 0.8.5, the guard was rebuilt to 0.8.6, and the deny for
+/// `Bram 0.8.5` told the agent to read `/__app-info`, which said 0.8.5. The
+/// signature describes the instance, so the instance's version is the one to
+/// compare against.
 ///
 /// The slot stays OPTIONAL — `version: None` is allowed exactly as before. This
 /// catches present-and-wrong, which is strictly narrower than requiring one, and
 /// leaves the soft rollout and older threads alone.
-fn signature_version_verdict(command: &str, cwd: &Path) -> (&'static str, String) {
-    let skip = || ("skip", String::new());
+fn signature_version_verdict(command: &str, cwd: &Path) -> (&'static str, String, ExpectedVersion) {
+    // A skip never reaches a message, so it does no sidecar read: this runs on
+    // every Bash call the guard sees.
+    let skip = || {
+        (
+            "skip",
+            String::new(),
+            ExpectedVersion {
+                version: String::new(),
+                source: "guard build",
+            },
+        )
+    };
     if command.is_empty() {
         return skip();
     }
@@ -2275,37 +2481,170 @@ fn signature_version_verdict(command: &str, cwd: &Path) -> (&'static str, String
         // denied) by the signature check ahead of this one.
         return skip();
     };
-    for line in body.split('\n') {
-        if line.trim().is_empty() {
-            continue;
-        }
-        // An unparsable first line is the unsigned case, denied ahead of this.
-        let Some(sig) = parse_agent_signature(line) else {
-            return skip();
-        };
-        return match sig.version {
-            Some(v) if v != env!("CARGO_PKG_VERSION") => ("mismatch", v.to_string()),
-            _ => ("ok", String::new()),
-        };
+    // An unsigned body is denied ahead of this. The signature may be the
+    // first line, an expander block, or a details-summary `<summary>`.
+    let Some((sig, _)) = parse_body_signature(&body) else {
+        return skip();
+    };
+    let expected = expected_signature_version(cwd);
+    match sig.version {
+        Some(v) if v != expected.version => ("mismatch", v.to_string(), expected),
+        _ => ("ok", String::new(), expected),
     }
-    skip()
+}
+
+/// The version a signature is compared against, and where it came from.
+struct ExpectedVersion {
+    version: String,
+    /// `"running instance"` (from `.bram-port.json`) or `"guard build"`.
+    source: &'static str,
+}
+
+/// The running instance's recorded version, found by walking up from `cwd`
+/// through each level's state-folder candidates for `.bram-port.json`; the
+/// guard's compiled version when none is readable (older host, no instance).
+fn expected_signature_version(cwd: &Path) -> ExpectedVersion {
+    let mut cur = abspath_of(cwd);
+    loop {
+        for dir in state_dir_candidates(&cur) {
+            let Ok(text) = std::fs::read_to_string(dir.join(".bram-port.json")) else {
+                continue;
+            };
+            let version = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("version")?.as_str().map(str::to_string))
+                .filter(|v| !v.is_empty());
+            if let Some(version) = version {
+                return ExpectedVersion {
+                    version,
+                    source: "running instance",
+                };
+            }
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    ExpectedVersion {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        source: "guard build",
+    }
 }
 
 /// The stale-version deny text, shared by the Claude and Codex deny sites so
 /// they cannot drift — the same discipline issue-365 imposed on the unsigned
 /// message.
-fn stale_signature_version_message(signed: &str) -> String {
+fn stale_signature_version_message(signed: &str, expected: &ExpectedVersion) -> String {
+    let basis = if expected.source == "running instance" {
+        format!("the running instance is {}", expected.version)
+    } else {
+        format!(
+            "this guard's build is {} (no running-instance version recorded)",
+            expected.version
+        )
+    };
     format!(
-        "This forge write is signed \"Bram {}\" but the running build is {}.\n\
+        "This forge write is signed \"Bram {}\" but {}.\n\
 A wrong version is worse than an absent one: it looks like provenance and \
 sends triage at the wrong build (judell/bram#343, #362).\n\
-The stale value is almost certainly the `<!-- bram vX.Y.Z -->` marker in the \
-copy of `.claude/bram-conventions.md` that was `@`-imported when this session \
-started, which is older than the build you are running.\n\
+Usually the value came from context, the `<!-- bram vX.Y.Z -->` marker in the \
+`@`-imported `.claude/bram-conventions.md` or memory, rather than from the live \
+instance.\n\
 Re-read `GET /__app-info` on the loopback port for the live version, fix the \
 signature, and retry.",
-        signed,
-        env!("CARGO_PKG_VERSION")
+        signed, basis
+    )
+}
+
+/// True iff `body` contains a `<details>` block with a `<summary>` inside it.
+fn body_has_fold(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let Some(at) = lower.find("<details") else {
+        return false;
+    };
+    lower[at..].contains("<summary")
+}
+
+/// `(non-blank lines, chars)` of `body` with its signature span removed (see
+/// `parse_body_signature`). An unsigned body, which the signature check has
+/// already denied, is measured whole.
+fn forge_body_extent(body: &str) -> (usize, usize) {
+    let rest = body_without_signature(body);
+    let lines = rest.lines().filter(|l| !l.trim().is_empty()).count();
+    (lines, rest.trim().chars().count())
+}
+
+/// `body` with the signature span cut out. For the expander form that removes
+/// the signature's own `<details>` block, so it is not mistaken for the
+/// post's fold.
+pub(crate) fn body_without_signature(body: &str) -> String {
+    match parse_body_signature(body) {
+        Some((_, span)) => format!("{}{}", &body[..span.start], &body[span.end..]),
+        None => body.to_string(),
+    }
+}
+
+/// forge-body-fold-enforced: `("unfolded", lines, chars)` when an inspectable
+/// forge body is over `FORGE_BODY_UNFOLDED_MAX_LINES` non-blank lines or
+/// `FORGE_BODY_UNFOLDED_MAX_CHARS` characters after its signature and has no
+/// `<details>`/`<summary>` fold; `("ok", ..)` or `("skip", ..)` otherwise.
+///
+/// Reads the same body the signature check reads, so it covers exactly the
+/// writes that check inspects, except gists and snippets: those carry file
+/// content (code, logs), where a fold means nothing.
+fn forge_body_fold_verdict(command: &str, cwd: &Path) -> (&'static str, usize, usize) {
+    let skip = ("skip", 0, 0);
+    if command.is_empty() {
+        return skip;
+    }
+    let masked = mask_heredoc_bodies(command); // #363, as the sibling checks do
+    let command = masked.as_str();
+    if !is_forge_write(command) {
+        return skip;
+    }
+    let c = chars(command);
+    if cmd_verb(&c, &["gh"], Some(&["gist"]), &["create", "edit"])
+        || cmd_verb(&c, &["glab"], Some(&["snippet"]), &["create", "update"])
+    {
+        return skip;
+    }
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("gh api") && lower.contains("gists/") {
+        return skip;
+    }
+    let (body, reason) = crossboundary_body(command, cwd);
+    let Some(body) = body else {
+        return skip;
+    };
+    if reason == "positional-body-file" {
+        return skip;
+    }
+    let (lines, chars) = forge_body_extent(&body);
+    let long = lines > FORGE_BODY_UNFOLDED_MAX_LINES || chars > FORGE_BODY_UNFOLDED_MAX_CHARS;
+    if long && !body_has_fold(&body_without_signature(&body)) {
+        ("unfolded", lines, chars)
+    } else {
+        ("ok", lines, chars)
+    }
+}
+
+/// The `long-forge-body-unfolded` deny text, shared by the Claude and Codex
+/// deny sites so they cannot drift.
+fn long_forge_body_unfolded_message(lines: usize, chars: usize) -> String {
+    format!(
+        "This forge post is long and has no fold: {lines} non-blank lines and {chars} \
+characters after the signature (limits: {FORGE_BODY_UNFOLDED_MAX_LINES} lines, \
+{FORGE_BODY_UNFOLDED_MAX_CHARS} characters).\n\
+A long agent-written post keeps what a person reads visible and folds the evidence. \
+Use the outline:\n\
+  - the signature block (the expander)\n\
+  - one bold sentence: **What this post is:** …, with its key numbers\n\
+  - bullets, each leading with a bold claim\n\
+  - a `Data:` line naming the route or command, with the Bram version\n\
+  - one numbered fold per topic: <details><summary><b>1. …</b></summary> … </details>\n\
+See `.claude/bram-reference/environment.md`, §Forge posts in details-summary form. \
+Refold the body file and retry."
     )
 }
 
@@ -2357,11 +2696,20 @@ fn forge_sha_verdict_with_git(command: &str, cwd: &Path, git: &Path) -> (&'stati
         return ("unparsed", reason.into());
     };
     let shas = full_shas(&body);
-    if shas.is_empty() {
+    // The expander's optional `Commit:` bullet must resolve locally too.
+    // It is usually a short sha, so it gets the resolve probe only, not the
+    // pushed-to-a-remote check below.
+    let sig_commit = parse_body_signature(&body).and_then(|(s, _)| s.commit.map(str::to_string));
+    if shas.is_empty() && sig_commit.is_none() {
         return ("ok", "no-full-shas".into());
     }
-    for sha in &shas {
-        let probe = std::process::Command::new(git)
+    if let Some(c) = &sig_commit {
+        if c.len() < 4 || c.len() > 40 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return ("bad", c.clone());
+        }
+    }
+    for sha in shas.iter().chain(sig_commit.iter()) {
+        let probe = guard_git_command(git)
             .arg("cat-file")
             .arg("-e")
             .arg(format!("{}^{{commit}}", sha))
@@ -2378,7 +2726,7 @@ fn forge_sha_verdict_with_git(command: &str, cwd: &Path, git: &Path) -> (&'stati
             }
         }
     }
-    let refs = std::process::Command::new(git)
+    let refs = guard_git_command(git)
         .args([
             "for-each-ref",
             "--format=%(refname)",
@@ -2397,7 +2745,7 @@ fn forge_sha_verdict_with_git(command: &str, cwd: &Path, git: &Path) -> (&'stati
     };
     if has_remote_refs {
         for sha in &shas {
-            let contains = std::process::Command::new(git)
+            let contains = guard_git_command(git)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)",
@@ -2647,8 +2995,8 @@ fn abspath_of(p: &Path) -> PathBuf {
 fn find_project_root(start: &str) -> Option<PathBuf> {
     let mut cur = abspath(start);
     loop {
-        // issue-469: `.bram/` then `resources/` at each level, so a nested
-        // instance's marker is found before its parent's.
+        // issue-469: Bram's `.bram/` at each level, so a nested instance's
+        // marker is found before its parent's.
         if state_dir_candidates(&cur)
             .iter()
             .any(|d| d.join(AUTH_LEAF).exists())
@@ -2912,7 +3260,7 @@ fn worklist_covered_files_filtered(
 }
 
 // --- issue-368-addressed-turn-context (observe-only) -------------------------
-// The host stamps `resources/.turn-context.json` while an ADDRESSED turn
+// The host stamps `.bram/.turn-context.json` while an ADDRESSED turn
 // (approved:/iterate:/drop: payload naming ids) is in flight, and removes it
 // at turn end or for general turns. When a file-mutating call is allowed
 // purely by worklist coverage but the active turn does not address a covering
@@ -3482,22 +3830,17 @@ fn iterate_feedback_text(project_root: &Path, last_msg: &str) -> String {
 
 /// issue-431-opt-out-in-outbound-turn: a turn Bram delivers through an
 /// outbound-turn file reaches the transcript only as its frame,
-/// `Read and follow this Bram turn: @resources/outbound-turns/<id>-turn.json
+/// `Read and follow this Bram turn: @.bram/outbound-turns/<id>-turn.json
 /// …`, so the user's words, "just do it" included, live in the file's `text`.
 /// Since 9b40e82 (2026-10-02, #416) every message with a line break takes
 /// that route; before it, short ones went inline and the phrase was visible.
 /// Same indirection as `iterate_feedback_text`, same name hygiene.
 fn outbound_turn_text(project_root: &Path, last_msg: &str) -> String {
-    // issue-469: the frame names the folder the host wrote the turn into,
-    // so either state folder name is honored as written; nothing else is.
-    let Some((at, mark, folder)) = [STATE_DIR_NEW, STATE_DIR_LEGACY]
-        .iter()
-        .filter_map(|folder| {
-            let mark = format!("@{}/outbound-turns/", folder);
-            last_msg.find(&mark).map(|at| (at, mark, *folder))
-        })
-        .min_by_key(|(at, _, _)| *at)
-    else {
+    // issue-469: the frame names the state folder the host wrote the turn
+    // into, `.bram/`; nothing else is honored.
+    let folder = STATE_DIR_NEW;
+    let mark = format!("@{}/outbound-turns/", folder);
+    let Some(at) = last_msg.find(&mark) else {
         return String::new();
     };
     let name: String = last_msg[at + mark.len()..]
@@ -3734,7 +4077,7 @@ fn bash_branch(payload: &Value) -> ShadowVerdict {
     // guard-checks-the-signature-version: only reachable once the body parsed
     // AND the signature is well-formed, so "signed but stale" is a distinct
     // verdict from unsigned rather than a subset of it.
-    let (ver_verdict, ver_signed) = signature_version_verdict(&command, &cwd);
+    let (ver_verdict, ver_signed, ver_expected) = signature_version_verdict(&command, &cwd);
     if ver_verdict == "mismatch" {
         return deny_msg(
             format!("crossboundary-stale-version:{}", ver_signed),
@@ -3742,7 +4085,19 @@ fn bash_branch(payload: &Value) -> ShadowVerdict {
             "Bash",
             &preview,
             &cwd_s,
-            &stale_signature_version_message(&ver_signed),
+            &stale_signature_version_message(&ver_signed, &ver_expected),
+        );
+    }
+    // forge-body-fold-enforced: a signed, current body that is long must fold.
+    let (fold_verdict, fold_lines, fold_chars) = forge_body_fold_verdict(&command, &cwd);
+    if fold_verdict == "unfolded" {
+        return deny_msg(
+            "long-forge-body-unfolded",
+            "-",
+            "Bash",
+            &preview,
+            &cwd_s,
+            &long_forge_body_unfolded_message(fold_lines, fold_chars),
         );
     }
     let (sha_verdict, sha_detail) = forge_sha_verdict(&command, &cwd);
@@ -3838,7 +4193,7 @@ fn bash_branch(payload: &Value) -> ShadowVerdict {
                     "Bash",
                     &preview,
                     &cwd_s,
-                    &sd_text(&project_root, SUBAGENT_WORKLIST_WRITE_BODY),
+                    &String::from(SUBAGENT_WORKLIST_WRITE_BODY),
                 );
             }
         }
@@ -3872,8 +4227,11 @@ fn bash_branch(payload: &Value) -> ShadowVerdict {
     }
     // `deny_bash_coverage` (python:1284-1323). The root line is unconditional
     // here because this call site always passes a project_root.
-    let mut body = sd_text(&project_root, "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and resources/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.");
+    let mut body = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.".to_string();
     body.push_str(&claude_coverage_root_line(&project_root));
+    if let Some(hint) = foreign_dot_bram_hint(&project_root) {
+        body.push_str(&hint);
+    }
     if push_cmd(&command) {
         body.push_str("\n  - This looks like a push. The user can click Push in the Commits tab; an agent push is allowed only in the 10-minute window after a gate commit (see judell/bram#283).");
     }
@@ -3957,7 +4315,7 @@ fn mcp_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
                 tool_name,
                 &rel,
                 &cwd_s,
-                &sd_text(&project_root, SUBAGENT_WORKLIST_WRITE_BODY),
+                &String::from(SUBAGENT_WORKLIST_WRITE_BODY),
             );
         }
         let (is_covered, _) = coverage_verdict(&covered, &rel);
@@ -4027,7 +4385,7 @@ fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
             tool_name,
             &rel,
             &hook_cwd,
-            &sd_text(&project_root, "Worklist proposals and claim edits (resources/worklist.json, resources/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly -- it can widen its own item's coverage, author new items, or edit claim state with no denial. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287."),
+            &"Worklist proposals and claim edits (.bram/worklist.json, .bram/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly -- it can widen its own item's coverage, author new items, or edit claim state with no denial. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287.".to_string(),
         );
     }
 
@@ -4097,7 +4455,7 @@ fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
             let inline_bad = worklist_items_with_inline_prose(&new);
             if !inline_bad.is_empty() {
                 // `deny_inline_prose` (python:1388-1409)
-                let mut lines = vec![sd_text(&project_root, "Blocked: inline `before` / `after` on proposed worklist item(s) — prose must live in resources/worklist-drafts/<id>.md.")];
+                let mut lines = vec!["Blocked: inline `before` / `after` on proposed worklist item(s) — prose must live in .bram/worklist-drafts/<id>.md.".to_string()];
                 for label in &inline_bad {
                     lines.push(format!(
                         "  - item {label}: remove inline before/after; write prose to {sd}/worklist-drafts/{label}.md instead",
@@ -4173,7 +4531,7 @@ fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
                 .join(", ");
             lines.push(format!("  - Status changes: {}", detail));
         }
-        lines.push(sd_text(&project_root, "  - Example: curl -4 -sS -X POST -d '{\"op\":\"prune\",\"ids\":[\"item-id\"]}' http://127.0.0.1:$(cat resources/.bram-port)/__worklist/mutate"));
+        lines.push("  - Example: curl -4 -sS -X POST -d '{\"op\":\"prune\",\"ids\":[\"item-id\"]}' http://127.0.0.1:$(cat .bram/.bram-port)/__worklist/mutate".to_string());
         return deny_msg(
             "mechanical-worklist-change",
             rel,
@@ -4243,7 +4601,7 @@ fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
 // - **No project-root walk.** `cwd` IS the root (`claude_coverage_root_line`'s
 //   "anchored at cwd"), so there is no `find_project_root`, no `resolve_
 //   session_root`, and no issue-262 cross-root bypass. A cwd with no
-//   `resources/.worklist-authorization.json` allows unconditionally.
+//   `.bram/.worklist-authorization.json` allows unconditionally.
 // - **No transcript, no prose opt-out at PreToolUse.** `has_opt_out` runs on
 //   the UserPromptSubmit surface only, where the Python guard WRITES a
 //   `direct-edit` record; PreToolUse then reads that record through
@@ -4254,7 +4612,7 @@ fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
 //   a reconstructed post-patch file.
 // - **The `.worklist-intent.json` coordination channel** (#130) plus its
 //   pending/stale gate, which has no Claude counterpart.
-// - **`resources/worklist-citations/` is an exemption of its own** here; the
+// - **`.bram/worklist-citations/` is an exemption of its own** here; the
 //   Claude guard folds it into `_LIFECYCLE_PATHS_PREFIXES`.
 // - **No `gh issue <verb>` entry in `_BASH_WRITE_PATTERNS`,** hence no
 //   `forge_issue_only_write` exemption — `gh issue close 5` is simply not a
@@ -4553,9 +4911,9 @@ fn intent_pending_message(tool_label: &str, detail: &IntentDetail) -> String {
         _ => ("None".to_string(), "None".to_string(), 0),
     };
     format!(
-        "{tool} blocked: resources/.worklist-intent.json already holds a pending \
+        "{tool} blocked: .bram/.worklist-intent.json already holds a pending \
 request (route={route}, nonce={nonce}, age={age}s) that has not drained yet. \
-Wait for resources/.worklist-result.json to appear, or retry once the prior \
+Wait for .bram/.worklist-result.json to appear, or retry once the prior \
 request clears.",
         tool = tool_label,
         route = route,
@@ -4633,7 +4991,7 @@ fn removed_block_text(patch: &str) -> String {
 }
 
 /// Codex `_worklist_content_after_apply_patch`: a best-effort interpreter for
-/// `*** Update File: resources/worklist.json` hunks. None means "too unusual to
+/// `*** Update File: .bram/worklist.json` hunks. None means "too unusual to
 /// apply confidently", which routes the caller to the patch-text heuristics.
 fn worklist_content_after_apply_patch(cwd: &Path, patch: &str) -> Option<String> {
     let old_content = current_worklist_text(cwd);
@@ -4824,12 +5182,10 @@ fn worklist_items_violating_draft_only(content: &str) -> Option<DraftViolations>
                 .unwrap_or(false)
         };
         if nonempty("before") {
-            violations
-                .push("inline `before` (move to resources/worklist-drafts/<id>.md)".to_string());
+            violations.push("inline `before` (move to .bram/worklist-drafts/<id>.md)".to_string());
         }
         if nonempty("after") {
-            violations
-                .push("inline `after` (move to resources/worklist-drafts/<id>.md)".to_string());
+            violations.push("inline `after` (move to .bram/worklist-drafts/<id>.md)".to_string());
         }
         if !violations.is_empty() {
             let label = if item_id.trim().is_empty() {
@@ -4876,13 +5232,13 @@ fn patch_adds_violating_draft_only(patch: &str) -> DraftViolations {
     }
     if befores > 0 {
         violations.push(format!(
-            "inline `before` (move to resources/worklist-drafts/<id>.md; saw {})",
+            "inline `before` (move to .bram/worklist-drafts/<id>.md; saw {})",
             befores
         ));
     }
     if afters > 0 {
         violations.push(format!(
-            "inline `after` (move to resources/worklist-drafts/<id>.md; saw {})",
+            "inline `after` (move to .bram/worklist-drafts/<id>.md; saw {})",
             afters
         ));
     }
@@ -4975,7 +5331,7 @@ fn worklist_validation_error(bad: &DraftViolations, tool_name: &str) -> String {
         "{tool} blocked: proposed worklist item(s) violate draft-only rule.\n{detail}\n\
 Required for every proposed item: \"id\" (kebab-case identifier) and \"file\" \
 (or \"files\" array for multi-file items). Prose must live in \
-resources/worklist-drafts/<id>.md (Markdown with `# Before` and `# After` \
+.bram/worklist-drafts/<id>.md (Markdown with `# Before` and `# After` \
 sections); inline \"before\"/\"after\" keys in worklist.json are rejected. \
 Write the draft file first, then add the metadata-only item to worklist.json.",
         tool = tool_name,
@@ -4991,7 +5347,7 @@ fn mechanical_worklist_change_error(
     let mut lines = vec![
         format!(
             "{} blocked: mechanical worklist state changes must go through \
-`POST /__worklist/mutate`, not a direct edit to `resources/worklist.json`.",
+`POST /__worklist/mutate`, not a direct edit to `.bram/worklist.json`.",
             tool_name
         ),
         "Direct worklist edits are for proposing items or refining prose during iterate."
@@ -5018,7 +5374,7 @@ fn mechanical_worklist_change_error(
     lines.push(
         "Example: curl -4 -sS -X POST -d \
 '{\"op\":\"advance\",\"ids\":[\"item-id\"],\"status\":\"applied\"}' \
-http://127.0.0.1:$(cat resources/.bram-port)/__worklist/mutate"
+http://127.0.0.1:$(cat .bram/.bram-port)/__worklist/mutate"
             .to_string(),
     );
     lines.join("\n")
@@ -5046,7 +5402,7 @@ the new content must set version={}.",
         )
     };
     format!(
-        "{} blocked: stale base on resources/worklist.json. {} Re-read the file, \
+        "{} blocked: stale base on .bram/worklist.json. {} Re-read the file, \
 base your edit on the current contents, and include the bumped version field. \
 This guards against concurrent-writer races between your propose / apply_patch \
 and other agents or the /__worklist/mutate route.",
@@ -5267,12 +5623,10 @@ fn codex_apply_patch_branch(
 
     if raw_targets.is_empty() {
         return codex_deny(
-            &sd_text(
-                cwd,
-                "apply_patch blocked: could not parse target file(s) from the patch \
-payload. Propose the change in resources/worklist.json first so the guard can \
-verify coverage.",
-            ),
+            &"apply_patch blocked: could not parse target file(s) from the patch \
+payload. Propose the change in .bram/worklist.json first so the guard can \
+verify coverage."
+                .to_string(),
             "-",
         );
     }
@@ -5287,7 +5641,7 @@ verify coverage.",
                 if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
                     if !bad.is_empty() {
                         return codex_deny(
-                            &sd_text(cwd, &worklist_validation_error(&bad, "apply_patch")),
+                            &String::from(worklist_validation_error(&bad, "apply_patch")),
                             &trace_target,
                         );
                     }
@@ -5299,14 +5653,11 @@ verify coverage.",
                 );
                 if !removed.is_empty() || !status_changed.is_empty() {
                     return codex_deny(
-                        &sd_text(
-                            cwd,
-                            &mechanical_worklist_change_error(
-                                &removed,
-                                &status_changed,
-                                "apply_patch",
-                            ),
-                        ),
+                        &String::from(mechanical_worklist_change_error(
+                            &removed,
+                            &status_changed,
+                            "apply_patch",
+                        )),
                         &trace_target,
                     );
                 }
@@ -5314,15 +5665,12 @@ verify coverage.",
                 let (new_has, new_version) = worklist_version_from_text(&new_content);
                 if old_has && (!new_has || new_version != old_version + 1) {
                     return codex_deny(
-                        &sd_text(
-                            cwd,
-                            &stale_worklist_version_error(
-                                old_version,
-                                new_version,
-                                new_has,
-                                "apply_patch",
-                            ),
-                        ),
+                        &String::from(stale_worklist_version_error(
+                            old_version,
+                            new_version,
+                            new_has,
+                            "apply_patch",
+                        )),
                         &trace_target,
                     );
                 }
@@ -5331,17 +5679,18 @@ verify coverage.",
                 let removed = patch_removes_worklist_items(cwd, &patch_body);
                 if !removed.is_empty() {
                     return codex_deny(
-                        &sd_text(
-                            cwd,
-                            &mechanical_worklist_change_error(&removed, &[], "apply_patch"),
-                        ),
+                        &String::from(mechanical_worklist_change_error(
+                            &removed,
+                            &[],
+                            "apply_patch",
+                        )),
                         &trace_target,
                     );
                 }
                 let bad = patch_adds_violating_draft_only(&patch_body);
                 if !bad.is_empty() {
                     return codex_deny(
-                        &sd_text(cwd, &worklist_validation_error(&bad, "apply_patch")),
+                        &String::from(worklist_validation_error(&bad, "apply_patch")),
                         &trace_target,
                     );
                 }
@@ -5368,7 +5717,7 @@ verify coverage.",
             let (verdict, detail) = intent_write_verdict(cwd);
             if verdict == "deny" {
                 return codex_deny(
-                    &sd_text(cwd, &intent_pending_message("apply_patch", &detail)),
+                    &String::from(intent_pending_message("apply_patch", &detail)),
                     &trace_target,
                 );
             }
@@ -5452,9 +5801,21 @@ Use --body-file - (stdin) or --body-file <path> instead.\nDetected: <match>",
     }
     // Same placement as the Claude site, shared message builder so the two
     // cannot drift.
-    let (ver_verdict, ver_signed) = signature_version_verdict(&command, cwd);
+    let (ver_verdict, ver_signed, ver_expected) = signature_version_verdict(&command, cwd);
     if ver_verdict == "mismatch" {
-        return codex_deny(&stale_signature_version_message(&ver_signed), "-");
+        return codex_deny(
+            &stale_signature_version_message(&ver_signed, &ver_expected),
+            "-",
+        );
+    }
+    // forge-body-fold-enforced: same placement and message as the Claude site.
+    // The traced reason is the stable code, not the message's first line, so
+    // `reason=long-forge-body-unfolded` greps the same on both providers.
+    let (fold_verdict, fold_lines, fold_chars) = forge_body_fold_verdict(&command, cwd);
+    if fold_verdict == "unfolded" {
+        let mut v = deny("long-forge-body-unfolded", "-");
+        v.message = long_forge_body_unfolded_message(fold_lines, fold_chars);
+        return v;
     }
     let (sha_verdict, sha_detail) = forge_sha_verdict(&command, cwd);
     if sha_verdict == "bad" {
@@ -5507,7 +5868,7 @@ and retry. See judell/bram#277.",
     if command.contains(".worklist-intent.json") {
         let (verdict, detail) = intent_write_verdict(cwd);
         if verdict == "deny" {
-            return codex_deny(&sd_text(cwd, &intent_pending_message("Bash", &detail)), "-");
+            return codex_deny(&String::from(intent_pending_message("Bash", &detail)), "-");
         }
         if detail == IntentDetail::StaleOverwrite {
             return codex_allow("intent-stale-overwrite", "-");
@@ -5580,7 +5941,7 @@ shape whose resulting content the guard can inspect.",
             if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
                 if !bad.is_empty() {
                     return codex_deny(
-                        &sd_text(cwd, &worklist_validation_error(&bad, tool_name)),
+                        &String::from(worklist_validation_error(&bad, tool_name)),
                         "-",
                     );
                 }
@@ -5592,10 +5953,11 @@ shape whose resulting content the guard can inspect.",
             );
             if !removed.is_empty() || !status_changed.is_empty() {
                 return codex_deny(
-                    &sd_text(
-                        cwd,
-                        &mechanical_worklist_change_error(&removed, &status_changed, tool_name),
-                    ),
+                    &String::from(mechanical_worklist_change_error(
+                        &removed,
+                        &status_changed,
+                        tool_name,
+                    )),
                     "-",
                 );
             }
@@ -5603,10 +5965,12 @@ shape whose resulting content the guard can inspect.",
             let (new_has, new_version) = worklist_version_from_text(&new_content);
             if old_has && (!new_has || new_version != old_version + 1) {
                 return codex_deny(
-                    &sd_text(
-                        cwd,
-                        &stale_worklist_version_error(old_version, new_version, new_has, tool_name),
-                    ),
+                    &String::from(stale_worklist_version_error(
+                        old_version,
+                        new_version,
+                        new_has,
+                        tool_name,
+                    )),
                     "-",
                 );
             }
@@ -5680,7 +6044,7 @@ mod guard_policy_tests {
         );
         assert_eq!(v, "deny");
         // A grep mentioning the URL is a read — never captured.
-        let (v, _) = session_url_verdict("grep -r claude.ai/code/ resources/", &cwd);
+        let (v, _) = session_url_verdict("grep -r claude.ai/code/ .bram/", &cwd);
         assert_eq!(v, "skip");
         // Clean commit passes.
         let (v, _) = session_url_verdict("git commit -m \"Honest message\"", &cwd);
@@ -5760,7 +6124,7 @@ mod guard_policy_tests {
         // An unreadable worklist would otherwise present as "no items", i.e.
         // no coverage for any path, denying every edit with a wrong reason.
         let dir = std::env::temp_dir().join(format!("bram-enc3-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(dir.join("resources"));
+        let _ = crate::guard_policy::test_make_state_dir(&dir);
         let mut bytes =
             br#"{"items":[{"id":"a","status":"proposed","files":["src/x.rs"]}],"#.to_vec();
         bytes.extend_from_slice(&[0xFF]);
@@ -5776,7 +6140,7 @@ mod guard_policy_tests {
     #[test]
     fn opt_out_in_an_outbound_turn_file_counts() {
         let root = scratch("opt-out-outbound");
-        let turns = root.join("resources").join("outbound-turns");
+        let turns = root.join(".bram").join("outbound-turns");
         std::fs::create_dir_all(&turns).unwrap();
         let write_turn = |id: &str, text: &str| {
             std::fs::write(
@@ -5800,7 +6164,7 @@ mod guard_policy_tests {
             "1791677856169-turn",
             "number the arrows so we see a record of the sequence\n\n7 and 8 should collapse into one step.\n\njust do it.",
         );
-        let frame = "Read and follow this Bram turn: @resources/outbound-turns/1791677856169-turn.json (end of Bram turn)";
+        let frame = "Read and follow this Bram turn: @.bram/outbound-turns/1791677856169-turn.json (end of Bram turn)";
         assert_eq!(
             opt_out_clears(&root, &payload_for(frame)).as_deref(),
             Some(frame)
@@ -5809,14 +6173,14 @@ mod guard_policy_tests {
         write_turn("2-turn", "number the arrows\n\nthanks");
         assert!(opt_out_clears(
             &root,
-            &payload_for("Read and follow this Bram turn: @resources/outbound-turns/2-turn.json (end of Bram turn)")
+            &payload_for("Read and follow this Bram turn: @.bram/outbound-turns/2-turn.json (end of Bram turn)")
         )
         .is_none());
         // A frame that tries to leave the directory is ignored.
         assert_eq!(
             outbound_turn_text(
                 &root,
-                "Read and follow this Bram turn: @resources/outbound-turns/../x-turn.json"
+                "Read and follow this Bram turn: @.bram/outbound-turns/../x-turn.json"
             ),
             ""
         );
@@ -5827,7 +6191,7 @@ mod guard_policy_tests {
     #[test]
     fn would_deny_reason_separates_unstarted_proposals_from_begun_items() {
         let root = scratch("would-deny-reason");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::write(
             root.join(WORKLIST_REL),
             serde_json::json!({ "items": [
@@ -6281,7 +6645,7 @@ mod guard_policy_tests {
     #[test]
     fn direct_edit_grant_survives_gate_click_clobber() {
         let td = scratch("sig352");
-        std::fs::create_dir_all(td.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&td).unwrap();
         let now = now_ms() as i64;
         // The grant, in its sidecar (new-binary shape).
         std::fs::write(
@@ -6604,10 +6968,59 @@ mod guard_policy_tests {
 
         // The deny text names both versions, so the agent does not have to
         // guess which one the guard thinks is right.
-        let msg = stale_signature_version_message("0.6.7");
+        let msg = stale_signature_version_message("0.6.7", &stale.2);
         assert!(msg.contains("0.6.7"), "{msg}");
         assert!(msg.contains(current), "{msg}");
+        assert!(msg.contains("guard's build"), "{msg}");
         assert!(msg.contains("/__app-info"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    // The running instance's version, recorded in `.bram-port.json`, decides
+    // the verdict; the guard's compiled version is only the fallback (the
+    // 2026-11-10 incident: instance 0.8.5, guard rebuilt to 0.8.6).
+    #[test]
+    fn signature_version_prefers_the_running_instance_sidecar() {
+        let td = scratch("sigver-sidecar");
+        let current = env!("CARGO_PKG_VERSION");
+        let recorded = "9.9.9-running";
+        let sig = |v: &str| {
+            format!(
+                "gh issue comment 5 --repo judell/bram --body \"Jon's Claude (Bram {}, main thread, Opus 5, macOS, Tuck) speaking from the Bram project (github.com/judell/bram):\n\nBody.\"",
+                v
+            )
+        };
+
+        // No sidecar: today's behavior, compared against the guard build.
+        let none = signature_version_verdict(&sig(recorded), &td);
+        assert_eq!(none.0, "mismatch");
+        assert_eq!(none.2.source, "guard build");
+        assert_eq!(signature_version_verdict(&sig(current), &td).0, "ok");
+
+        // Sidecar without a usable version: still the guard build.
+        crate::guard_policy::test_make_state_dir(&td).unwrap();
+        let sidecar = td.join(".bram").join(".bram-port.json");
+        std::fs::write(&sidecar, "{\"schema\":1,\"version\":\"\"}").unwrap();
+        assert_eq!(signature_version_verdict(&sig(current), &td).0, "ok");
+
+        // Sidecar with a version that differs from the compiled one.
+        std::fs::write(
+            &sidecar,
+            format!("{{\"schema\":1,\"version\":\"{recorded}\"}}"),
+        )
+        .unwrap();
+        let ok = signature_version_verdict(&sig(recorded), &td);
+        assert_eq!(ok.0, "ok");
+        assert_eq!(ok.2.source, "running instance");
+        let bad = signature_version_verdict(&sig(current), &td);
+        assert_eq!(bad.0, "mismatch");
+        assert_eq!(bad.1, current);
+        let msg = stale_signature_version_message(&bad.1, &bad.2);
+        assert!(
+            msg.contains("the running instance is 9.9.9-running"),
+            "{msg}"
+        );
 
         let _ = std::fs::remove_dir_all(&td);
     }
@@ -6688,6 +7101,118 @@ mod guard_policy_tests {
         }
     }
 
+    // forge-signature-as-expander: the expander form and the one-line form
+    // parse to the same fields; every consumer reads through one parser.
+    const EXPANDER: &str = "<details>\n<summary>Jon's Claude speaking from github.com/judell/bram</summary>\n\n- Bram: v0.8.6\n- Model: Opus 5.5\n- Subagent: none\n- OS: macOS\n- Machine: Tuck\n</details>\n";
+
+    fn git_scratch(name: &str) -> std::path::PathBuf {
+        let td = scratch(name);
+        std::fs::create_dir_all(td.join(".git").join("refs")).unwrap();
+        std::fs::create_dir_all(td.join(".git").join("objects")).unwrap();
+        std::fs::write(td.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            td.join(".git").join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/judell/bram.git\n",
+        )
+        .unwrap();
+        td
+    }
+
+    #[test]
+    fn expander_and_one_line_forms_parse_equal() {
+        let one = "Jon's Claude (Bram 0.8.6, main thread, Opus 5.5, macOS, Tuck) speaking from the Bram project (github.com/judell/bram):";
+        let (a, span_a) = parse_body_signature(one).expect("one-line");
+        let (b, span_b) = parse_body_signature(EXPANDER).expect("expander");
+        assert_eq!(span_a, 0..one.len());
+        assert_eq!(&EXPANDER[span_b.clone()], EXPANDER.trim_end());
+        assert_eq!(a.version, Some("0.8.6"));
+        assert_eq!(b.version, Some("0.8.6"));
+        assert_eq!(a.model, b.model);
+        assert_eq!(a.os, b.os);
+        assert_eq!(a.machine, b.machine);
+        assert_eq!(a.project, "Bram");
+        assert_eq!(b.project, "bram");
+        assert_eq!(a.locator, b.locator);
+        assert_eq!(a.speaker, "Jon's Claude");
+        assert_eq!(b.speaker, "Jon's Claude");
+
+        // No bullet marker, extra whitespace, no v prefix, optional fields.
+        let loose = "<details>\n<summary>  Asish's Codex speaking from gitlab.com/g/s/p </summary>\n\n Bram:   0.8.6 \nModel:gpt-5.2\n</details>";
+        let (c, _) = parse_body_signature(loose).expect("loose");
+        assert_eq!(c.version, Some("0.8.6"));
+        assert_eq!(c.model, "gpt-5.2");
+        assert_eq!(c.machine, None);
+        assert_eq!(c.project, "p");
+        assert_eq!(c.locator, "gitlab.com/g/s/p");
+
+        // Model is required; the agent name is checked.
+        let no_model = EXPANDER.replace("- Model: Opus 5.5\n", "");
+        assert!(parse_body_signature(&no_model).is_none());
+        let bad_agent = EXPANDER.replace("Claude", "Bot");
+        assert!(parse_body_signature(&bad_agent).is_none());
+    }
+
+    #[test]
+    fn expander_signature_locator_and_version_are_checked() {
+        let td = git_scratch("signature-expander");
+        assert!(body_is_signed(&format!("{EXPANDER}\nBody."), &td));
+        let wrong = EXPANDER.replace("github.com/judell/bram", "github.com/xmlui-org/xmlui");
+        assert!(!body_is_signed(&format!("{wrong}\nBody."), &td));
+
+        // Opener + expander (the PR form) is signed; an over-cap opener is not.
+        let opener = "Lets Bram file PRs.\n\n";
+        assert!(body_is_signed(&format!("{opener}{EXPANDER}"), &td));
+        let long = format!(
+            "{}\n\n{EXPANDER}",
+            "word ".repeat(DETAILS_SUMMARY_OPENER_MAX / 4)
+        );
+        assert!(!body_is_signed(&long, &td));
+
+        // Version mismatch against the recorded running instance.
+        let state = td.join(".bram");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join(".gitignore"), "*\n").unwrap();
+        std::fs::write(state.join(".bram-port.json"), r#"{"version":"0.9.0"}"#).unwrap();
+        let p = td.join("c.md");
+        std::fs::write(&p, EXPANDER).unwrap();
+        let cmd = format!("gh issue comment 5 --body-file {}", p.display());
+        let (verdict, signed, _) = signature_version_verdict(&cmd, &td);
+        assert_eq!(verdict, "mismatch");
+        assert_eq!(signed, "0.8.6");
+        std::fs::write(state.join(".bram-port.json"), r#"{"version":"0.8.6"}"#).unwrap();
+        assert_eq!(signature_version_verdict(&cmd, &td).0, "ok");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn expander_block_is_not_the_posts_fold() {
+        let td = git_scratch("signature-expander-fold");
+        let lines: String = (1..=40).map(|n| format!("- finding {n}\n")).collect();
+        let verdict = |name: &str, body: &str| {
+            let p = td.join(name);
+            std::fs::write(&p, body).unwrap();
+            forge_body_fold_verdict(
+                &format!("gh issue comment 5 --body-file {}", p.display()),
+                &td,
+            )
+        };
+        // Only fold is the signature block: still unfolded.
+        let only_sig = format!("{EXPANDER}\n{lines}");
+        assert_eq!(verdict("a.md", &only_sig).0, "unfolded");
+        assert_eq!(verdict("a.md", &only_sig).1, 40);
+        // A second, content fold passes.
+        let folded = format!(
+            "{EXPANDER}\n**What this post is:** x.\n\n<details>\n<summary><b>1. Evidence</b></summary>\n\n{lines}</details>\n"
+        );
+        assert_eq!(verdict("b.md", &folded).0, "ok");
+        // PR form: opener, signature block, then content fold.
+        let pr = format!(
+            "Short opener.\n\n{EXPANDER}\n<details>\n<summary>Details</summary>\n\n{lines}</details>\n"
+        );
+        assert_eq!(verdict("c.md", &pr).0, "ok");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     #[test]
     fn body_is_signed_tolerates_markdown_emphasis() {
         let td = scratch("signature-markdown");
@@ -6704,6 +7229,155 @@ mod guard_policy_tests {
             &td
         ));
         assert!(!body_is_signed("", &td));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    // issue-484-details-summary-prs: a human opener above the fold, the
+    // signature as the first <details> block's <summary>.
+    #[test]
+    fn details_summary_body_is_signed_by_its_summary() {
+        let td = scratch("signature-details-summary");
+        std::fs::create_dir_all(td.join(".git").join("refs")).unwrap();
+        std::fs::create_dir_all(td.join(".git").join("objects")).unwrap();
+        std::fs::write(td.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            td.join(".git").join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/judell/bram.git\n",
+        )
+        .unwrap();
+        let sig = "Jon's Claude (Bram 0.8.5, main thread, Opus 5.5, macOS, Tuck) speaking from the Bram project (github.com/judell/bram):";
+        let wrong = "Jon's Claude (main thread, Opus 5.5) speaking from the Bram project (github.com/xmlui-org/xmlui):";
+        let opener = "Lets Bram file PRs with a human opener and the agent's text folded.\n\n";
+
+        // One line, and split across lines.
+        let one = format!("{opener}<details><summary>{sig}</summary>\n\nThe hook.\n</details>\n");
+        let split =
+            format!("{opener}<details>\n  <summary>{sig}</summary>\n\nThe hook.\n</details>\n");
+        assert!(body_is_signed(&one, &td));
+        assert!(body_is_signed(&split, &td));
+        assert_eq!(
+            parse_body_signature(&split).map(|(s, _)| s.locator),
+            Some("github.com/judell/bram")
+        );
+
+        // A wrong locator in the summary is refused, as on a top line.
+        let wrong_repo = format!("{opener}<details><summary>{wrong}</summary>\n\nx\n</details>");
+        assert!(!body_is_signed(&wrong_repo, &td));
+
+        // A summary that isn't a signature is refused.
+        let model_only =
+            format!("{opener}<details><summary>Claude Opus 5.5</summary>\n\nx\n</details>");
+        assert!(!body_is_signed(&model_only, &td));
+
+        // An opener over the cap is refused.
+        let long = format!(
+            "{}\n\n<details><summary>{sig}</summary>\n\nx\n</details>",
+            "word ".repeat(DETAILS_SUMMARY_OPENER_MAX / 4)
+        );
+        assert!(!body_is_signed(&long, &td));
+
+        // The plain top-line form is unchanged, and wins when present.
+        assert!(body_is_signed(&format!("{sig}\n\nBody."), &td));
+        let both = format!("{wrong}\n\n<details><summary>{sig}</summary>\n</details>");
+        assert!(!body_is_signed(&both, &td));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    // forge-body-fold-enforced: a long forge body with no <details> fold is
+    // refused; a fold, a short body, or the details-summary form passes.
+    #[test]
+    fn long_forge_body_must_fold() {
+        let td = scratch("forge-body-fold");
+        let sig = "Jon's Claude (main thread, Opus 5.5) speaking from the Bram project (github.com/judell/bram):";
+        let lines: String = (1..=40).map(|n| format!("- finding {n}\n")).collect();
+        let write = |name: &str, body: &str| {
+            let p = td.join(name);
+            std::fs::write(&p, body).unwrap();
+            format!("gh issue comment 5 --body-file {}", p.display())
+        };
+        let verdict = |cmd: &str| forge_body_fold_verdict(cmd, &td);
+
+        // Long, unfolded: 40 non-blank lines after the signature.
+        let long = format!("{sig}\n\n{lines}");
+        assert_eq!(
+            verdict(&write("long.md", &long)),
+            ("unfolded", 40, long[sig.len()..].trim().chars().count())
+        );
+
+        // The same body with one fold passes.
+        let folded = format!(
+            "{sig}\n\n**What this post is:** x.\n\n<details>\n<summary><b>1. Evidence</b></summary>\n\n{lines}</details>\n"
+        );
+        assert_eq!(verdict(&write("folded.md", &folded)).0, "ok");
+
+        // Short, unfolded passes; the signature line itself is not counted.
+        let short_lines: String = (1..=FORGE_BODY_UNFOLDED_MAX_LINES)
+            .map(|n| format!("line {n}\n"))
+            .collect();
+        let short = format!("{sig}\n\n{short_lines}");
+        assert_eq!(
+            verdict(&write("short.md", &short)),
+            (
+                "ok",
+                FORGE_BODY_UNFOLDED_MAX_LINES,
+                short[sig.len()..].trim().chars().count()
+            )
+        );
+
+        // Few lines but over the character limit is long too.
+        let wide = format!(
+            "{sig}\n\n{}",
+            "word ".repeat(FORGE_BODY_UNFOLDED_MAX_CHARS / 4)
+        );
+        assert_eq!(verdict(&write("wide.md", &wide)).0, "unfolded");
+
+        // The details-summary PR form: a short opener, the signature as the
+        // <summary>, everything else folded.
+        let pr = format!(
+            "Lets Bram file PRs with a human opener.\n\n<details>\n<summary>{sig}</summary>\n\n{lines}</details>\n"
+        );
+        std::fs::write(td.join("pr.md"), &pr).unwrap();
+        let pr_cmd = format!(
+            "gh pr create --title t --body-file {}",
+            td.join("pr.md").display()
+        );
+        assert_eq!(verdict(&pr_cmd).0, "ok");
+
+        // Not a body-bearing forge write: no check.
+        assert_eq!(verdict("gh issue view 5").0, "skip");
+        assert_eq!(verdict("gh issue close 5").0, "skip");
+        assert_eq!(verdict("gh issue edit 5 --title t").0, "skip");
+        assert_eq!(
+            verdict(&format!("cat {}", td.join("long.md").display())).0,
+            "skip"
+        );
+        // Gists and snippets carry file content, not a post.
+        assert_eq!(
+            verdict(&format!("gh gist create {}", td.join("long.md").display())).0,
+            "skip"
+        );
+
+        // The deny site: the traced reason and the agent-facing body.
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": write("long.md", &long)},
+            "cwd": "/",
+        }));
+        assert_eq!(v.reason, "long-forge-body-unfolded");
+        let body = body_of(&v);
+        assert!(body.contains("40 non-blank lines"), "{body}");
+        assert!(body.contains("limits: 30 lines, 2500 characters"), "{body}");
+        assert!(body.contains("**What this post is:**"), "{body}");
+        assert!(
+            body.contains("§Forge posts in details-summary form"),
+            "{body}"
+        );
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": write("folded.md", &folded)},
+            "cwd": "/",
+        }));
+        assert_ne!(v.reason, "long-forge-body-unfolded");
         let _ = std::fs::remove_dir_all(&td);
     }
 
@@ -6931,7 +7605,7 @@ mod guard_policy_tests {
         assert_eq!(
             subagent_worklist_write_verdict(
                 Path::new("/nonexistent-issue-469"),
-                Some("resources/worklist-drafts/some-item.md"),
+                Some(".bram/worklist-drafts/some-item.md"),
                 "b1iz1vf6f"
             ),
             ("deny", None)
@@ -7024,8 +7698,8 @@ mod guard_policy_tests {
         let base = scratch("crossroot");
         let target_root = base.join("target-project");
         let session_root = base.join("session-project");
-        std::fs::create_dir_all(target_root.join("resources")).unwrap();
-        std::fs::create_dir_all(session_root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&target_root).unwrap();
+        crate::guard_policy::test_make_state_dir(&session_root).unwrap();
 
         // resolve_session_root walks up to the marker, and fails quietly.
         write_auth(&session_root, "direct-edit", &["*"], 0.0);
@@ -7244,12 +7918,12 @@ mod guard_policy_tests {
     #[test]
     fn write_edit_pipeline_covers_worklist_surfaces() {
         let root = scratch("we");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
         std::fs::create_dir_all(root.join("app")).unwrap();
 
         // A lifecycle path is implicitly authorized.
-        let inflight = root.join("resources/.inflight-claim.json");
+        let inflight = root.join(".bram/.inflight-claim.json");
         let v = shadow_worklist_decision(
             "claude-rs",
             &serde_json::json!({
@@ -7402,7 +8076,7 @@ mod guard_policy_tests {
     #[test]
     fn issue_309_claude_worktree_pipeline_maps_only_coverage() {
         let root = scratch("worktree-claude");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
         std::fs::write(
             root.join(WORKLIST_REL),
@@ -7474,7 +8148,7 @@ mod guard_policy_tests {
     #[test]
     fn mcp_pipeline_branches() {
         let root = scratch("mcp");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
 
         let v = shadow_worklist_decision(
@@ -7511,7 +8185,7 @@ mod guard_policy_tests {
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "mcp-no-candidate-paths")
         );
-        let events = std::fs::read_to_string(root.join("resources/bram-traces/hook-events.log"))
+        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
             .unwrap_or_default();
         assert!(
             events.contains("mcp-write-verb-no-candidate-paths")
@@ -7539,11 +8213,11 @@ mod guard_policy_tests {
     fn helpers_match_the_python_predicates() {
         assert!(is_lifecycle_path(
             Path::new("/nonexistent-issue-469"),
-            "resources/.bram-port"
+            ".bram/.bram-port"
         ));
         assert!(is_lifecycle_path(
             Path::new("/nonexistent-issue-469"),
-            "resources/worklist-drafts/x.md"
+            ".bram/worklist-drafts/x.md"
         ));
         assert!(!is_lifecycle_path(Path::new("/nonexistent-issue-469"), ""));
         assert!(!is_lifecycle_path(
@@ -7552,15 +8226,15 @@ mod guard_policy_tests {
         ));
         assert!(is_worklist_draft(
             Path::new("/nonexistent-issue-469"),
-            "resources/worklist-drafts/x.md"
+            ".bram/worklist-drafts/x.md"
         ));
         assert!(!is_worklist_draft(
             Path::new("/nonexistent-issue-469"),
-            "resources/worklist-drafts/sub/x.md"
+            ".bram/worklist-drafts/sub/x.md"
         ));
         assert!(!is_worklist_draft(
             Path::new("/nonexistent-issue-469"),
-            "resources/worklist-drafts/x.json"
+            ".bram/worklist-drafts/x.json"
         ));
         assert!(push_cmd("git push"));
         assert!(push_cmd("git -C /tmp/repo push origin main"));
@@ -7591,7 +8265,7 @@ mod guard_policy_tests {
     #[test]
     fn mcp_zero_candidates_allowed_regardless_of_authorization() {
         let root = scratch("mcp360");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
 
         let payload = serde_json::json!({
@@ -7608,7 +8282,7 @@ mod guard_policy_tests {
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "mcp-no-candidate-paths")
         );
-        let events = std::fs::read_to_string(root.join("resources/bram-traces/hook-events.log"))
+        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
             .unwrap_or_default();
         assert!(
             events.contains("mcp-write-verb-no-candidate-paths")
@@ -7670,7 +8344,7 @@ mod guard_policy_tests {
 
     fn managed_claude(name: &str) -> PathBuf {
         let root = scratch(name);
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
         root
@@ -7693,7 +8367,7 @@ mod guard_policy_tests {
         }));
         assert_eq!(v.decision, "deny");
         let expected = format!(
-            "Blocked: writing to app/x.txt requires either a proposed/applied item in resources/worklist.json covering this path, or an explicit opt-out phrase in your last message.\n  - Propose the change in resources/worklist.json first (item with file=\"app/x.txt\", non-empty before and after, status proposed). Wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.\nresolved_project_root={root} (marker: resources/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that resources/.worklist-authorization.json)",
+            "Blocked: writing to app/x.txt requires either a proposed/applied item in .bram/worklist.json covering this path, or an explicit opt-out phrase in your last message.\n  - Propose the change in .bram/worklist.json first (item with file=\"app/x.txt\", non-empty before and after, status proposed). Wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.\nresolved_project_root={root} (marker: .bram/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that .bram/.worklist-authorization.json)",
             root = root.display()
         );
         assert_eq!(body_of(&v), expected);
@@ -7820,9 +8494,9 @@ mod guard_policy_tests {
         // python:1284-1323 (deny_bash_coverage), reached from :2117. The push
         // bullet (judell/bram#283) rides on _PUSH_CMD_RX only.
         let root = managed_claude("msg-bash-coverage");
-        let base = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and resources/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.";
+        let base = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.";
         let root_line = format!(
-            "\nresolved_project_root={} (marker: resources/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that resources/.worklist-authorization.json)",
+            "\nresolved_project_root={} (marker: .bram/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that .bram/.worklist-authorization.json)",
             root.display()
         );
 
@@ -7876,7 +8550,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "stale-worklist-version");
         assert_eq!(
             body_of(&v),
-            "Blocked: stale base on resources/worklist.json. You set version=1, but on-disk version is 1. Expected version=2.\n  - Re-read resources/worklist.json, base your edit on the current contents, and include the bumped version field on the write. This guards against concurrent-writer races between your propose / Edit and other agents or the /__worklist/mutate route."
+            "Blocked: stale base on .bram/worklist.json. You set version=1, but on-disk version is 1. Expected version=2.\n  - Re-read .bram/worklist.json, base your edit on the current contents, and include the bumped version field on the write. This guards against concurrent-writer races between your propose / Edit and other agents or the /__worklist/mutate route."
         );
 
         let v = claude_decide(serde_json::json!({
@@ -7886,7 +8560,7 @@ mod guard_policy_tests {
         }));
         assert_eq!(
             body_of(&v),
-            "Blocked: stale base on resources/worklist.json. Your write is missing the `version` field. On-disk version is 1; the new content must set version=2.\n  - Re-read resources/worklist.json, base your edit on the current contents, and include the bumped version field on the write. This guards against concurrent-writer races between your propose / Edit and other agents or the /__worklist/mutate route."
+            "Blocked: stale base on .bram/worklist.json. Your write is missing the `version` field. On-disk version is 1; the new content must set version=2.\n  - Re-read .bram/worklist.json, base your edit on the current contents, and include the bumped version field on the write. This guards against concurrent-writer races between your propose / Edit and other agents or the /__worklist/mutate route."
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7909,7 +8583,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "worklist-inline-prose");
         assert_eq!(
             body_of(&v),
-            "Blocked: inline `before` / `after` on proposed worklist item(s) — prose must live in resources/worklist-drafts/<id>.md.\n  - item a: remove inline before/after; write prose to resources/worklist-drafts/a.md instead\n  - item <no-id>: remove inline before/after; write prose to resources/worklist-drafts/<no-id>.md instead\nDraft file format: `# Before` section then `# After` section, both in Markdown. The server merge surfaces the draft prose alongside the metadata in worklist.json."
+            "Blocked: inline `before` / `after` on proposed worklist item(s) — prose must live in .bram/worklist-drafts/<id>.md.\n  - item a: remove inline before/after; write prose to .bram/worklist-drafts/a.md instead\n  - item <no-id>: remove inline before/after; write prose to .bram/worklist-drafts/<no-id>.md instead\nDraft file format: `# Before` section then `# After` section, both in Markdown. The server merge surfaces the draft prose alongside the metadata in worklist.json."
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7936,7 +8610,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "mechanical-worklist-change");
         assert_eq!(
             body_of(&v),
-            "Blocked: mechanical worklist state changes must go through `POST /__worklist/mutate`, not a direct edit to `resources/worklist.json`.\n  - Direct worklist edits are for proposing items or refining their prose during iterate.\n  - Use mutate for `prune` and `advance` after a verified `drop:` / `approved:` turn.\n  - Removed item ids: \"a\" (status=proposed)\n  - Status changes: \"b\" (proposed->applied)\n  - Example: curl -4 -sS -X POST -d '{\"op\":\"prune\",\"ids\":[\"item-id\"]}' http://127.0.0.1:$(cat resources/.bram-port)/__worklist/mutate"
+            "Blocked: mechanical worklist state changes must go through `POST /__worklist/mutate`, not a direct edit to `.bram/worklist.json`.\n  - Direct worklist edits are for proposing items or refining their prose during iterate.\n  - Use mutate for `prune` and `advance` after a verified `drop:` / `approved:` turn.\n  - Removed item ids: \"a\" (status=proposed)\n  - Status changes: \"b\" (proposed->applied)\n  - Example: curl -4 -sS -X POST -d '{\"op\":\"prune\",\"ids\":[\"item-id\"]}' http://127.0.0.1:$(cat .bram/.bram-port)/__worklist/mutate"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8021,7 +8695,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "crossboundary-unsigned");
         assert_eq!(
             body_of(&v),
-            "This agent-authored forge artifact lacks the full repository-qualified signature.\nOpen the first line with:\n    <owner>'s <Agent> (<thread>, <model>, <os>, <machine>) speaking from the <Project> project (<origin-host>/<path>):\nNo origin remote found here; any host/path-shaped locator is accepted.\nSee conventions.md, 'Signing agent-authored forge artifacts' — every artifact, every comment, not just the first in a thread."
+            "This agent-authored forge artifact lacks the full repository-qualified signature.\nSign it with this expander, first in the body or right after a short opener:\n<details>\n<summary><owner>'s <Agent> speaking from <origin-host>/<path></summary>\n\n- Bram: v<version>\n- Model: <model>\n- Subagent: none (or the task name)\n- OS: <os>\n- Machine: <hostname -s>\n</details>\nNo origin remote found here; any host/path-shaped locator is accepted.\nThe older one-line form is still accepted.\nSee conventions.md, 'Signing agent-authored forge artifacts' — every artifact, every comment, not just the first in a thread."
         );
 
         let at = '@';
@@ -8121,13 +8795,13 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "subagent-worklist-write");
         assert_eq!(
             body_of(&v),
-            "Worklist proposals and claim edits (resources/worklist.json, resources/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly -- it can widen its own item's coverage, author new items, or edit claim state with no denial. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287."
+            "Worklist proposals and claim edits (.bram/worklist.json, .bram/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly -- it can widen its own item's coverage, author new items, or edit claim state with no denial. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287."
         );
 
         let v = claude_decide(serde_json::json!({
             "tool_name": "Bash",
             "agent_id": "agent-7",
-            "tool_input": {"command": "echo x > resources/worklist.json"},
+            "tool_input": {"command": "echo x > .bram/worklist.json"},
             "cwd": root.to_string_lossy(),
         }));
         assert_eq!(v.reason, "subagent-worklist-write");
@@ -8149,7 +8823,7 @@ mod guard_policy_tests {
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "mcp-no-candidate-paths")
         );
-        let events = std::fs::read_to_string(root.join("resources/bram-traces/hook-events.log"))
+        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
             .unwrap_or_default();
         assert!(
             events.contains("mcp-write-verb-no-candidate-paths")
@@ -8165,7 +8839,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "mcp-worklist-write");
         assert_eq!(
             body_of(&v),
-            "mcp__fs__write_file blocked: edits to resources/worklist.json must use Write/Edit (so the guard can validate prunes, the version bump, and inline prose) or /__worklist/mutate for mechanical transitions."
+            "mcp__fs__write_file blocked: edits to .bram/worklist.json must use Write/Edit (so the guard can validate prunes, the version bump, and inline prose) or /__worklist/mutate for mechanical transitions."
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8310,6 +8984,45 @@ mod guard_policy_tests {
     }
 
     #[test]
+    fn expander_optional_fields_parse_and_commit_is_checked() {
+        let with = "<details>\n<summary>Jon's Claude speaking from github.com/judell/bram</summary>\n\n- Bram: v0.8.6\n- Model: Opus 5.5\n- Subagent: none\n- OS: macOS\n- Machine: Tuck\n- Commit: COMMIT+dirty\n- Item: forge-signature-as-expander\n- Agent CLI: Claude Code 2.1.322\n</details>\n";
+        let first = with.replace("COMMIT", "0b2ce8f3");
+        let (sig, _) = parse_body_signature(&first).unwrap();
+        assert_eq!(sig.commit, Some("0b2ce8f3"));
+        assert_eq!(sig.item, Some("forge-signature-as-expander"));
+        assert_eq!(sig.agent_cli, Some("Claude Code 2.1.322"));
+        let (plain, _) = parse_body_signature(EXPANDER).unwrap();
+        assert_eq!(
+            (plain.commit, plain.item, plain.agent_cli),
+            (None, None, None)
+        );
+        let (one, _) = parse_body_signature(
+            "Jon's Claude (main thread, Opus 5) speaking from the Bram project (github.com/judell/bram):",
+        )
+        .unwrap();
+        assert_eq!((one.commit, one.item, one.agent_cli), (None, None, None));
+
+        let root = scratch("expander-commit");
+        forge_sha_test_git(&root, &["init", "--initial-branch=main"]);
+        let tree = forge_sha_test_git(&root, &["hash-object", "-w", "-t", "tree", "--stdin"]);
+        let head = forge_sha_test_git(&root, &["commit-tree", &tree, "-m", "base"]);
+        forge_sha_test_git(&root, &["update-ref", "refs/heads/main", &head]);
+        let command = "gh issue comment 5 --body-file comment.md";
+        let verdict = |body: &str| {
+            std::fs::write(root.join("comment.md"), body).unwrap();
+            forge_sha_verdict(command, &root)
+        };
+        // Resolvable (short, with +dirty) is allowed; none is allowed.
+        let good = with.replace("COMMIT", &head[..8]);
+        assert_eq!(verdict(&good).0, "ok");
+        assert_eq!(verdict(EXPANDER).0, "ok");
+        // Unresolvable is denied with the unresolved-sha reason.
+        let bad = with.replace("COMMIT", "deadbeef");
+        assert_eq!(verdict(&bad), ("bad", "deadbeef".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn forge_sha_missing_git_fails_open() {
         let root = scratch("forge-sha-missing-git");
         let command = "gh issue comment 5 --body '0123456789abcdef0123456789abcdef01234567'";
@@ -8418,8 +9131,8 @@ mod codex_guard_policy_tests {
         assert!(
             codex_deny_reason(&stale_worklist_version_error(1, 1, true, "apply_patch"))
                 .starts_with(
-                "apply_patch blocked: stale base on resources/worklist.json. You set version=1,"
-            )
+                    "apply_patch blocked: stale base on .bram/worklist.json. You set version=1,"
+                )
         );
         // coverage_root_line opens with a newline, so it never reaches a reason.
         assert!(coverage_root_line(Path::new("/tmp")).starts_with('\n'));
@@ -8480,7 +9193,7 @@ mod codex_guard_policy_tests {
     #[test]
     fn apply_patch_worklist_reconstruction_and_validators() {
         let root = scratch("patch");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
 
         let old_doc = serde_json::json!({
             "description": "",
@@ -8616,7 +9329,7 @@ mod codex_guard_policy_tests {
     #[test]
     fn user_prompt_opt_out_decides_without_writing_the_record() {
         let root = scratch("prompt");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
 
         let v = shadow_worklist_decision(
@@ -8712,6 +9425,25 @@ mod codex_guard_policy_tests {
     // Byte-identical to the Claude guard's, and reused from the shared core;
     // pinned here so a change to either Python copy shows up on both sides.
 
+    // forge-body-fold-enforced: the Codex deny site traces the stable reason
+    // code, not the message's first line, and shares the Claude message.
+    #[test]
+    fn codex_long_forge_body_unfolded_is_denied() {
+        let td = scratch("codex-forge-body-fold");
+        let sig = "Jon's Codex (main thread, GPT-5.6-sol) speaking from the Bram project (github.com/judell/bram):";
+        let lines: String = (1..=40).map(|n| format!("- finding {n}\n")).collect();
+        let body = format!("{sig}\n\n{lines}");
+        let p = td.join("long.md");
+        std::fs::write(&p, &body).unwrap();
+        let cmd = format!("gh issue comment 5 --body-file {}", p.display());
+        let v = codex_bash_branch(&td, &serde_json::json!({ "command": cmd }), &HashSet::new());
+        assert_eq!(v.decision, "deny");
+        assert_eq!(v.reason, "long-forge-body-unfolded");
+        let chars = body[sig.len()..].trim().chars().count();
+        assert_eq!(v.message, long_forge_body_unfolded_message(40, chars));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     #[test]
     fn codex_crossboundary_signature_gates() {
         let td = scratch("codex-sig");
@@ -8798,7 +9530,7 @@ mod codex_guard_policy_tests {
     #[test]
     fn intent_write_verdict_gate() {
         let root = scratch("intent");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         let intent_path = root.join(WORKLIST_INTENT_REL);
 
         assert_eq!(
@@ -8855,7 +9587,7 @@ mod codex_guard_policy_tests {
         let reason = codex_deny_reason(&intent_pending_message("Bash", &detail));
         assert!(
             reason.starts_with(
-                "Bash blocked: resources/.worklist-intent.json already holds a pending \
+                "Bash blocked: .bram/.worklist-intent.json already holds a pending \
 request (route=None, nonce=None, age=0s)"
             ),
             "reason: {reason}"
@@ -8915,15 +9647,15 @@ request (route=None, nonce=None, age=0s)"
     fn codex_helpers_match_the_python_predicates() {
         assert!(is_worklist_citation(
             Path::new("/nonexistent-issue-469"),
-            "resources/worklist-citations/x.json"
+            ".bram/worklist-citations/x.json"
         ));
         assert!(!is_worklist_citation(
             Path::new("/nonexistent-issue-469"),
-            "resources/worklist-citations/sub/x.json"
+            ".bram/worklist-citations/sub/x.json"
         ));
         assert!(!is_worklist_citation(
             Path::new("/nonexistent-issue-469"),
-            "resources/worklist-citations/x.md"
+            ".bram/worklist-citations/x.md"
         ));
         assert!(is_coordination_file(
             Path::new("/nonexistent-issue-469"),
@@ -8970,7 +9702,7 @@ request (route=None, nonce=None, age=0s)"
     #[test]
     fn codex_fresh_bypass_reads_snake_case_only() {
         let root = scratch("bypass");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         // camelCase issuedAtMs is NOT read by this guard: with no snake_case
         // field the record reads as issued at epoch 0, hence stale.
         std::fs::write(
@@ -9018,7 +9750,7 @@ request (route=None, nonce=None, age=0s)"
 
     fn managed(name: &str) -> PathBuf {
         let root = scratch(name);
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
         root
@@ -9077,7 +9809,7 @@ request (route=None, nonce=None, age=0s)"
         assert!(
             v.reason.starts_with(
                 "Bash blocked: this command writes to the filesystem, and \
-resources/worklist.json has no proposed"
+.bram/worklist.json has no proposed"
             ),
             "reason: {}",
             v.reason
@@ -9109,7 +9841,7 @@ resources/worklist.json has no proposed"
         let v = decide(
             &root,
             "Bash",
-            serde_json::json!({"command": "echo x > resources/worklist-drafts/a.md"}),
+            serde_json::json!({"command": "echo x > .bram/worklist-drafts/a.md"}),
         );
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
@@ -9119,7 +9851,7 @@ resources/worklist.json has no proposed"
         let v = decide(
             &root,
             "Bash",
-            serde_json::json!({"command": "echo '{}' > resources/.worklist-intent.json"}),
+            serde_json::json!({"command": "echo '{}' > .bram/.worklist-intent.json"}),
         );
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
@@ -9130,13 +9862,12 @@ resources/worklist.json has no proposed"
         let v = decide(
             &root,
             "Bash",
-            serde_json::json!({"command": "echo '{}' > resources/.worklist-intent.json"}),
+            serde_json::json!({"command": "echo '{}' > .bram/.worklist-intent.json"}),
         );
         assert_eq!(v.decision, "deny");
         assert!(
-            v.reason.starts_with(
-                "Bash blocked: resources/.worklist-intent.json already holds a pending"
-            ),
+            v.reason
+                .starts_with("Bash blocked: .bram/.worklist-intent.json already holds a pending"),
             "reason: {}",
             v.reason
         );
@@ -9234,8 +9965,8 @@ resources/worklist.json has no proposed"
 
         // Drafts, citations, and the result file are exempt without coverage.
         for (rel, label) in [
-            ("resources/worklist-drafts/i1.md", "draft"),
-            ("resources/worklist-citations/i1.json", "citation"),
+            (".bram/worklist-drafts/i1.md", "draft"),
+            (".bram/worklist-citations/i1.json", "citation"),
             (WORKLIST_RESULT_REL, "result"),
         ] {
             let p = format!(
@@ -9282,7 +10013,7 @@ resources/worklist.json has no proposed"
         assert_eq!(v.decision, "deny");
         assert!(
             v.reason
-                .starts_with("apply_patch blocked: stale base on resources/worklist.json."),
+                .starts_with("apply_patch blocked: stale base on .bram/worklist.json."),
             "reason: {}",
             v.reason
         );
@@ -9427,7 +10158,7 @@ resources/worklist.json has no proposed"
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "mcp-no-candidate-paths")
         );
-        let events = std::fs::read_to_string(root.join("resources/bram-traces/hook-events.log"))
+        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
             .unwrap_or_default();
         assert!(
             events.contains("mcp-write-verb-no-candidate-paths")
@@ -9496,9 +10227,10 @@ resources/worklist.json has no proposed"
     }
 }
 
-// issue-469: the `.bram/` twins. The legacy `resources/` coverage above runs
-// unchanged; these build the same shapes under `.bram/` and check the guard
-// resolves, gates and words them for the folder it found.
+// issue-469: the state folder's own cases. Since issue-469-retire-resources
+// the coverage above builds its fixtures under `.bram/` too; these check what
+// counts as a state folder, and that the pre-0.8.4 `resources/` is an
+// ordinary project folder to the guard.
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
@@ -9511,9 +10243,50 @@ mod state_dir_tests {
         dir
     }
 
+    /// A `.bram/` as Bram makes it: `.gitignore` of `*` (judell/bram#469).
+    fn mark_dot_bram(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), "*\n").unwrap();
+    }
+
+    #[test]
+    fn foreign_dot_bram_is_not_adopted() {
+        let root = scratch("foreign");
+        // Index-style files, no marker: not Bram's, so not a state folder.
+        std::fs::create_dir_all(root.join(".bram")).unwrap();
+        std::fs::write(root.join(".bram/index.json"), "{}").unwrap();
+        assert!(!is_bram_state_dir(&root));
+        assert!(!has_state_dir(&root));
+        assert!(state_dir_candidates(&root).is_empty());
+        // A `.gitignore` that is not exactly `*` is not the marker.
+        std::fs::write(root.join(".bram/.gitignore"), "node_modules\n").unwrap();
+        assert!(!has_state_dir(&root));
+        std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
+        assert!(has_state_dir(&root));
+        assert_eq!(state_dir_candidates(&root), vec![root.join(".bram")]);
+        std::fs::remove_file(root.join(".bram/.gitignore")).unwrap();
+        std::fs::write(root.join(".bram/.migrated-from"), "x 2026-11-11T00:00:00Z").unwrap();
+        assert!(has_state_dir(&root));
+    }
+
+    #[test]
+    fn foreign_dot_bram_hint_names_a_foreign_folder_only() {
+        let root = scratch("foreign-hint");
+        assert!(foreign_dot_bram_hint(&root).is_none());
+        std::fs::create_dir_all(root.join(".bram")).unwrap();
+        assert!(foreign_dot_bram_hint(&root)
+            .unwrap()
+            .contains("isn't Bram's"));
+        mark_dot_bram(&root.join(".bram"));
+        assert!(foreign_dot_bram_hint(&root).is_none());
+    }
+
     fn managed(name: &str, folder: &str) -> PathBuf {
         let root = scratch(name);
         std::fs::create_dir_all(root.join(folder)).unwrap();
+        if folder == ".bram" {
+            mark_dot_bram(&root.join(folder));
+        }
         std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::write(root.join(folder).join(AUTH_LEAF), "{}").unwrap();
         root
@@ -9532,78 +10305,82 @@ mod state_dir_tests {
     }
 
     #[test]
-    fn resolver_prefers_dot_bram_and_skips_the_home_folder() {
+    fn resolver_names_dot_bram_and_skips_the_home_folder() {
         let root = scratch("resolver");
-        assert_eq!(state_dir_name(&root), "resources");
-        assert_eq!(state_rel(&root, WORKLIST_LEAF), "resources/worklist.json");
-        assert_eq!(state_dir_candidates(&root), vec![root.join("resources")]);
-        std::fs::create_dir_all(root.join(".bram")).unwrap();
         assert_eq!(state_dir_name(&root), ".bram");
-        assert_eq!(state_dir(&root), root.join(".bram"));
         assert_eq!(state_rel(&root, WORKLIST_LEAF), ".bram/worklist.json");
         assert_eq!(
             state_path(&root, AUTH_LEAF),
             root.join(".bram/.worklist-authorization.json")
         );
-        assert_eq!(
-            state_dir_candidates(&root),
-            vec![root.join(".bram"), root.join("resources")]
-        );
+        // No `.bram/` yet: nothing to walk to, nothing to write into.
+        assert!(state_dir_candidates(&root).is_empty());
+        assert!(!has_state_dir(&root));
+        // The pre-0.8.4 folder is never a candidate.
+        std::fs::create_dir_all(root.join("resources")).unwrap(); // state-dir: literal ok (the retired name, under test)
+        std::fs::write(root.join("resources").join(AUTH_LEAF), "{}").unwrap(); // state-dir: literal ok (the retired name, under test)
+        assert!(state_dir_candidates(&root).is_empty());
+        mark_dot_bram(&root.join(".bram"));
+        assert_eq!(state_dir(&root), root.join(".bram"));
+        assert_eq!(state_dir_candidates(&root), vec![root.join(".bram")]);
         // `~/.bram` holds the guard binary: never a project's state folder.
-        assert_eq!(state_dir_name_with_home(&root, Some(&root)), "resources");
-        assert_eq!(
-            state_dir_candidates_with_home(&root, Some(&root)),
-            vec![root.join("resources")]
-        );
+        assert!(!has_project_bram_dir(&root, Some(&root)));
+        assert!(state_dir_candidates_with_home(&root, Some(&root)).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn predicates_follow_the_resolved_folder() {
         let root = scratch("predicates");
-        std::fs::create_dir_all(root.join(".bram")).unwrap();
+        mark_dot_bram(&root.join(".bram"));
         assert!(is_lifecycle_path(&root, ".bram/.bram-port"));
         assert!(is_lifecycle_path(&root, ".bram/worklist-drafts/x.md"));
         assert!(is_lifecycle_path(
             &root,
             ".bram/bram-traces/hook-events.log"
         ));
-        assert!(!is_lifecycle_path(&root, "resources/.bram-port"));
+        assert!(!is_lifecycle_path(&root, "resources/.bram-port")); // state-dir: literal ok (the retired name, under test)
         assert!(!is_lifecycle_path(&root, ".bram"));
         assert!(!is_lifecycle_path(&root, ".bramx/.bram-port"));
         assert!(is_worklist_draft(&root, ".bram/worklist-drafts/x.md"));
         assert!(!is_worklist_draft(&root, ".bram/worklist-drafts/sub/x.md"));
-        assert!(!is_worklist_draft(&root, "resources/worklist-drafts/x.md"));
+        assert!(!is_worklist_draft(&root, "resources/worklist-drafts/x.md")); // state-dir: literal ok (the retired name, under test)
         assert!(is_worklist_citation(
             &root,
             ".bram/worklist-citations/x.json"
         ));
         assert!(is_coordination_file(&root, ".bram/.worklist-intent.json"));
         assert!(is_coordination_file(&root, ".bram/.worklist-result.json"));
-        assert!(!is_coordination_file(&root, WORKLIST_INTENT_REL));
+        // The retired name, under test.
+        let old_intent = concat!("resources", "/.worklist-intent.json");
+        assert!(!is_coordination_file(&root, old_intent));
         assert!(is_worklist_rel(&root, ".bram/worklist.json"));
-        assert!(!is_worklist_rel(&root, WORKLIST_REL));
+        assert!(!is_worklist_rel(&root, "resources/worklist.json")); // state-dir: literal ok (the retired name, under test)
         assert_eq!(
             subagent_worklist_write_verdict(&root, Some(".bram/worklist.json"), "a1"),
             ("deny", None)
         );
         assert_eq!(
-            subagent_worklist_write_verdict(&root, Some(WORKLIST_REL), "a1"),
+            subagent_worklist_write_verdict(&root, Some("resources/worklist.json"), "a1"), // state-dir: literal ok (the retired name, under test)
             ("skip", None)
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn project_root_walk_checks_both_names_nearest_first() {
-        let root = managed("root-walk", "resources");
+    fn project_root_walk_finds_the_nearest_dot_bram() {
+        let root = managed("root-walk", ".bram");
         let sub = root.join("sub");
         let x = sub.join("x");
         std::fs::create_dir_all(&x).unwrap();
-        // Only the parent is managed: the child has neither name.
+        // Only the parent is managed.
         assert_eq!(find_project_root(&x.to_string_lossy()), Some(root.clone()));
-        // A nested `.bram/` instance is found before its `resources/` parent.
-        std::fs::create_dir_all(sub.join(".bram")).unwrap();
+        // A pre-0.8.4 marker in the child manages nothing.
+        std::fs::create_dir_all(sub.join("resources")).unwrap(); // state-dir: literal ok (the retired name, under test)
+        std::fs::write(sub.join("resources").join(AUTH_LEAF), "{}").unwrap(); // state-dir: literal ok (the retired name, under test)
+        assert_eq!(find_project_root(&x.to_string_lossy()), Some(root.clone()));
+        // A nested `.bram/` instance is found before its parent.
+        mark_dot_bram(&sub.join(".bram"));
         std::fs::write(sub.join(".bram").join(AUTH_LEAF), "{}").unwrap();
         assert_eq!(find_project_root(&x.to_string_lossy()), Some(sub.clone()));
         let _ = std::fs::remove_dir_all(&root);
@@ -9636,7 +10413,7 @@ mod state_dir_tests {
             "message: {}",
             v.message
         );
-        assert!(!v.message.contains("resources/"), "message: {}", v.message);
+        assert!(!v.message.contains("resources/"), "message: {}", v.message); // state-dir: literal ok (the retired name, under test)
 
         let wl = root.join(".bram/worklist.json");
         std::fs::write(
@@ -9671,7 +10448,7 @@ mod state_dir_tests {
             v.message
         );
 
-        // Drafts sit under the lifecycle prefixes, as under `resources/`.
+        // Drafts sit under the lifecycle prefixes.
         let draft = root.join(".bram/worklist-drafts/i1.md");
         let v = write_payload("claude-rs", &root, &draft, "# Before\n");
         assert_eq!(
@@ -9679,8 +10456,8 @@ mod state_dir_tests {
             ("allow", "bram-lifecycle-channel")
         );
 
-        // With `.bram/` resolved, `resources/` is an ordinary project folder.
-        let legacy = root.join("resources/worklist.json");
+        // `resources/` is an ordinary project folder.
+        let legacy = root.join("resources/worklist.json"); // state-dir: literal ok (the retired name, under test)
         let v = write_payload("claude-rs", &root, &legacy, "{}");
         assert_eq!(v.decision, "deny");
         let _ = std::fs::remove_dir_all(&root);
@@ -9739,12 +10516,12 @@ mod state_dir_tests {
     }
 
     #[test]
-    fn codex_unmanaged_without_either_marker() {
+    fn codex_unmanaged_without_the_marker() {
         let root = scratch("codex-unmanaged");
-        std::fs::create_dir_all(root.join(".bram")).unwrap();
-        // The legacy marker does not manage a root whose state folder is `.bram/`.
-        std::fs::create_dir_all(root.join("resources")).unwrap();
-        std::fs::write(root.join(AUTH_REL), "{}").unwrap();
+        mark_dot_bram(&root.join(".bram"));
+        // The pre-0.8.4 marker manages nothing.
+        std::fs::create_dir_all(root.join("resources")).unwrap(); // state-dir: literal ok (the retired name, under test)
+        std::fs::write(root.join("resources").join(AUTH_LEAF), "{}").unwrap(); // state-dir: literal ok (the retired name, under test)
         let v = shadow_worklist_decision(
             "codex-rs",
             &serde_json::json!({
@@ -9763,7 +10540,7 @@ mod state_dir_tests {
     }
 
     #[test]
-    fn outbound_turn_frame_names_either_folder() {
+    fn outbound_turn_frame_names_the_state_folder() {
         let root = scratch("outbound-dot-bram");
         let turns = root.join(".bram").join("outbound-turns");
         std::fs::create_dir_all(&turns).unwrap();
@@ -9775,9 +10552,15 @@ mod state_dir_tests {
         let frame =
             "Read and follow this Bram turn: @.bram/outbound-turns/7-turn.json (end of Bram turn)";
         assert_eq!(outbound_turn_text(&root, frame), "fix it\n\njust do it.");
-        // A frame naming a folder that isn't a state folder name reads nothing.
+        // A frame naming a folder that isn't the state folder reads nothing,
+        // the pre-0.8.4 one included.
         let other = "Read and follow this Bram turn: @other/outbound-turns/7-turn.json";
         assert_eq!(outbound_turn_text(&root, other), "");
+        let old_turns = root.join("resources").join("outbound-turns"); // state-dir: literal ok (the retired name, under test)
+        std::fs::create_dir_all(&old_turns).unwrap();
+        std::fs::copy(turns.join("7-turn.json"), old_turns.join("7-turn.json")).unwrap();
+        let old = "Read and follow this Bram turn: @resources/outbound-turns/7-turn.json"; // state-dir: literal ok (the retired name, under test)
+        assert_eq!(outbound_turn_text(&root, old), "");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
