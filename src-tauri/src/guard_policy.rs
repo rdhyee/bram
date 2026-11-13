@@ -7869,7 +7869,7 @@ mod guard_policy_tests {
     #[test]
     fn session_summary_exemption_is_narrow() {
         let root = scratch("ss");
-        std::fs::create_dir_all(root.join("resources")).unwrap();
+        test_make_state_dir(&root).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
         std::fs::create_dir_all(root.join("sub")).unwrap();
         let verdict = |rel: &str, extra: serde_json::Value| {
