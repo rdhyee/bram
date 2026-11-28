@@ -294,17 +294,23 @@ dependencies = [
 
 [[package]]
 name = "bram"
-version = "0.6.8"
+version = "0.9.1"
 dependencies = [
  "flate2",
  "include_dir",
  "libc",
  "loomweave-scanner",
  "notify",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
  "portable-pty",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
+ "sha2",
  "similar",
  "sqlformat",
  "tauri",

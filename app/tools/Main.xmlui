@@ -1,4 +1,4 @@
-<App layout="vertical-sticky" var.rightPaneSize="(measuring…)" var.updateBannerDismissedVersion="{window.__bramRestoreUpdateBannerDismissed ? window.__bramRestoreUpdateBannerDismissed() : ''}" var.toplevelBannerDismissed="{false}" var.strayScaffoldBannerDismissed="{false}" var.setupCompleteProvider="{''}" var.lastSeenAgentVerb="{''}" var.transcriptAgentId="{''}" var.sendNoticeDismissed="{window.__bramRestoreSendNoticeDismissed()}" var.dismissedAgentIds="{window.__bramRestoreDismissedAgents()}"
+<App layout="vertical-sticky" scrollWholePage="false" persistTheme="true" noScrollbarGutters="true" var.updateBannerDismissedVersion="{window.__bramRestoreUpdateBannerDismissed ? window.__bramRestoreUpdateBannerDismissed() : ''}" var.toplevelBannerDismissed="{false}" var.strayScaffoldBannerDismissed="{false}" var.codexTrustBannerDismissed="{false}" var.stageManagerBannerDismissed="{false}" var.setupCompleteProvider="{''}" var.setupBannerDismissedAt="{0}" var.lastSeenAgentVerb="{''}" var.transcriptAgentId="{''}" var.worklistOpen="{window.__bramRestoreWorklistPaneOpen()}" var.sendNoticeDismissed="{window.__bramRestoreSendNoticeDismissed()}" var.dismissedAgentIds="{window.__bramRestoreDismissedAgents()}"
   onInit="startBramLatestJsonlPush(() => (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || '')">
   <PushSource
     id="mainAgentStatus"
@@ -17,6 +17,9 @@
     id="transcriptUnseen"
     initial="{window.__bramUnseenValue ? window.__bramUnseenValue() : 0}"
     subscribe="{window.bramSubscribeTranscriptUnseen ? window.bramSubscribeTranscriptUnseen() : null}" />
+  <!-- alerts-pulse-and-startup-check: the Alerts nav link's pulse needs the
+       Needs-you lanes on every tab; the source now lives in AlertsPulse.xmlui
+       beside the dot that reads it (pane-sources-move-to-their-readers). -->
   <!-- PTY-throughput subscription now lives inside ActivitySparkline so its
        per-chunk churn is isolated from the footer composer. -->
 
@@ -24,10 +27,14 @@
     id="enhanceStatusEvt"
     initial="{0}"
     subscribe="{window.bramSubscribeEnhanceStatusTick()}" />
+  <!-- rightPaneSizeEvt lives in RightPaneSizeText.xmlui with its only reader
+       (pane-sources-move-to-their-readers). -->
+  <!-- top-banner-wraps: how far the header has stacked (0 one row, 1 two
+       groups, 2 the left group stacked too). Measured in helpers.js. -->
   <PushSource
-    id="rightPaneSizeEvt"
-    initial="{null}"
-    subscribe="{window.bramSubscribeRightPaneSize()}" />
+    id="headerRows"
+    initial="{0}"
+    subscribe="{window.bramSubscribeHeaderRows()}" />
   <PushSource
     id="whisperNotice"
     initial="{null}"
@@ -39,15 +46,29 @@
   <ChangeListener
     listenTo="{whisperNotice.value &amp;&amp; whisperNotice.value.at}"
     onDidChange="() => window.__bramToastWhisperNotice(whisperNotice.value, toast)" />
+  <!-- agy-session-rename: a group member that couldn't take the group's name. -->
+  <PushSource
+    id="groupNameFailed"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('group-name-failed')}" />
+  <ChangeListener
+    listenTo="{groupNameFailed.value &amp;&amp; groupNameFailed.value.tick}"
+    onDidChange="() => window.__bramToastGroupNameFailed(groupNameFailed.value, toast)" />
+  <!-- voice-setup-dialog: a 🎤 click found whisper-server, the model or
+       ffmpeg missing; open voiceSetupDialog (helpers.js decides whether). -->
+  <PushSource
+    id="voiceSetupNotice"
+    initial="{null}"
+    subscribe="{window.bramSubscribeVoiceSetup()}" />
+  <ChangeListener
+    listenTo="{voiceSetupNotice.value &amp;&amp; voiceSetupNotice.value.at}"
+    onDidChange="() => window.__bramOpenVoiceSetup(voiceSetupNotice.value, voiceSetupDialog)" />
   <ChangeListener
     listenTo="{voiceBusyNotice.value &amp;&amp; voiceBusyNotice.value.at}"
     onDidChange="(c) => { if (c.newValue) { toast('A voice recording is already in progress. Return to that recording to stop it. If you can\'t find it, reload Bram to clear it.'); } }" />
   <ChangeListener
     listenTo="{enhanceStatusEvt.value}"
     onDidChange="() => { window.__bramIframeTrace('refetch-called', {context: 'enhance-status-changed'}); enhanceStatus.refetch(); startBramLatestJsonlPush(() => (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || ''); }" />
-  <ChangeListener
-    listenTo="{rightPaneSizeEvt.value}"
-    onDidChange="() => { const s = rightPaneSizeEvt.value || null; rightPaneSize = s ? (s.width + ' × ' + s.height) : '(measuring…)'; }" />
   <DataSource id="enhanceStatus" url="/__enhance/status" />
   <!-- first-run-lands-on-transcript: in a brand-new repo the repo-startup
        greeting is projected into the Transcript stream, but the default
@@ -55,13 +76,24 @@
        rendered on a tab a first-time user has no reason to visit. One-shot
        redirect: the helper consumes the shot on the first firstRun-true
        evaluation regardless of route (so a later refetch can never yank a
-       user who has since navigated), and the redirect itself fires only
-       from the default landing. Every non-first launch is untouched. The
-       bare-name navigate inside an arrow body is sanctioned engine-action
-       precedent (the '/' redirect at the follow-output listener below). -->
+       user who has since navigated). Every non-first launch is untouched.
+       freestyle-mode-pane (Jon, 2026-11-22): the Transcript is home, so a
+       first wake lands there whatever route the shell restored, not only
+       from the default landing; the chooser and the greeting both live
+       there. The bare-name navigate inside an arrow body is sanctioned
+       engine-action precedent (the '/' redirect at the follow-output
+       listener below). -->
   <ChangeListener
     listenTo="{enhanceStatus.value &amp;&amp; (enhanceStatus.value.firstRun || enhanceStatus.value.startupGreetingVisible)}"
-    onDidChange="() => { if (window.__bramFirstRunLanding(enhanceStatus.value) &amp;&amp; ($pathname === '/' || $pathname === '/worklist2')) navigate('/transcript') }" />
+    onDidChange="() => { if (window.__bramFirstRunLanding(enhanceStatus.value) &amp;&amp; $pathname !== '/transcript') navigate('/transcript') }" />
+  <!-- update-banner-visible-on-transcript: on the Transcript the pinned
+       update banner yields to the Transcript's own pinned heading, so a
+       launch that opens there with an update pending lands on the Worklist
+       instead, once per load (__bramUpdateLandingAway decides; same shape
+       as the first-run landing above). -->
+  <ChangeListener
+    listenTo="{appInfo.value ? (appInfo.value.has_update + '|' + appInfo.value.latest) : ''}"
+    onDidChange="() => { if (window.__bramUpdateLandingAway(appInfo.value, updateBannerDismissedVersion, $pathname)) navigate('/worklist2') }" />
   <DataSource id="rpInfo" url="/__right-pane-info" />
   <!-- issue-221-skill-launcher: project skills from .claude/skills/*/SKILL.md.
        Refetched on open and when enhance-status-changed fires. -->
@@ -77,21 +109,10 @@
        silently split them into two cache entries that drifted apart, which was
        the whole of #265. Refresh via refetch(), which invalidates the shared
        entry for all consumers. -->
-  <DataSource id="headerInflightClaim" url="/__inflight" />
-  <PushSource
-    id="headerInflightEvt"
-    initial="{null}"
-    subscribe="{window.bramSubscribeTauriEvent('inflight-claim-changed')}" />
-  <ChangeListener
-    listenTo="{headerInflightEvt.value}"
-    onDidChange="() => { headerInflightClaim.refetch(); window.__bramIframeTrace('refetch-called', {context: 'header-inflight-claim-changed'}); }" />
-  <!-- Backup driver: the dedicated inflight-claim-changed subscription dedups
-       against Workspace's, so also refetch whenever the agent status changes
-       (App-scope push that's already proven). An in-flight action always makes
-       the agent work, so this reliably picks the claim up and drops it. -->
-  <ChangeListener
-    listenTo="{mainAgentStatus.value &amp;&amp; mainAgentStatus.value.state}"
-    onDidChange="() => { headerInflightClaim.refetch(); window.__bramIframeTrace('header-inflight-refetch', {state: (mainAgentStatus.value &amp;&amp; mainAgentStatus.value.state) || ''}); }" />
+  <!-- The inflight-claim source and both its refetch drivers now live in
+       FooterContextLine.xmlui with their only reader
+       (pane-sources-move-to-their-readers); same url, so the cache sharing
+       described above still holds. -->
   <DataSource id="appInfo" url="/__app-info" />
   <!-- clickable-update-from-banner: self-update progress for the banner.
        Pushed, never polled: the host emits self-update-changed on every
@@ -108,6 +129,13 @@
        (Tool Descriptions / batch actions); tick bumps re-pick on dismiss
        or next. One-shot fetch, no polling. -->
   <DataSource id="footerTipSettings" url="/__settings" />
+  <!-- issue-389: pushed settings so the header's "managed externally" label
+       follows a Settings change live (same PushSource pattern as
+       Settings.xmlui's settingsChangedEvt). -->
+  <PushSource
+    id="headerSettingsEvt"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('settings-changed')}" />
   <variable name="footerTipTick" value="{0}" />
   <LocalLinkPreview />
   <!-- Live session meta for the footer echo (mirrors Transcript's source):
@@ -124,32 +152,32 @@
   <ChangeListener
     listenTo="{footerSessionsChangedEvt.value &amp;&amp; footerSessionsChangedEvt.value.tick}"
     onDidChange="() => { footerSessions.refetch(); footerAgents.refetch(); }" />
-  <!-- footer-indexing-status: search-indexer state for the first-row
-       indicator. Pushed via search-index-changed (no polling); refetch on
-       its tick. -->
-  <DataSource id="footerIndexStatus" url="/__search-index-status" />
-  <PushSource
-    id="footerIndexChangedEvt"
-    initial="{null}"
-    subscribe="{window.bramSubscribeTauriEvent('search-index-changed')}" />
-  <ChangeListener
-    listenTo="{footerIndexChangedEvt.value &amp;&amp; footerIndexChangedEvt.value.tick}"
-    onDidChange="() => footerIndexStatus.refetch()" />
+  <!-- footer-indexing-status: the search-indexer source lives in
+       FooterIndexLabel.xmlui with the indicator that reads it
+       (pane-sources-move-to-their-readers). -->
   <!-- Subagent roster for the footer chips strip, and main-model metadata
-       for the footer session line. Refreshed by both session and subagent
-       signals: subagent JSONL appends are swallowed by the watcher's
-       session-JSONL branch and never reach sessions-list-changed, which
-       left chips stale until the main conversation next moved. -->
+       for the footer session line. subagent-state-spine: the host holds
+       the roster and emits subagent-state-changed only when a row's
+       visible state moved, whatever moved it (a subagent write, a parent
+       notice, a hook, or the clock), so this is the one subagent signal
+       the footer needs. sessions-list-changed (above) still refetches it
+       for the session line's model metadata. -->
   <DataSource
     id="footerAgents"
     url="/__agents"
     onError="() => null" />
-  <PushSource
-    id="subagentsChangedEvt"
-    initial="{null}"
-    subscribe="{window.bramSubscribeTauriEvent('subagents-changed')}" />
+  <variable name="sessionRoster" value="{window.__bramRosterForSession(footerAgents.value, footerSessions.value, enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider)}" />
+  <!-- The selected stream returns to Main when the session changes or its
+       agent leaves the visible roster. -->
   <ChangeListener
-    listenTo="{subagentsChangedEvt.value &amp;&amp; subagentsChangedEvt.value.tick}"
+    listenTo="{window.__bramLiveTranscriptAgent(transcriptAgentId, sessionRoster, dismissedAgentIds)}"
+    onDidChange="transcriptAgentId = window.__bramLiveTranscriptAgent(transcriptAgentId, sessionRoster, dismissedAgentIds)" />
+  <PushSource
+    id="subagentStateChangedEvt"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('subagent-state-changed')}" />
+  <ChangeListener
+    listenTo="{subagentStateChangedEvt.value &amp;&amp; subagentStateChangedEvt.value.tick}"
     onDidChange="() => footerAgents.refetch()" />
   <!-- Pending permission menu for the footer mount — the single canonical
        menu surface: same place on every tab, always visible. Replaces the
@@ -175,23 +203,10 @@
        prompt (no open turn + PTY byte-silence + prompt-shaped tail),
        joined client-side with terminal-pane visibility — only the parent
        shell knows that half. Sibling to the suspicious-silence PushSource
-       in FooterAgentStatus.xmlui, but declared here (not per-component)
-       because the banner itself renders in this footer, beside the
-       send-ledger notice below. The source is push-only; it adds no
-       polling or independent refresh loop. -->
-  <PushSource
-    id="terminalAttentionEvt"
-    initial="{null}"
-    subscribe="{window.bramSubscribeTerminalAttention()}" />
-  <!-- compaction-in-progress-banner: host-detected active compaction (a
-       text-PRESENCE match on the live PTY tail — NOT the byte-silence
-       terminal_attention path above), joined client-side with
-       terminal-pane visibility and an episode-keyed dismiss — see
-       bramSubscribeCompaction, helpers.js. -->
-  <PushSource
-    id="compactionEvt"
-    initial="{null}"
-    subscribe="{window.bramSubscribeCompaction()}" />
+       in FooterAgentStatus.xmlui; its source now lives in
+       TerminalAttentionBanner.xmlui with the banner
+       (pane-sources-move-to-their-readers). The compaction banner's source
+       likewise lives in CompactionBanner.xmlui. -->
   <!-- toast-issue-closed-on-push: toast when the user's Push auto-closes a
        queued issue. Host emits issues-closed-on-push after the close flush. -->
   <PushSource
@@ -208,17 +223,38 @@
        polling, ~once per turn. -->
   <ChangeListener
     listenTo="{mainAgentStatus.value &amp;&amp; mainAgentStatus.value.state}"
-    onDidChange="() => { footerSessions.refetch(); footerAgents.refetch(); }" />
-  <APICall
-    id="restartServer"
-    url="/__restart-server"
-    method="get"
-    onSuccess="rpInfo.refetch()" />
-  <APICall
-    id="runEnhanceSetup"
-    url="/__enhance/run"
-    method="get"
-    onError="setupCompleteProvider = ''; enhanceStatus.refetch()" />
+    onDidChange="() => footerSessions.refetch()" />
+  <!-- pane-buttons-acknowledge-clicks: these were APICalls, whose onSuccess
+       and post-success invalidation reached the pane ~30 s after the host
+       answered. Now window.__bramPaneAction (a plain fetch) publishes busy /
+       done on a pane-local PushSource; the ChangeListener runs what onSuccess /
+       onError ran, and the button reads busy at once. -->
+  <PushSource
+    id="restartServerAct"
+    initial="{null}"
+    subscribe="{window.__bramSubscribePaneAction('restartServer')}" />
+  <ChangeListener
+    listenTo="{restartServerAct.value &amp;&amp; restartServerAct.value.tick}"
+    onDidChange="() => { if (restartServerAct.value &amp;&amp; !restartServerAct.value.busy) rpInfo.refetch(); }" />
+  <PushSource
+    id="runEnhanceSetupAct"
+    initial="{null}"
+    subscribe="{window.__bramSubscribePaneAction('runEnhanceSetup')}" />
+  <ChangeListener
+    listenTo="{runEnhanceSetupAct.value &amp;&amp; runEnhanceSetupAct.value.tick}"
+    onDidChange="() => { if (runEnhanceSetupAct.value &amp;&amp; !runEnhanceSetupAct.value.busy) { if (!runEnhanceSetupAct.value.ok) setupCompleteProvider = ''; enhanceStatus.refetch(); } }" />
+  <!-- freestyle-mode-pane: a /__mode answer carries the setup run as `ran`
+       (null for freestyle); raise the Setup-complete banner for it. -->
+  <ChangeListener
+    listenTo="{runEnhanceSetupAct.value &amp;&amp; runEnhanceSetupAct.value.tick}"
+    onDidChange="() => { if (window.__bramModeRanOk(runEnhanceSetupAct.value) &amp;&amp; !setupCompleteProvider) setupCompleteProvider = (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || 'setup'; }" />
+  <!-- freestyle-mode-pane: a mode choice lands on the Transcript, where the
+       next step shows (the freestyle note, the First commit offer); staying
+       on the Worklist tab after choosing Freestyle told the user only how
+       to switch back (Jon, 2026-11-22). -->
+  <ChangeListener
+    listenTo="{runEnhanceSetupAct.value &amp;&amp; runEnhanceSetupAct.value.tick}"
+    onDidChange="() => { if (window.__bramModeChoiceLanded(runEnhanceSetupAct.value) &amp;&amp; $pathname !== '/transcript') navigate('/transcript'); }" />
   <ChangeListener
     listenTo="{enhanceStatus.value &amp;&amp; enhanceStatus.value.providerNeedsSetup}"
     onDidChange="(c) => { if (c.newValue) { if ($pathname !== '/') navigate('/'); window.scrollAllToTop(); } }" />
@@ -256,22 +292,17 @@
     }" />
 
   <ModalDialog id="setupInfoDialog" title="About agent coordination">
-    <VStack gap="$space-3">
-      <Text>
-        Bram configures this repo so AI agents share a worklist-driven coordination flow. Setup and refresh both install a small, idempotent set of files; rerunning is safe.
-      </Text>
-      <VStack gap="$space-1">
-        <Text fontWeight="bold">What setup and refresh do</Text>
-        <Text>• Writes the shared `resources/.worklist-authorization.json` record that every adapter consumes.</Text>
-        <Text>• Refreshes the conventions sidecar so Claude and Codex use the current Bram workflow after upgrades.</Text>
-        <Text>• Installs the Claude adapter: a `CLAUDE.md` @-import of the conventions sidecar plus worklist-guard and permission-menu hooks.</Text>
-        <Text>• Installs the Codex adapter: an `AGENTS.md` block, top-level `developer_instructions`, and worklist-guard plus permission-menu hooks in `~/.codex/config.toml` / `~/.bram`.</Text>
-      </VStack>
-      <VStack gap="$space-1">
-        <Text fontWeight="bold">After setup runs</Text>
-        <Text>Later launches of any supported agent in this repo will not prompt again unless the setup artifacts are removed. Additional agent adapters can plug into the same flow in the future.</Text>
-      </VStack>
-    </VStack>
+    <Markdown
+      interpolateBindings="false"
+      allowHtml="false"
+      content="{window.__bramSetupInfoMarkdown()}" />
+  </ModalDialog>
+
+  <ModalDialog
+    id="voiceSetupDialog"
+    title="Set up voice input"
+    onClose="window.__bramVoiceSetupClosed()">
+    <VoiceSetupDialog notice="{$param}" />
   </ModalDialog>
 
   <!-- issue-221-skill-launcher: pick a project skill, add an optional argument,
@@ -332,20 +363,29 @@
 
   <ModalDialog id="urlInfoDialog" title="Target app info">
     <VStack gap="$space-3">
-      <VStack gap="$space-1" var.browserUrl="{rpInfo.value ? (rpInfo.value.spawned ? ('http://localhost:' + rpInfo.value.spawned.port + rpInfo.value.spawned.path) : rpInfo.value.default_right_pane) : ''}">
+      <!-- issue-414: the host works out the browser-safe URL
+           (/__right-pane-info browserUrl, the d5a4970 rule); it used to be
+           computed inline here. Copy puts it on the clipboard for pasting
+           or sharing. -->
+      <VStack gap="$space-1">
         <Text fontWeight="bold">URL</Text>
-        <Text fontFamily="$fontFamily-monospace" fontSize="$fontSize-sm">{browserUrl}</Text>
-        <HStack gap="$space-2">
+        <Text fontFamily="$fontFamily-monospace" fontSize="$fontSize-sm">{(rpInfo.value &amp;&amp; rpInfo.value.browserUrl) || 'This project has no target app.'}</Text>
+        <HStack gap="$space-2" when="{rpInfo.value &amp;&amp; rpInfo.value.hasTargetApp}">
           <Button
             label="Open in browser"
             size="sm"
-            onClick="browserUrl &amp;&amp; openExternal(browserUrl)" />
+            onClick="openExternal(rpInfo.value.browserUrl)" />
+          <Button
+            label="Copy"
+            size="sm"
+            variant="outlined"
+            onClick="window.__bramCopyText(rpInfo.value.browserUrl, toast)" />
         </HStack>
       </VStack>
 
       <VStack gap="$space-1" marginTop="$space-2">
         <Text fontWeight="bold">Screen size</Text>
-        <Text fontFamily="$fontFamily-monospace" value="{rightPaneSize}" />
+        <RightPaneSizeText />
       </VStack>
 
       <VStack when="{appInfo.value}" gap="$space-1" marginTop="$space-2">
@@ -393,9 +433,10 @@
         </HStack>
         <HStack gap="$space-2" marginTop="$space-1">
           <Button
-            label="Restart project server"
+            label="{restartServerAct.value &amp;&amp; restartServerAct.value.busy ? 'Restarting…' : 'Restart project server'}"
+            enabled="{!(restartServerAct.value &amp;&amp; restartServerAct.value.busy)}"
             size="sm"
-            onClick="restartServer.execute()" />
+            onClick="window.__bramPaneAction('restartServer', '/__restart-server')" />
         </HStack>
       </VStack>
 
@@ -516,7 +557,32 @@
        both edges. -->
   <AppHeader backgroundColor="{window.__bramProjectBandTint(appInfo.value)}">
     <Theme fontSize-Button="$fontSize-md">
-      <HStack gap="$space-0_5" verticalAlignment="center" width="100%">
+      <!-- top-banner-wraps: on a narrow pane the header stacks rather than
+           running off the right edge, so every control stays reachable.
+           Not HStack wrapContent: that renders a FlowLayout, which puts each
+           child in a flow item, so marginLeft="auto" does nothing and the
+           controls lose their alignment. Two fit-content groups instead;
+           __bramWatchHeaderRows (helpers.js) compares their widths with the
+           row's and drives `orientation` through headerRows. It also grows
+           height-AppHeader, which is fixed and which the pinned
+           StickySections read. One row leaves the theme value alone.
+           https://www.xmlui.org/docs/reference/components/Stack
+           https://www.xmlui.org/docs/howto/know-when-to-use-fit-content
+           https://www.xmlui.org/docs/howto/run-a-one-time-action-on-page-load -->
+      <Stack
+        automationId="app-header-row"
+        orientation="{headerRows.value > 0 ? 'vertical' : 'horizontal'}"
+        gap="$space-0_5"
+        verticalAlignment="center"
+        width="100%"
+        onMount="window.__bramWatchHeaderRows()">
+        <Stack
+          automationId="app-header-left"
+          orientation="{headerRows.value > 1 ? 'vertical' : 'horizontal'}"
+          gap="$space-0_5"
+          verticalAlignment="center"
+          width="fit-content"
+          canShrink="false">
         <!-- Badge takes a dynamic background only via colorMap:
              https://docs.xmlui.org/components/Badge -->
         <Theme textTransform-Badge="none">
@@ -528,21 +594,92 @@
             colorMap="{window.__bramProjectColorMap(appInfo.value)}"
             tooltip="{window.__bramProjectTooltip(appInfo.value)}" />
         </Theme>
-        <RadioGroup
+        <!-- issue-389: under "Do not start an agent" the switcher could only
+             ever produce a refusal, so it is replaced by a label saying why
+             (a vanished control reads as a bug — cf. judell/bram#380). -->
+        <Text
+          when="{window.__bramStartupPolicyIsNone(headerSettingsEvt.value, footerTipSettings.value)}"
+          variant="secondary"
+          value="Agent managed externally"
+          tooltip="Settings → On Bram launch is set to “Do not start an agent”, so Bram won’t start, switch, or type into the terminal’s agent." />
+        <!-- issue-466-pause-install-uninstall (v1): a light, always-visible
+             sign that Claude's Worklist enforcement is paused, linking to the
+             switch: the standard pause glyph (icon.circle-pause, as on stopped
+             Worklist rows), just before the provider selector. Same pushed-settings source as the label above.
+             https://www.xmlui.org/docs/reference/components/Link -->
+        <Link
+          when="{window.__bramEnforcementPausedFrom(headerSettingsEvt.value, footerTipSettings.value)}"
+          to="/settings?highlight=worklistEnforcement"
+          noIndicator="{true}"
+          tooltip="Worklist enforcement is paused for Claude in this repo. Click to open the setting.">
+          <Icon name="circle-pause" size="md" />
+        </Link>
+        <!-- top-banner-wraps: back to a dropdown (Jon, 2026-11-01). Four radio
+             options were what pushed this row off the edge. Select has the
+             same setValue / value API, so the helpers are unchanged.
+             https://www.xmlui.org/docs/reference/components/Select -->
+        <Select
           id="agentSwitcherSelect"
-          when="{(mainAgentStatus.value &amp;&amp; mainAgentStatus.value.provider) || (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider)}"
-          orientation="horizontal"
-          initialValue="{(mainAgentStatus.value &amp;&amp; mainAgentStatus.value.provider) || (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider)}"
+          when="{window.__bramShowAgentSwitcher(headerSettingsEvt.value, footerTipSettings.value)}"
+          width="9rem"
+          initialValue="{window.__bramShownProvider(headerSettingsEvt.value, footerTipSettings.value, mainAgentStatus.value, enhanceStatus.value)}"
           enabled="{!agentSwitcherBusy.value}"
           tooltip="{agentSwitcherBusy.value ? 'Agent switch in progress' : 'Switch terminal agent'}"
-          onDidChange="(next) => window.__bramHandleAgentSwitcherChange(next, (mainAgentStatus.value &amp;&amp; mainAgentStatus.value.provider) || (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || '', agentSwitcherSelect, toast)">
+          onDidChange="(next) => window.__bramHandleAgentSwitcherChange(next, window.__bramShownProvider(headerSettingsEvt.value, footerTipSettings.value, mainAgentStatus.value, enhanceStatus.value), agentSwitcherSelect, toast)">
           <Option value="claude" label="Claude" />
           <Option value="codex" label="Codex" />
-        </RadioGroup>
+          <Option value="opencode" label="OpenCode" />
+          <Option value="antigravity" label="Antigravity" />
+        </Select>
+        <!-- agent-switcher-shows-stale-provider: `initialValue` only seeds the
+             mount, and the seed above falls back to enhanceStatus before
+             mainAgentStatus reports the live provider — so the pane can mount
+             showing a provider the terminal is no longer running. Correct it
+             when the truth arrives. A sibling of the RadioGroup so the id
+             resolves in the same scope; ChangeListener does not fire on mount
+             (https://www.xmlui.org/docs/howto/debounce-with-changelistener),
+             which is what we want: the mount seed already ran. -->
+        <ChangeListener
+          listenTo="{window.__bramShownProvider(headerSettingsEvt.value, footerTipSettings.value, mainAgentStatus.value, enhanceStatus.value) + '|' + (agentSwitcherBusy.value ? 'busy' : 'idle')}"
+          onDidChange="() => window.__bramSyncAgentSwitcher(agentSwitcherSelect, window.__bramShownProvider(headerSettingsEvt.value, footerTipSettings.value, mainAgentStatus.value, enhanceStatus.value), agentSwitcherBusy.value)" />
         <!-- switch-to-transcript-on-action: the "Starting <item>…" claim
              message moved to the footer status line (Jon: it belongs there,
              not in the app header) — see the footer HStack below. -->
-        <SpaceFiller />
+        </Stack>
+        <!-- dark-mode-tone-switch: XMLUI's own tone switch, beside the other
+             pane-level display controls. Tone rescales every $color-* scale,
+             so the pane needs no dark palette of its own; `persistTheme` on
+             App (the value at the top of this file) remembers the choice
+             across pane reloads and relaunches.
+             https://www.xmlui.org/docs/reference/components/ToneSwitch
+             tone-switch-smaller: ToneSwitch has no size prop, but its track,
+             thumb and padding all scale from --xmlui-fontSize (vendored CSS),
+             so a scoped fontSize shrinks it in proportion.
+             https://www.xmlui.org/docs/howto/override-a-components-theme-vars -->
+        <!-- header-toolbar-even-spacing (Jon, 2026-10-28: "poor spacing"):
+             one row with one gap. Ghost buttons carried their own
+             paddingHorizontal-Button-sm ($space-4) while the switch and the
+             Inspector had none, so the gaps depended on which two controls
+             were neighbours. Inside this row the padding hugs each label and
+             the gap does the spacing.
+             https://www.xmlui.org/docs/reference/components/Stack#gap
+             https://www.xmlui.org/docs/howto/override-a-components-theme-vars -->
+        <Theme paddingHorizontal-Button-sm="$space-1">
+        <HStack automationId="app-header-right" gap="$space-3" verticalAlignment="center" width="fit-content" canShrink="false" marginLeft="auto">
+        <Theme fontSize="$fontSize-sm">
+          <ToneSwitch
+            tooltip="Switch between light and dark tone" />
+        </Theme>
+        <!-- issue-414: opening the target app in a browser was three clicks
+             deep (ⓘ, then Open in browser). The usual case, since the
+             target pane is off by default. Tooltip shows the address. -->
+        <Button
+          when="{rpInfo.value &amp;&amp; rpInfo.value.hasTargetApp}"
+          label="Open app ↗"
+          variant="ghost"
+          size="sm"
+          tooltip="{'Open the target app in your browser: ' + rpInfo.value.browserUrl}"
+          onClick="openExternal(rpInfo.value.browserUrl)" />
         <Theme fontSize-Button="$fontSize-lg">
           <Button
             label="ⓘ"
@@ -561,7 +698,9 @@
           tooltip="Increase app font size"
           onClick="window.setAppFontSize(window.getAppFontSize() + 1)" />
         <Inspector src="{'/__vendor/xs-diff.html?v=' + window.APP_VERSION}" />
-      </HStack>
+        </HStack>
+        </Theme>
+      </Stack>
     </Theme>
   </AppHeader>
 
@@ -574,19 +713,59 @@
     </property>
     <!-- worklist2 cutover complete: the legacy Workspace tab and its
          Show legacy Worklist setting were retired in the 0.5.3 run. -->
-    <NavLink label="Awaiting You" to="/needs-you" />
-    <NavLink label="Worklist" to="/worklist2" />
-    <NavLink label="Transcript" to="/transcript" />
-    <NavLink label="Search" to="/search" />
-    <NavLink label="Issues" to="/issues" />
-    <NavLink label="Commits" to="/commits" />
-    <NavLink label="Queue" to="/queue" />
-    <NavLink label="History" to="/history" />
-    <NavLink label="Sessions" to="/sessions" />
-    <NavLink label="Tips" to="/tips" />
-    <NavLink label="Context" to="/context" />
-    <NavLink label="Status" to="/status" />
-    <NavLink label="Settings" to="/settings" />
+    <!-- Transcript first: it is home (Jon, 2026-11-22). -->
+    <NavLink label="Transcript" to="/transcript" tooltip="The current agent session, turn by turn" />
+    <NavLink label="Worklist" to="/worklist2" tooltip="Proposed and in-progress changes: start, commit or drop them" />
+    <NavLink label="Sessions" to="/sessions" tooltip="Every Claude and Codex session in this project: switch, rename, pair" />
+    <NavLink label="Issues" to="/issues" tooltip="This repo&apos;s open issues" />
+    <NavLink label="Commits" to="/commits" tooltip="Recent commits, and pushing them" />
+    <NavLink label="Queue" to="/queue" tooltip="Notes you&apos;re holding to send the agent when it&apos;s free" />
+    <NavLink label="Search" to="/search" tooltip="Search the project&apos;s history: sessions, commits, issues, worklist" />
+    <!-- context-stack-viewer (Jon, 2026-11-24): Context comes back out of
+         More. nav-order-search-first (Jon, 2026-11-25): "search / context /
+         history / files / cost / log / settings"; nav-order-alerts-out-of-run
+         (Jon, 2026-11-25): "cost / alerts / log". -->
+    <NavLink label="Context" to="/context" tooltip="What the model holds right now, block by block, and what the agent runs under" />
+    <NavLink label="History" to="/history" tooltip="Every worklist item that was committed or dropped, and why" />
+    <NavLink label="Files" to="/files" tooltip="Browse and search this repo&apos;s files" />
+    <!-- git-tab-freestyle: shown only in freestyle mode. `when` is a universal
+         component property (https://www.xmlui.org/docs/reference/components/NavLink). -->
+    <NavLink label="Git" to="/git" tooltip="What&apos;s changed in this folder, and commit it" when="{window.__bramStoryFreestyle(enhanceStatus.value)}" />
+    <!-- promote-accounting-to-nav (Jon, 2026-11-23): Token accounting leaves
+         the Status tab for its own page, between Files and Settings. -->
+    <NavLink label="Cost" to="/accounting" tooltip="What the agents&apos; model calls used, this session and every session, and what a fresh session would have saved" />
+    <!-- alerts-pulse-and-startup-check: a dot beside the label pulses, like
+         the transcript's new chip, while Needs-you-now holds something unseen
+         this session. The first cut pulsed the whole link, and `fadein`
+         (reverse, loop) runs opacity down to 0 with no range option
+         (https://www.xmlui.org/docs/behaviors#animation), so the label
+         vanished into the panel ("goes to black in dark mode", Jon). A
+         fading dot reads as a pulse and leaves the label steady. The
+         negative margin pulls it in across NavLink's own right padding
+         (a gap can't be negative). NavLink
+         itself documents no animation prop
+         (https://www.xmlui.org/docs/reference/components/NavLink). -->
+    <HStack verticalAlignment="center" gap="0">
+      <NavLink label="Alerts" to="/needs-you" tooltip="Everything waiting on your decision, in one list" />
+      <AlertsPulse />
+    </HStack>
+    <NavLink label="Log" to="/log" tooltip="What Bram did around your work, newest first" />
+    <NavLink label="Settings" to="/settings" tooltip="Project and personal settings for Bram" />
+    <!-- nav-primary-list-and-more-group: less-used pages, collapsed by
+         default (initiallyExpanded unset;
+         https://www.xmlui.org/docs/reference/components/NavGroup). The group
+         opens itself when one of its pages becomes the active route
+         (NavGroupReact.tsx, the pathname effect looking for
+         .xmlui-navlink-active). History and Files moved out to the main list
+         above Settings (nav-history-files-above-settings), so the Worklist
+         tab's History button no longer depends on that. -->
+    <NavGroup label="More">
+      <!-- issue-483-task-candidates-report: under More, as agreed (Jon,
+           2026-11-09); a measurement, not yet a working surface. -->
+      <NavLink label="Tasks" to="/tasks" tooltip="Commands the agents keep running, and how many ways they've been typed" />
+      <NavLink label="Tips" to="/tips" tooltip="All the footer tips, including ones you dismissed" />
+      <NavLink label="Status" to="/status" tooltip="Bram&apos;s health: guards, state checks, the search index" />
+    </NavGroup>
   </NavPanel>
 
   <!-- Mis-launch notices. Bram manages whatever directory it is launched from,
@@ -598,6 +777,141 @@
        instead of ~/community-calendar and was read past. Hence words, at
        startup, naming the ABSOLUTE path: the two differ only in the last
        component, so a basename would have read as correct. -->
+  <!-- freestyle-mode-pane: the first-wake chooser, shown while the host's
+       /__enhance/status says mode is "undecided" (absent on older hosts, so
+       nothing renders). Two Card components side by side in an HStack
+       (https://www.xmlui.org/docs/reference/components/Card). Each button is
+       one call: window.__bramChooseMode(mode) POSTs /__mode through the
+       runEnhanceSetup pane action, so the ChangeListener near
+       runEnhanceSetupAct refetches enhanceStatus and the Setup-complete
+       banner takes the `ran` body.
+       WORDING: every string for the chooser is in this one block (the ⓘ
+       bodies in window.__bramModeInfoBodies, helpers.js); the wording is
+       Jon's to settle on the demo instance. Jon, 2026-11-22: the details
+       were "inside baseball" (Setup, conventions, guard hooks, the Worklist
+       gate, ".bram/ state"), so each term carries the pane's little-ⓘ
+       explainer (Settings' settingInfoDialog pattern; one ModalDialog taking
+       {title, body} via $param, as Worklist's fileCellInfoDialog does:
+       https://www.xmlui.org/docs/reference/components/ModalDialog#open).
+       The freestyle subtitle reads "for a new project" alone when the host
+       says the folder is empty (folderEmpty). -->
+  <!-- 60% of the width for these brief popups (Jon, 2026-11-22); the
+       skills dialog's Theme override pattern. -->
+  <Theme maxWidth-ModalDialog="60vw">
+    <ModalDialog id="modeInfoDialog" title="{$param &amp;&amp; $param.title}">
+      <Markdown content="{($param &amp;&amp; $param.body) || ''}" />
+    </ModalDialog>
+  </Theme>
+  <VStack
+    when="{window.__bramChooserVisible(enhanceStatus.value)}"
+    padding="$space-4"
+    gap="$space-3"
+    backgroundColor="$color-info-50"
+    borderBottom="1px solid $color-info-200">
+    <Heading level="h3">How do you want to work in this folder?</Heading>
+    <HStack gap="$space-3">
+      <Card width="*" gap="$space-2">
+        <Text fontWeight="$fontWeight-bold">Workflow</Text>
+        <Text fontSize="$fontSize-sm">For a repo you'll commit to and share.</Text>
+        <!-- Tasks' header look (gap 0, xs ghost buttons) with the Setup
+             banner's ⓘ label rather than the info icon, which renders as an
+             exclamation glyph, and the Search tab's narrower xs padding
+             (Jon, 2026-11-22: too much space around the ⓘ and between
+             lines). One HStack per line. -->
+        <Theme paddingHorizontal-Button-xs="$space-0_5" paddingVertical-Button-xs="0" borderWidth-Button="0">
+          <VStack gap="$space-2">
+            <!-- Each word-plus-ⓘ (plus its comma) is one non-wrapping unit,
+                 so a line never breaks between a word and its ⓘ or before a
+                 comma (Jon, 2026-11-22). The outer row wraps between units. -->
+            <HStack verticalAlignment="center" gap="$space-1" wrapContent="true">
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Setup" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="What Setup does" onClick="modeInfoDialog.open(window.__bramModeInfo('setup'))" />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="installs Bram's conventions" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="What the conventions are" onClick="modeInfoDialog.open(window.__bramModeInfo('conventions'))" />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="and guard hooks." />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="What the guard hooks do" onClick="modeInfoDialog.open(window.__bramModeInfo('guardHooks'))" />
+              </HStack>
+            </HStack>
+            <HStack verticalAlignment="center" gap="0" wrapContent="true">
+              <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Changes flow through the Worklist." />
+              <Button label="ⓘ" variant="ghost" size="xs" tooltip="How the Worklist works" onClick="modeInfoDialog.open(window.__bramModeInfo('worklistGate'))" />
+            </HStack>
+          </VStack>
+        </Theme>
+        <Text
+          when="{window.__bramProjectFolderIs(enhanceStatus.value, 'not-git')}"
+          fontSize="$fontSize-sm"
+          color="$textColor-secondary">This folder has no git repository; choosing this creates one.</Text>
+        <Button
+          label="{window.__bramProjectFolderIs(enhanceStatus.value, 'not-git') ? 'Create a repo and work this way' : 'Work this way'}"
+          onClick="window.__bramChooseMode('workflow')" />
+      </Card>
+      <Card width="*" gap="$space-2">
+        <Text fontWeight="$fontWeight-bold">Freestyle</Text>
+        <Text fontSize="$fontSize-sm">{window.__bramFreestyleSubtitle(enhanceStatus.value)}</Text>
+        <Theme paddingHorizontal-Button-xs="$space-0_5" paddingVertical-Button-xs="0" borderWidth-Button="0">
+          <VStack gap="$space-2">
+            <HStack verticalAlignment="center" gap="$space-1" wrapContent="true">
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Bram keeps its notes in its own folder" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="What Bram writes here" onClick="modeInfoDialog.open(window.__bramModeInfo('bramFolder'))" />
+              </HStack>
+              <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="and changes nothing else." />
+            </HStack>
+            <HStack verticalAlignment="center" gap="$space-1" wrapContent="true">
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="You can use Transcript" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Transcript tab" onClick="modeInfoDialog.open(window.__bramModeInfo('transcript'))" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="," />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Sessions" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Sessions tab" onClick="modeInfoDialog.open(window.__bramModeInfo('sessions'))" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="," />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Queue" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Queue tab" onClick="modeInfoDialog.open(window.__bramModeInfo('queue'))" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="," />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Search" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Search tab" onClick="modeInfoDialog.open(window.__bramModeInfo('search'))" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="," />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Cost" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Cost tab" onClick="modeInfoDialog.open(window.__bramModeInfo('cost'))" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="," />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Log" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Log tab" onClick="modeInfoDialog.open(window.__bramModeInfo('log'))" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="," />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="Git" />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Git tab" onClick="modeInfoDialog.open(window.__bramModeInfo('git'))" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="," />
+              </HStack>
+              <HStack verticalAlignment="center" gap="0">
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="and Files." />
+                <Button label="ⓘ" variant="ghost" size="xs" tooltip="The Files tab" onClick="modeInfoDialog.open(window.__bramModeInfo('files'))" />
+              </HStack>
+            </HStack>
+          </VStack>
+        </Theme>
+        <Button label="Work this way" onClick="window.__bramChooseMode('freestyle')" />
+      </Card>
+    </HStack>
+    <Text fontSize="$fontSize-sm" color="$textColor-secondary">You can switch from freestyle to workflow later from the Worklist tab. The choice is remembered for this folder on this computer.</Text>
+  </VStack>
+
   <VStack
     when="{enhanceStatus.value && enhanceStatus.value.firstRun && enhanceStatus.value.nestedUnder}"
     padding="$space-4"
@@ -618,7 +932,7 @@
   </VStack>
 
   <VStack
-    when="{enhanceStatus.value && enhanceStatus.value.firstRun && !enhanceStatus.value.nestedUnder}"
+    when="{enhanceStatus.value && enhanceStatus.value.firstRun && !enhanceStatus.value.nestedUnder && window.__bramProjectFolderIsOk(enhanceStatus.value) && enhanceStatus.value.mode !== 'undecided' && enhanceStatus.value.mode !== 'freestyle'}"
     padding="$space-4"
     gap="$space-2"
     backgroundColor="$color-info-50"
@@ -629,7 +943,7 @@
       <Text inline="true" fontWeight="$fontWeight-bold" value="{enhanceStatus.value.projectRoot}" />.
       Setup writes <Text inline="true" fontFamily="$fontFamily-monospace" value=".bram.json" />,
       <Text inline="true" fontFamily="$fontFamily-monospace" value="AGENTS.md" />,
-      <Text inline="true" fontFamily="$fontFamily-monospace" value="resources/" /> (worklist, port
+      <Text inline="true" fontFamily="$fontFamily-monospace" value=".bram/" /> (worklist, port
       sidecar, traces) and <Text inline="true" fontFamily="$fontFamily-monospace" value=".claude/" />
       (conventions, hooks, skills, settings).
     </Text>
@@ -671,6 +985,99 @@
       onClick="toplevelBannerDismissed = true" />
   </HStack>
 
+  <!-- issue-448: Bram wasn't started from a project folder, the root of a
+       local git repository (README prerequisite #1). A Bram's folder is fixed
+       at launch and the only way in is to cd to the repo's root and run bram,
+       so these say what's wrong, why, and exactly where to start from. The
+       host started nothing (no startup files, no Setup, no agent), and the
+       first-run and Setup blocks are hidden. Amber launched at $HOME, cd'd to
+       her project in Bram's terminal, and expected Bram to follow. -->
+  <VStack
+    when="{window.__bramProjectFolderIs(enhanceStatus.value, 'home')}"
+    backgroundColor="$color-warn-100"
+    padding="$space-3"
+    gap="$space-2">
+    <Text fontWeight="$fontWeight-bold" value="This isn't a project folder" />
+    <Text fontSize="$fontSize-sm">
+      Bram is running in your home directory. Bram works in a project folder:
+      the root of the local git repository for the app you want to work on,
+      such as
+      <Text inline="true" fontFamily="$fontFamily-monospace" value="~/code/my-app" />.
+      Your home directory can't be one, even if it's a git repository: every
+      other folder is inside it, so Bram would treat all of them as part of
+      this project.
+    </Text>
+    <Text fontSize="$fontSize-sm">
+      Quit Bram. Then, in your terminal,
+      <Text inline="true" fontFamily="$fontFamily-monospace" value="cd" /> to your
+      project folder and run
+      <Text inline="true" fontFamily="$fontFamily-monospace" value="bram" />.
+    </Text>
+  </VStack>
+  <!-- The issue-448 "This isn't a project folder" block for a folder with no
+       git repository was retired by freestyle-mode (decision 2026-11-22): such
+       a folder is a project folder now, and the chooser is what it shows. It
+       reappeared after a workflow choice in a bare folder (the launch-time
+       kind stayed "not-git"), which is how it was caught. Home and subfolder
+       refusals stay. -->
+  <VStack
+    when="{window.__bramProjectFolderIs(enhanceStatus.value, 'subfolder')}"
+    backgroundColor="$color-warn-100"
+    padding="$space-3"
+    gap="$space-2">
+    <Text fontWeight="$fontWeight-bold" value="Start Bram from the root of this repository" />
+    <Text fontSize="$fontSize-sm">
+      Bram is running in
+      <Text inline="true" fontFamily="$fontFamily-monospace" value="{enhanceStatus.value.projectFolder.root}" />,
+      a folder inside the git repository at
+      <Text inline="true" fontFamily="$fontFamily-monospace" value="{enhanceStatus.value.projectFolder.toplevel}" />.
+      Bram works from a repository's root folder.
+    </Text>
+    <Text fontSize="$fontSize-sm">
+      Quit Bram. Then, in your terminal, run
+      <Text inline="true" fontFamily="$fontFamily-monospace" value="{'cd ' + enhanceStatus.value.projectFolder.toplevel}" />
+      and then
+      <Text inline="true" fontFamily="$fontFamily-monospace" value="bram" />.
+    </Text>
+  </VStack>
+  <!-- issue-469-retire-resources: a held start. Bram's files are still in
+       resources/ and the startup move couldn't run, so nothing started (no
+       agent, Setup, port or trace). The words and the button come from
+       window.__bramStateHeld per obstacle; the button is migrate-relaunch
+       (Retry, or Move for a mixed folder). Button `enabled`:
+       https://www.xmlui.org/docs/reference/components/Button -->
+  <PushSource
+    id="stateHeldAct"
+    initial="{null}"
+    subscribe="{window.__bramSubscribePaneAction('stateHeldRelaunch')}" />
+  <VStack
+    when="{window.__bramProjectFolderIs(enhanceStatus.value, 'state-held')}"
+    backgroundColor="$color-warn-100"
+    padding="$space-3"
+    gap="$space-2">
+    <Text fontWeight="$fontWeight-bold" value="{window.__bramStateHeld(enhanceStatus.value, 'heading')}" />
+    <Text fontSize="$fontSize-sm" value="{window.__bramStateHeld(enhanceStatus.value, 'text')}" />
+    <Text
+      when="{window.__bramStateHeld(enhanceStatus.value, 'command')}"
+      fontSize="$fontSize-sm"
+      fontFamily="$fontFamily-monospace"
+      value="{window.__bramStateHeld(enhanceStatus.value, 'command')}" />
+    <Text
+      when="{window.__bramStateHeld(enhanceStatus.value, 'then')}"
+      fontSize="$fontSize-sm"
+      value="{window.__bramStateHeld(enhanceStatus.value, 'then')}" />
+    <HStack verticalAlignment="center" gap="$space-2" wrapContent="true">
+      <Button
+        label="{window.__bramStateHeld(enhanceStatus.value, 'button')}"
+        size="xs"
+        enabled="{!window.__bramStateHeldBusy(stateHeldAct.value)}"
+        onClick="window.__bramStateHeldRelaunch()" />
+      <Text
+        when="{window.__bramStateHeldError(stateHeldAct.value)}"
+        fontSize="$fontSize-sm"
+        value="{window.__bramStateHeldError(stateHeldAct.value)}" />
+    </HStack>
+  </VStack>
   <!-- issue-353: a stray Setup scaffold in the home directory (from an
        earlier mis-launch at $HOME). The host computes strayHomeScaffold
        at startup but until now nothing in the pane used it — Walt's
@@ -702,6 +1109,155 @@
       onClick="strayScaffoldBannerDismissed = true" />
   </HStack>
 
+  <!-- codex-hook-trust-survives-setup-and-is-visible: Codex hasn't trusted
+       Bram's hooks, so it doesn't run them -- Codex sessions go unguarded.
+       Shown while Codex is active (#518). Separate from the Setup banner: Setup can't grant trust;
+       that's the user's decision in Codex. Same session-scoped dismissal as
+       the stray-scaffold banner above. -->
+  <HStack
+    when="{enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider === 'codex' &amp;&amp; enhanceStatus.value.codexHooksUntrusted &amp;&amp; enhanceStatus.value.codexHooksUntrusted.length > 0 &amp;&amp; !codexTrustBannerDismissed}"
+    backgroundColor="$color-warn-100"
+    padding="$space-2"
+    gap="$space-3"
+    wrapContent="true"
+    verticalAlignment="center">
+    <Text fontSize="$fontSize-sm">
+      Codex hasn't trusted Bram's hooks, so Codex sessions run without the worklist guard.
+      In the Codex terminal, choose <Text inline="true" fontWeight="$fontWeight-bold" value="Review hooks" />,
+      then trust them.
+    </Text>
+    <SpaceFiller />
+    <Button
+      label="✕"
+      variant="ghost"
+      size="xs"
+      tooltip="Dismiss for this session"
+      onClick="codexTrustBannerDismissed = true" />
+  </HStack>
+
+  <!-- issue-500-stage-manager-companion-warning (#500): macOS Stage Manager
+       is on and Bram has just opened the app in the user's own browser, so
+       macOS shows the two one at a time. The host decides
+       (stageManagerSplitsCompanion, set only after a real open);
+       Bram never changes the macOS setting. Same session-scoped dismissal
+       as the Codex-trust banner above.
+       issue-500-stage-manager-banner-plain-words: no Stage Manager
+       vocabulary ("stage", "group" name nothing visible on screen) and no
+       drag advice (grouping piles the windows on top of each other; Jon,
+       2026-11-20). Text and ✕ share a row, with the text star-sized so the
+       ✕ can't wrap away from it:
+       https://www.xmlui.org/docs/howto/keep-a-star-sized-element-from-collapsing -->
+  <APICall
+    id="showAppInsideSave"
+    method="post"
+    url="/__settings"
+    body="{$param}"
+    onSuccess="enhanceStatus.refetch()" />
+  <VStack
+    when="{enhanceStatus.value &amp;&amp; enhanceStatus.value.stageManagerSplitsCompanion &amp;&amp; !stageManagerBannerDismissed}"
+    backgroundColor="$color-warn-100"
+    padding="$space-2"
+    gap="$space-2">
+    <HStack verticalAlignment="start" gap="$space-3">
+      <Text width="*" fontSize="$fontSize-sm">
+        Bram opened your app in the browser. Stage Manager is on, so macOS shows Bram and the browser one at a time, not side by side.
+        To see both at once, show the app inside Bram, or turn off Stage Manager.
+      </Text>
+      <Button
+        label="✕"
+        variant="ghost"
+        size="xs"
+        tooltip="Dismiss for this session"
+        onClick="stageManagerBannerDismissed = true" />
+    </HStack>
+    <HStack gap="$space-3" wrapContent="true">
+      <Button
+        label="Show the app inside Bram"
+        size="xs"
+        onClick="showAppInsideSave.execute({ ui: { showTargetApp: true } })" />
+      <Button
+        label="Turn off Stage Manager…"
+        size="xs"
+        variant="outlined"
+        onClick="openExternal('x-apple.systempreferences:com.apple.Desktop-Settings.extension')" />
+    </HStack>
+  </VStack>
+
+  <!-- issue-498-launch-run-command: the repo's .bram.json names a launch
+       command ("launch": {"run": ...}) that hasn't been decided on this
+       computer. It doesn't run until Allow; Allow also runs it now. Don't
+       allow is remembered until the command changes; Status's Launch
+       command block offers Ask again. Same plain-fetch + PushSource idiom
+       as the state-move banner below. -->
+  <DataSource id="launchRun" url="/__launch-run" />
+  <PushSource id="launchRunEvt" initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('launch-run-changed')}" />
+  <ChangeListener listenTo="{launchRunEvt.value &amp;&amp; launchRunEvt.value.tick}"
+    onDidChange="window.__bramRefetchOnLiveEvent(launchRunEvt.value, launchRun)" />
+  <HStack
+    when="{window.__bramLaunchRunText(launchRun.value, 'show')}"
+    backgroundColor="$color-warn-100"
+    padding="$space-2"
+    gap="$space-3"
+    wrapContent="true"
+    verticalAlignment="center">
+    <Text
+      fontSize="$fontSize-sm"
+      value="{window.__bramLaunchRunText(launchRun.value, 'text')}"
+      tooltip="{window.__bramLaunchRunText(launchRun.value, 'where')}" />
+    <SpaceFiller />
+    <Button
+      label="Allow"
+      size="xs"
+      tooltip="{window.__bramLaunchRunText(launchRun.value, 'where')}"
+      onClick="window.__bramLaunchRunDecide('allow')" />
+    <Button
+      label="Don't allow"
+      variant="ghost"
+      size="xs"
+      onClick="window.__bramLaunchRunDecide('decline')" />
+  </HStack>
+
+  <!-- issue-469-mixed-folder-dialog: resources/ holds files that aren't
+       Bram's (or are tracked), so Bram can't move the folder whole. The
+       answer is written to resources/.state-move and acted on at the next
+       launch, never on click; Not now hides the banner for good (Status
+       offers the move later). Fetched on load; the buttons call
+       window.__bramStateMoveDecide (a plain fetch) and the plan refetches on
+       the host's state-dir-changed push, no polling. Not an APICall: its
+       completion reached the pane ~30 s late on macOS and Windows
+       (issue-469-state-move-pane-fixes). -->
+  <DataSource id="stateMovePlan" url="/__state-dir/plan" />
+  <PushSource id="stateMovePlanEvt" initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('state-dir-changed')}" />
+  <ChangeListener listenTo="{stateMovePlanEvt.value &amp;&amp; stateMovePlanEvt.value.tick}"
+    onDidChange="window.__bramRefetchOnLiveEvent(stateMovePlanEvt.value, stateMovePlan)" />
+  <HStack
+    when="{window.__bramStateMoveBanner(stateMovePlan.value, 'show')}"
+    backgroundColor="$color-warn-100"
+    padding="$space-2"
+    gap="$space-3"
+    wrapContent="true"
+    verticalAlignment="center">
+    <Text
+      fontSize="$fontSize-sm"
+      value="{window.__bramStateMoveBanner(stateMovePlan.value, 'text')}"
+      tooltip="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}" />
+    <SpaceFiller />
+    <Button
+      when="{!window.__bramStateMoveBanner(stateMovePlan.value, 'chosen')}"
+      label="Move Bram's files"
+      size="xs"
+      tooltip="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}"
+      onClick="window.__bramStateMoveDecide('move')" />
+    <Button
+      when="{!window.__bramStateMoveBanner(stateMovePlan.value, 'chosen')}"
+      label="Not now"
+      variant="ghost"
+      size="xs"
+      onClick="window.__bramStateMoveDecide('not-now')" />
+  </HStack>
+
   <!-- issue-320: gate on providerNeedsSetup ALONE, not activeProvider. The
        host now answers providerNeedsSetup project-level when no provider is
        active, so a fresh/failure-path launch (auto-setup skipped or failed)
@@ -709,64 +1265,58 @@
        already provider-neutral; the codex-hook-refresh variant only appears
        when Codex is the active provider. -->
   <VStack
-    when="{enhanceStatus.value && enhanceStatus.value.providerNeedsSetup && !setupCompleteProvider}"
+    when="{enhanceStatus.value && enhanceStatus.value.providerNeedsSetup && !setupCompleteProvider && window.__bramProjectFolderIsOk(enhanceStatus.value) && enhanceStatus.value.mode !== 'undecided' && enhanceStatus.value.mode !== 'freestyle'}"
     padding="$space-4"
     gap="$space-3"
     backgroundColor="$color-info-50"
     borderBottom="1px solid $color-info-200">
 <HStack verticalAlignment="center" gap="$space-2">
-  <Heading level="h3">
-    {enhanceStatus.value && enhanceStatus.value.providerSetupKind === 'codex-hook-refresh'
-      ? 'Refresh Agent Coordination'
-      : 'Set Up Agent Coordination'}
-  </Heading>
+  <Heading level="h3">{window.__bramSetupBanner(enhanceStatus.value, 'heading')}</Heading>
   <Button
     label="ⓘ"
     variant="ghost"
     size="sm"
-    tooltip="{enhanceStatus.value && enhanceStatus.value.providerSetupKind === 'codex-hook-refresh' ? 'About agent coordination refresh' : 'About agent coordination setup'}"
+    tooltip="{window.__bramSetupBanner(enhanceStatus.value, 'tooltip')}"
     onClick="setupInfoDialog.open()" />
 </HStack>
-<Text
-  when="{enhanceStatus.value && enhanceStatus.value.providerSetupKind === 'codex-hook-refresh'}"
-  fontSize="$fontSize-sm">
-  Bram was upgraded. Refresh the coordination files so Claude and Codex use the current conventions and hooks.
-</Text>
-<Text
-  when="{!(enhanceStatus.value && enhanceStatus.value.providerSetupKind === 'codex-hook-refresh')}"
-  fontSize="$fontSize-sm">
-  Install Bram's worklist coordination files and agent adapters for this repo.
-</Text>
-<HStack>
+<Text fontSize="$fontSize-sm">{window.__bramSetupBanner(enhanceStatus.value, 'text')}</Text>
+<HStack when="{window.__bramSetupBanner(enhanceStatus.value, 'runnable')}">
   <Button
-    label="{enhanceStatus.value && enhanceStatus.value.providerSetupKind === 'codex-hook-refresh' ? 'Refresh Coordination' : 'Run Setup'}"
-    onClick="setupCompleteProvider = (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || 'setup'; runEnhanceSetup.execute()" />
+    label="{window.__bramSetupBanner(enhanceStatus.value, 'button')}"
+    onClick="setupCompleteProvider = (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || 'setup'; window.__bramPaneAction('runEnhanceSetup', '/__enhance/run')" />
 </HStack>
   </VStack>
 
+  <!-- setup-banner-survives-reload (Jon, 2026-11-22): the banner reads the
+       host's own record (status.lastSetup vs status.agentLaunchedAtMs), not
+       the click, so a pane reload keeps it while the running session still
+       predates the instructions, and a new agent launch clears it (the host
+       emits enhance-status-changed at launch). The ✕ hides this one Setup
+       run for this pane instance only; a reload shows it again while the
+       condition holds (Jon, 2026-11-22: a remembered dismissal lied). -->
   <HStack
-    when="{setupCompleteProvider}"
+    when="{window.__bramSetupPendingMessage(enhanceStatus.value, setupBannerDismissedAt)}"
     backgroundColor="$color-info-100"
     padding="$space-2"
     gap="$space-3"
     verticalAlignment="center">
-    <!-- Agent restart only: nothing Setup writes is read by the Bram process
-         solely at startup (the guard link is ticker-ensured, routes read
-         files per request), so the old "Restart Bram" half of this message
-         was ceremony. Hooks ARE captured at agent-session startup, so the
-         agent restart is the one real requirement — and only on this manual
-         fallback path; the automatic path runs Setup before the agent
-         launches (first-run-sequence-greeting-vs-setup). -->
-    <Text fontSize="$fontSize-sm">
-      Setup complete. Restart the agent in the terminal (exit Claude or Codex, then start it again) to pick up the new coordination files.
-    </Text>
-    <SpaceFiller />
+    <!-- The sentence depends on the agent and on what Setup changed: see
+         docs/decisions/2026-11-15-agent-reload-after-setup.md. -->
+    <Text fontSize="$fontSize-sm" width="*" overflowMode="flow">{window.__bramSetupPendingMessage(enhanceStatus.value, setupBannerDismissedAt)}</Text>
+    <!-- After a mode choice the banner does the thing instead of pointing at
+         the Sessions tab (Jon, 2026-11-22): the same Create path, stock
+         title, no brief. -->
+    <Button
+      when="{window.__bramSetupBannerOffersNewSession(enhanceStatus.value)}"
+      label="Start a new session"
+      size="xs"
+      onClick="window.__bramSetupBannerNewSession(enhanceStatus.value, toast)" />
     <Button
       label="✕"
       variant="ghost"
       size="xs"
       tooltip="Dismiss"
-      onClick="setupCompleteProvider = ''" />
+      onClick="setupBannerDismissedAt = window.__bramMarkSetupBannerDismissed(enhanceStatus.value)" />
   </HStack>
 
   <!-- The tool-descriptions launch banner was retired here
@@ -775,31 +1325,103 @@
 
   <!-- Explicit warn-scale highlight colors for the Markdown find <mark>
        (active match a shade darker), set app-side so the color is guaranteed
-       regardless of the bundle's defaultThemeVars emission. -->
-  <Theme paddingVertical-Pages="0" paddingVertical-content-App="0"
+       regardless of the bundle's defaultThemeVars emission.
+       transcript-worklist-bar-full-width: no Pages inset on either axis, so a
+       page can run edge to edge (the Transcript's Worklist bar and pane);
+       every page component pads its own content
+       (https://www.xmlui.org/docs/howto/build-a-full-height-scroll-layout). -->
+  <Theme paddingVertical-Pages="0" paddingHorizontal-Pages="0" paddingVertical-content-App="0"
     backgroundColor-mark-markdown="$color-warn-200"
     backgroundColor-markActive-markdown="$color-warn-400">
-    <Pages fallbackPath="/worklist2">
-      <Page url="/needs-you"><Inbox /></Page>
-      <Page url="/"><Worklist /></Page>
-      <Page url="/worklist"><Worklist /></Page>
-      <Page url="/worklist2"><Worklist /></Page>
-      <Page url="/transcript"><Transcript agentId="{transcriptAgentId}" /></Page>
-      <Page url="/search"><Search /></Page>
-      <Page url="/queue"><AgentMessageQueue /></Page>
-      <Page url="/status"><Status /></Page>
-      <Page url="/settings"><Settings /></Page>
-      <Page url="/sessions"><Sessions /></Page>
-      <Page url="/tips"><Tips /></Page>
-      <Page url="/context"><Context activeProvider="{enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider}" /></Page>
-      <Page url="/issues"><Issues /></Page>
-      <Page url="/commits"><Commits /></Page>
-      <Page url="/history"><History /></Page>
+    <!-- The Transcript is home in both modes (Jon, 2026-11-22): the root
+         route and the fallback render it; the Worklist keeps /worklist2. -->
+    <!-- Page itself must be bounded too: its default min-height:100% grows
+         with content and star-sized descendants then have nothing to cap.
+         https://www.xmlui.org/docs/howto/build-a-full-height-scroll-layout -->
+    <Pages fallbackPath="/transcript">
+      <Page height="*" minHeight="0" url="/needs-you"><Inbox /></Page>
+      <Page height="*" minHeight="0" url="/"><Transcript agentId="{transcriptAgentId}" worklistOpen="{worklistOpen}" onOpenWorklist="worklistOpen = window.__bramSetWorklistPaneOpen(true, 'orient')" /></Page>
+      <Page height="*" minHeight="0" url="/worklist"><Worklist /></Page>
+      <Page height="*" minHeight="0" url="/worklist2"><Worklist /></Page>
+      <Page height="*" minHeight="0" url="/transcript"><Transcript agentId="{transcriptAgentId}" worklistOpen="{worklistOpen}" onOpenWorklist="worklistOpen = window.__bramSetWorklistPaneOpen(true, 'orient')" /></Page>
+      <Page height="*" minHeight="0" url="/search"><VStack height="*" overflowY="auto"><Search /></VStack></Page>
+      <Page height="*" minHeight="0" url="/queue"><AgentMessageQueue /></Page>
+      <Page height="*" minHeight="0" url="/status"><Status /></Page>
+      <Page height="*" minHeight="0" url="/accounting"><Accounting /></Page>
+      <Page height="*" minHeight="0" url="/log"><Log /></Page>
+      <Page height="*" minHeight="0" url="/tasks"><Tasks /></Page>
+      <Page height="*" minHeight="0" url="/settings"><Settings /></Page>
+      <Page height="*" minHeight="0" url="/sessions"><Sessions activeProvider="{enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider}" /></Page>
+      <Page height="*" minHeight="0" url="/tips"><Tips /></Page>
+      <Page height="*" minHeight="0" url="/context"><Context activeProvider="{enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider}" /></Page>
+      <Page height="*" minHeight="0" url="/issues"><Issues /></Page>
+      <Page height="*" minHeight="0" url="/commits"><Commits /></Page>
+      <Page height="*" minHeight="0" url="/history"><History /></Page>
+      <Page height="*" minHeight="0" url="/files"><Files /></Page>
+      <Page height="*" minHeight="0" url="/git"><Git /></Page>
     </Pages>
   </Theme>
-  <Footer>
+  <!-- worklist-bar-on-every-page (Jon): the Worklist bar under every tab,
+       not only the Transcript. The board it summarizes lives in
+       WorklistBarButton.xmlui with the button that reads it
+       (pane-sources-move-to-their-readers). -->
+  <!-- Arriving on the Worklist page closes the pane, so every other tab
+       comes back with the bar alone. -->
+  <ChangeListener
+    listenTo="{$pathname}"
+    onDidChange="worklistOpen = window.__bramWorklistPaneOnRoute($pathname, worklistOpen)" />
+  <!-- testId: #427 measures the Transcript's List down to this footer's top
+       (helpers.js bramSubscribeTranscriptSplitHeight); the Worklist pane
+       below is part of that height. -->
+  <Footer automationId="app-footer">
     <Theme fontSize-TextArea="$fontSize-lg" fontSize-placeholder-TextArea="$fontSize-lg">
-    <VStack width="100%" gap="$space-1">
+    <VStack width="100%" gap="0">
+      <!-- worklist-bar-on-every-page: the bar, and the pane it opens, on the
+           Footer's top edge, flush on the message box under every tab but
+           the Worklist page itself (that page IS the Worklist). The Footer
+           is the surface vertical-sticky pins, so the pane needs no measured
+           split; it fits its content up to 40% of the window, then scrolls
+           itself (worklist-pane-fits-its-content: a fixed height left a
+           short board's pane mostly empty). A resizable
+           VSplitter around <Pages> was rejected: XMLUI's Splitter renders one
+           child and two children in different trees, so every open or close
+           would remount the current tab
+           (https://www.xmlui.org/docs/reference/components/Splitter). The
+           Footer's own padding is zero on the sides (themes/bram.json) so the
+           bar runs edge to edge; the composer group below pads itself. -->
+      <VStack when="{!window.__bramIsWorklistRoute($pathname)}" width="100%" gap="0"
+        backgroundColor="$color-secondary-50">
+        <HStack verticalAlignment="center" gap="0">
+          <WorklistBarButton width="*" open="{worklistOpen}"
+            onToggle="worklistOpen = window.__bramSetWorklistPaneOpen(!worklistOpen, 'bar')"
+            onPlanPosted="(board) => worklistOpen = window.__bramWorklistPaneOnPlan(board, worklistOpen)" />
+          <!-- Pop out: the full Worklist page. Arriving there closes the pane
+               (the $pathname listener above). -->
+          <!-- A labeled, outlined button with room from the edge: the bare
+               ghost ↗ sat in the corner against the pane's scrollbar and was
+               easy to miss (Jon). -->
+          <Button when="{worklistOpen}" variant="outlined" size="xs" label="Open as page ↗"
+            marginRight="$space-4"
+            tooltip="Open the Worklist as a full page"
+            onClick="navigate('/worklist2')" />
+        </HStack>
+        <!-- transcript-worklist-pane-tint: a faint tint marks "the Worklist,
+             shown inside another tab". The inner VStack is the scroller and
+             carries testId + lifecycle, so the pane remembers its own scroll
+             position (helpers.js __bramWorklistPaneMounted) across Hide/Show
+             and tab switches. Lifecycle events:
+             https://www.xmlui.org/docs/howto/clean-up-when-a-panel-closes -->
+        <VStack when="{worklistOpen}" maxHeight="40vh" overflowY="auto" paddingTop="$space-2"
+          automationId="worklist-pane"
+          onMount="window.__bramWorklistPaneMounted()"
+          onUnmount="window.__bramWorklistPaneUnmounted()">
+          <!-- embedded: no star root under this max-height pane
+               (worklist-footer-pane-gate-overlap; the comment in Worklist.xmlui). -->
+          <Worklist embedded="{true}" />
+          <WorklistGateBar />
+        </VStack>
+      </VStack>
+    <VStack width="100%" gap="$space-1" paddingHorizontal="$space-4" paddingTop="$space-2">
       <!-- issue-278: the Worklist gate, docked. The gate row could not be
            pinned where it lived (sticky cannot escape its containing block;
            `dock` needs a bounded parent height and scrollWholePage="false").
@@ -812,7 +1434,7 @@
            gate produced a working board whose ticks lit no buttons
            (xmlui instance, 2026-08-25: publish with no subscriber until a
            route change mounted the bar). -->
-      <WorklistGateBar when="{$pathname === '/worklist2' || $pathname === '/worklist' || $pathname === '/'}" />
+      <WorklistGateBar when="{$pathname === '/worklist2' || $pathname === '/worklist'}" />
       <HStack
         width="100%"
         verticalAlignment="center"
@@ -844,29 +1466,11 @@
           <FooterAgentStatus
             width="*"
             enhanceStatus="{enhanceStatus.value}"
-            runningSubagentCount="{window.__bramRunningSubagentCount(footerAgents.value)}" />
-          <!-- ONE combined context line — "Selected in Worklist: a, b" with
-               the claim verb parenthesized when work is in flight
-               ("… (Refining…)"). WRAPS rather than ellipsizing: item ids are
-               long, and the id is the message (Text wraps by default in a
-               width-constrained container —
-               xmlui.org/docs/howto/wrap-long-text-in-a-link). -->
-          <PushSource id="footerSel" initial="{[]}" subscribe="{window.bramSubscribeW2Selection()}" />
-          <!-- footer-says-proposing-new-item: no boot-state route by design —
-               a missed proposing-changed event just degrades to today's
-               silence until the next set/clear. `false` skips the
-               /__event/latest replay fetch that other PushSources use for
-               boot recovery (see bramSubscribeTauriEvent in helpers.js). -->
-          <PushSource id="footerProposing" initial="{null}" subscribe="{window.bramSubscribeTauriEvent('proposing-changed', false)}" />
-          <HStack width="*" verticalAlignment="center" var.footerProposingFlag="{!!(footerProposing.value &amp;&amp; footerProposing.value.payload &amp;&amp; footerProposing.value.payload.proposing)}">
-            <Text
-              when="{!!window.__bramFooterContextLine(headerInflightClaim.value, footerProposingFlag, footerSel.value, mainAgentStatus.value)}"
-              width="100%"
-              fontSize="$fontSize-md"
-              fontStyle="italic"
-              color="$color-primary-600"
-              value="{window.__bramFooterContextLine(headerInflightClaim.value, footerProposingFlag, footerSel.value, mainAgentStatus.value)}" />
-          </HStack>
+            runningSubagentCount="{window.__bramRunningSubagentCount(sessionRoster)}" />
+          <!-- The context line ("Selected in Worklist: …", the claim verb, "Proposing a
+               new item…") owns its sources in FooterContextLine.xmlui
+               (pane-sources-move-to-their-readers). -->
+          <FooterContextLine width="*" agentStatus="{mainAgentStatus.value}" />
         </HStack>
         <!-- switch-to-transcript-on-action: the indexing status moved to the
              bottom session-info row (flush right), clearing this row's right
@@ -878,6 +1482,174 @@
            Worklist-dock mount (AgentMenuView is self-gating on menu and
            owns its preview modal, so the footer mount is drop-in). -->
       <AgentMenuView menu="{footerAgentMenuEvt.value}" surface="footer" />
+      <!-- issue-448: two or more agent CLIs are installed and the project names
+           no agent, so the host held the autostart to ask instead of guessing
+           Claude. Driven by the host's replayable `startup-agent-choice`, which
+           names the agents installed on this machine; a click saves shell.agent
+           and starts that agent. Solid buttons for the answers, ghost for
+           Dismiss, per
+           https://www.xmlui.org/docs/reference/components/Button#variant . -->
+      <PushSource
+        id="startupAgentChoice"
+        initial="{null}"
+        subscribe="{window.bramSubscribeStartupAgentChoice()}" />
+      <!-- freestyle-mode-pane (Jon, 2026-11-22): one ask at a time. On a
+           fresh folder the mode chooser comes first; the agent question
+           waits until a mode is chosen, and the agent picked then starts
+           with the right instructions, so no reload is needed either. -->
+      <VStack
+        when="{!!startupAgentChoice.value &amp;&amp; !(enhanceStatus.value &amp;&amp; enhanceStatus.value.mode === 'undecided')}"
+        gap="$space-1"
+        paddingHorizontal="$space-2"
+        paddingVertical="$space-1"
+        backgroundColor="$color-primary-50"
+        border="1px solid $color-primary-100"
+        borderRadius="$borderRadius">
+        <HStack width="100%" gap="$space-2" verticalAlignment="center">
+          <Text
+            width="*"
+            fontSize="$fontSize-sm"
+            value="Which agent do you use in this project?" />
+          <Items data="{startupAgentChoice.value ? startupAgentChoice.value.installed : []}">
+            <Button
+              label="{window.__bramProviderLabel($item)}"
+              size="xs"
+              onClick="window.__bramChooseStartupAgent($item, toast)" />
+          </Items>
+          <Button
+            label="Dismiss"
+            variant="ghost"
+            size="xs"
+            onClick="window.__bramStartupAgentChoiceDismiss(startupAgentChoice.value)" />
+        </HStack>
+        <Text
+          fontSize="$fontSize-sm"
+          color="$textColor-secondary"
+          value="These are the agents installed on this machine. Bram saves your answer for this project in .bram.json, and you can change it later in Settings." />
+      </VStack>
+      <!-- agent-launch-failure-in-pane:a launch that failed (the agent
+           exited right after launch, or the terminal never came back to a
+           prompt) is said here, above the message box, where the user is
+           about to type into a terminal no agent is reading. Driven by the
+           host's replayable `launch-outcome`; the next confirmed launch
+           clears it. The terminal's last lines use Text variant="sample"
+           (program output), per
+           https://www.xmlui.org/docs/reference/components/Text#variant .
+           Warn styling matches FooterAgentStatus's suspicious-silence notice. -->
+      <PushSource
+        id="launchFailure"
+        initial="{null}"
+        subscribe="{window.bramSubscribeLaunchFailure()}" />
+      <VStack
+        when="{!!launchFailure.value}"
+        gap="$space-1"
+        paddingHorizontal="$space-2"
+        paddingVertical="$space-1"
+        backgroundColor="$color-warn-50"
+        border="1px solid $color-warn-200"
+        borderRadius="$borderRadius">
+        <HStack width="100%" gap="$space-2" verticalAlignment="center">
+          <Text
+            width="*"
+            fontSize="$fontSize-sm"
+            color="$color-warn-700"
+            value="{launchFailure.value &amp;&amp; launchFailure.value.message}" />
+          <Button
+            label="{launchFailure.value &amp;&amp; launchFailure.value.actionLabel}"
+            tooltip="{launchFailure.value &amp;&amp; launchFailure.value.actionTooltip}"
+            variant="outlined"
+            size="xs"
+            onClick="window.__bramLaunchFailureAction(launchFailure.value, toast)" />
+          <Button
+            label="Dismiss"
+            variant="ghost"
+            size="xs"
+            onClick="window.__bramLaunchFailureDismiss(launchFailure.value)" />
+        </HStack>
+        <Text
+          when="{!!(launchFailure.value &amp;&amp; launchFailure.value.tail)}"
+          variant="sample"
+          fontSize="$fontSize-sm"
+          value="{launchFailure.value &amp;&amp; launchFailure.value.tail}" />
+      </VStack>
+      <!-- provider-session-pair-offer: a header switch found no session that
+           goes with the one being left, so the host resumed the target's
+           most recent (or pinned) session. Pairs are explicit only: Keep
+           these together pairs the two, or start a new session instead. Driven by the host's replayable `pair-offer`; the
+           next switch replaces it. Info palette: nothing went wrong. -->
+      <!-- provider-session-digest-for-codex: after a switch that resumed a
+           partner (or Keep these together), offer one turn telling the
+           running agent to read what it missed in the other session. -->
+      <PushSource
+        id="catchUpOffer"
+        initial="{null}"
+        subscribe="{window.bramSubscribeCatchUpOffer()}" />
+      <HStack
+        when="{!!catchUpOffer.value}"
+        gap="$space-2"
+        verticalAlignment="center"
+        paddingHorizontal="$space-2"
+        paddingVertical="$space-1"
+        backgroundColor="$color-info-50"
+        border="1px solid $color-info-200"
+        borderRadius="$borderRadius">
+        <Text
+          width="*"
+          fontSize="$fontSize-sm"
+          value="{catchUpOffer.value &amp;&amp; catchUpOffer.value.message}" />
+        <Button
+          label="{catchUpOffer.value &amp;&amp; catchUpOffer.value.actionLabel}"
+          tooltip="{catchUpOffer.value &amp;&amp; catchUpOffer.value.actionTooltip}"
+          variant="outlined"
+          size="xs"
+          onClick="window.__bramCatchUpSend(catchUpOffer.value)" />
+        <Button
+          label="Dismiss"
+          variant="ghost"
+          size="xs"
+          onClick="window.__bramCatchUpDismiss(catchUpOffer.value)" />
+      </HStack>
+      <PushSource
+        id="pairOffer"
+        initial="{null}"
+        subscribe="{window.bramSubscribePairOffer()}" />
+      <!-- session-groups: message on its own full-width line, the buttons
+           below it, wrapping when the pane is narrow
+           (https://www.xmlui.org/docs/reference/components/Stack#wrapcontent).
+           On 2026-10-28 the offer squeezed its message into a narrow column. -->
+      <VStack
+        when="{!!pairOffer.value}"
+        gap="$space-1"
+        paddingHorizontal="$space-2"
+        paddingVertical="$space-1"
+        backgroundColor="$color-info-50"
+        border="1px solid $color-info-200"
+        borderRadius="$borderRadius">
+        <Text
+          fontSize="$fontSize-sm"
+          value="{pairOffer.value &amp;&amp; pairOffer.value.message}" />
+        <HStack gap="$space-2" wrapContent="true" verticalAlignment="center">
+          <Button
+            label="{pairOffer.value &amp;&amp; pairOffer.value.keepLabel}"
+            tooltip="{pairOffer.value &amp;&amp; pairOffer.value.keepTooltip}"
+            size="xs"
+            onClick="window.__bramPairOfferKeep(pairOffer.value, toast)" />
+          <!-- new-session-switch-starts-fresh-partner: a fast Keep click once
+               paired a new session with last release's (2026-10-08). The
+               group's name now says what Add joins, so Add leads. -->
+          <Button
+            label="{pairOffer.value &amp;&amp; pairOffer.value.actionLabel}"
+            tooltip="{pairOffer.value &amp;&amp; pairOffer.value.actionTooltip}"
+            variant="outlined"
+            size="xs"
+            onClick="window.__bramPairOfferStart(pairOffer.value)" />
+          <Button
+            label="Dismiss"
+            variant="ghost"
+            size="xs"
+            onClick="window.__bramPairOfferDismiss(pairOffer.value)" />
+        </HStack>
+      </VStack>
       <!-- The hot TextArea is isolated from this App-scope footer. Props flow
            down only when provider state changes; the low-frequency Skills
            request flows up as a component event. -->
@@ -891,135 +1663,20 @@
       <!-- Subagent chips strip (surface-subagent-activity-in-pane):
            shown only when the active session has subagents. Clicking a
            chip swaps the Transcript viewport to that agent's stream;
-           Main swaps back. Placement per approval feedback: footer,
-           below the message box, above the session-info line. Capped at
+           Main swaps back. Placement: on the session-info line below,
+           between the session text and the index status
+           (subagent-chips-on-session-line; it had its own row). Capped at
            the 3 most recently started agents; older ones collapse into
            the rightmost "+N more" dropdown so a subagent-heavy session
            can't crowd the footer. Tooltips carry type, description, and
            the model the subagent ran on. -->
-      <HStack
-        when="{window.__bramVisibleFooterAgents(footerAgents.value, dismissedAgentIds).length > 0 || (window.__bramDismissedInRoster ? window.__bramDismissedInRoster(footerAgents.value, dismissedAgentIds).length : 0) > 0}"
-        width="100%"
-        horizontalAlignment="center"
-        gap="$space-1"
-        paddingHorizontal="$space-1"
-        verticalAlignment="center">
-        <!-- Bold the chip whose stream the Transcript is currently showing
-             (App-scope transcriptAgentId): fontWeight-Button theme var per
-             https://www.xmlui.org/docs/reference/components/Button#styling.
-             bold-chip-static-theme-values: the first attempt bound a DYNAMIC
-             expression as the Theme var's value (mixing a raw 'bold' with a
-             '$token' string) and was never observed working — theme vars are
-             not reliably reactive and expression-produced token strings are
-             not reliably resolved. So: two when=-branched wrappers with
-             STATIC literal values; reactivity rides when= remounting, the
-             guaranteed path. Weight only, orthogonal to the running-state
-             variant/themeColor bindings below. -->
-        <Theme when="{transcriptAgentId === ''}" fontWeight-Button="$fontWeight-bold">
-          <Button
-            label="Main"
-            size="xs"
-            variant="outlined"
-            tooltip="{window.__bramMainChipTooltip ? window.__bramMainChipTooltip(footerAgents.value) : 'Show the main conversation in the Transcript tab'}"
-            onClick="transcriptAgentId = ''; window.__bramSetVisibleRange(null); navigate('/transcript')" />
-        </Theme>
-        <Button
-          when="{transcriptAgentId !== ''}"
-          label="Main"
-          size="xs"
-          variant="outlined"
-          tooltip="{window.__bramMainChipTooltip ? window.__bramMainChipTooltip(footerAgents.value) : 'Show the main conversation in the Transcript tab'}"
-          onClick="transcriptAgentId = ''; window.__bramSetVisibleRange(null); navigate('/transcript')" />
-        <!-- One continuous reverse-chron read: newest chip leftmost (after
-             Main), then the dropdown continues newest→oldest top-down. Each
-             chip pairs its label with a ghost ✕ that appends the agentId to
-             dismissedAgentIds (dismissible-subagent-chips); dismissing a
-             visible chip promotes the next agent up from the dropdown. The
-             Main chip is intentionally never dismissible. -->
-        <Items data="{window.__bramVisibleFooterAgents(footerAgents.value, dismissedAgentIds).slice(-3).reverse()}">
-          <HStack gap="0" verticalAlignment="center">
-            <!-- surface-delegated-work-in-flight: the ● glyph
-                 (__bramAgentChipLabel) was the only truthful signal that a
-                 subagent is still running, and it read as the quietest
-                 pixel on the page. A running chip now goes solid+primary
-                 (filled, accent) instead of the quiet outlined+secondary a
-                 finished chip keeps — Button's own themeColor/variant
-                 props, no new component. -->
-            <!-- Same static-value bolding as the Main chip above, keyed to
-                 this chip's own agentId (see bold-chip-static-theme-values
-                 comment there for why the dynamic form failed). -->
-            <Theme when="{transcriptAgentId === $item.agentId}" fontWeight-Button="$fontWeight-bold">
-              <Button
-                label="{window.__bramAgentChipLabel($item)}"
-                size="xs"
-                variant="{($item.state || ($item.finished ? 'finished' : 'running')) === 'running' ? 'solid' : 'outlined'}"
-                themeColor="{($item.state || ($item.finished ? 'finished' : 'running')) === 'finished' ? 'secondary' : 'primary'}"
-                tooltip="{(window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
-                onClick="transcriptAgentId = $item.agentId; window.__bramSetVisibleRange(null); navigate('/transcript')" />
-            </Theme>
-            <Button
-              when="{transcriptAgentId !== $item.agentId}"
-              label="{window.__bramAgentChipLabel($item)}"
-              size="xs"
-              variant="{($item.state || ($item.finished ? 'finished' : 'running')) === 'running' ? 'solid' : 'outlined'}"
-              themeColor="{($item.state || ($item.finished ? 'finished' : 'running')) === 'finished' ? 'secondary' : 'primary'}"
-              tooltip="{(window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
-              onClick="transcriptAgentId = $item.agentId; window.__bramSetVisibleRange(null); navigate('/transcript')" />
-            <Button
-              label="✕"
-              size="xs"
-              variant="ghost"
-              tooltip="Dismiss this subagent — restore it later from the hidden menu"
-              onClick="dismissedAgentIds = window.__bramDismissAgent(dismissedAgentIds, $item.agentId)" />
-          </HStack>
-        </Items>
-        <!-- Overflow MenuItems deliberately do NOT get the fontWeight-Button
-             bolding above — a collapsed agent's selection state still lives
-             in its session-info line, the same "selection lives in the
-             session line" rationale that predates this bolding change. -->
-        <DropdownMenu
-          when="{window.__bramVisibleFooterAgents(footerAgents.value, dismissedAgentIds).length > 3}"
-          label="{'+' + (window.__bramVisibleFooterAgents(footerAgents.value, dismissedAgentIds).length - 3) + ' more'}"
-          alignment="end"
-          triggerButtonVariant="outlined">
-          <Items data="{window.__bramVisibleFooterAgents(footerAgents.value, dismissedAgentIds).slice(0, -3).reverse()}">
-            <MenuItem
-              label="{window.__bramAgentChipLabel($item)}"
-              tooltip="{(window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
-              onClick="transcriptAgentId = $item.agentId; window.__bramSetVisibleRange(null); navigate('/transcript')" />
-          </Items>
-        </DropdownMenu>
-        <!-- Recover dismissed subagents (subagent-dismiss-recoverable): shown
-             only while the live roster still contains dismissed agents. Each
-             entry restores that pane; Restore all clears the set. Reachable
-             even when every subagent is hidden, because the strip's when also
-             opens for hidden-in-roster agents. -->
-        <DropdownMenu
-          when="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(footerAgents.value, dismissedAgentIds).length : 0) > 0}"
-          label="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(footerAgents.value, dismissedAgentIds).length : 0) + ' hidden'}"
-          alignment="end"
-          triggerButtonVariant="ghost">
-          <Items data="{window.__bramDismissedInRoster ? window.__bramDismissedInRoster(footerAgents.value, dismissedAgentIds).slice().reverse() : []}">
-            <MenuItem
-              label="{'↩ ' + window.__bramAgentChipLabel($item)}"
-              tooltip="{'Restore ' + (window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
-              onClick="dismissedAgentIds = window.__bramRestoreAgent(dismissedAgentIds, $item.agentId)" />
-          </Items>
-          <MenuItem
-            label="Restore all"
-            onClick="dismissedAgentIds = window.__bramRestoreAllAgents()" />
-        </DropdownMenu>
-      </HStack>
-      <!-- Session info with the transcript viewport (Main / subagent)
-           reported after the provider token — selection lives here, not
-           in chip styling, so dropdown-overflow agents indicate the same
-           way. helpers.js and this markup hot-serve together from disk,
-           so the parts helper is bound directly (the old
-           rebuilt-helpers fallback predated the disk-serving proof). -->
-      <!-- switch-to-transcript-on-action: the bottom compound — new-below
-           chip FIRST (most salient) in a fixed-width slot so the rest of
-           the line never jitters as the chip appears, disappears, or its
-           count changes; then session info; indexing flush right.
+      <!-- Session info: it describes the session, and selection lives in
+           the chips (subagent-chips-show-selection). -->
+      <!-- The bottom compound: session info flush left, with the index
+           count joined to it by the same " · " separator; the new-below
+           chip at the right end, in a fixed-width slot so nothing jitters
+           as it appears, disappears or its count changes
+           (composer-addressee-hugs-box, Jon; the chip used to come first).
            SpaceFiller is the sanctioned ends-alignment idiom
            (xmlui.org/docs/howto/align-items-to-row-ends-with-spacefiller). -->
       <HStack
@@ -1027,6 +1684,130 @@
         width="100%"
         verticalAlignment="center"
         paddingHorizontal="$space-1">
+        <!-- One Markdown paragraph (composer-addressee-hugs-box, Jon): the
+             index count joined by the same " · " separator, and a narrow
+             pane wraps it at word boundaries like a sentence. As separate
+             Text items under HStack wrapContent it broke per item. The
+             string, with session names escaped, comes from
+             __bramFooterStatusMarkdown; the line from __bramFooterSessionLine.
+             Sizing and spacing via Markdown's theme vars
+             (https://www.xmlui.org/docs/reference/components/Markdown#styling). -->
+        <!-- subagent-chips-on-session-line (Jon): the subagent chips, which
+             had their own centered row above, sit on this line between the
+             session text and the index status. The index status stays last
+             because "Indexing…" is transient. Buttons can't live inside
+             Markdown, so the line is three items in a wrapping row: the
+             session Markdown (no index), " · " + chips, " · " + index.
+             https://www.xmlui.org/docs/howto/wrap-items-across-multiple-rows -->
+        <HStack width="*" wrapContent="true" gap="$space-1" verticalAlignment="center">
+          <Theme fontSize-Text-markdown="$fontSize-sm" textColor-Text="$textColor-secondary"
+                 marginTop-Text-markdown="0" marginBottom-Text-markdown="0">
+            <Markdown
+              interpolateBindings="false"
+              allowHtml="false"
+              content="{window.__bramFooterStatusMarkdown(window.__bramFooterSessionLine(window.__bramCurrentSessionOf(footerSessions.value), sessionRoster), null)}" />
+          </Theme>
+          <!-- session-context-pane: the context figure, after the session text. -->
+          <FooterSessionContext sessionTitle="{window.__bramSessionContextTitle(window.__bramCurrentSessionOf(footerSessions.value))}" />
+          <HStack
+            when="{window.__bramVisibleFooterAgents(sessionRoster, dismissedAgentIds).length > 0 || (window.__bramDismissedInRoster ? window.__bramDismissedInRoster(sessionRoster, dismissedAgentIds).length : 0) > 0}"
+            gap="$space-1"
+            wrapContent="true"
+            verticalAlignment="center">
+            <!-- footer-transcript-chips-wrap-centered: wrapContent lets chips flow
+                 onto another row instead of squeezing; the two DropdownMenus use a
+                 triggerTemplate Button size="xs" so they match the chips.
+                 https://www.xmlui.org/docs/howto/wrap-items-across-multiple-rows
+                 https://www.xmlui.org/docs/reference/components/DropdownMenu#triggertemplate -->
+            <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="· Transcripts:" />
+            <!-- subagent-chips-show-selection: one signal per axis. Selection
+                 is the fill: the chip whose stream the Transcript is showing
+                 (App-scope transcriptAgentId) is solid, the rest outlined, Main
+                 included. Activity is the glyph (__bramAgentChipLabel,
+                 __bramMainChipLabel), plus secondary color once finished.
+                 https://www.xmlui.org/docs/reference/components/Button#variant -->
+            <Button
+              label="{window.__bramMainChipLabel(mainAgentStatus.value)}"
+              size="xs"
+              variant="{transcriptAgentId === '' ? 'solid' : 'outlined'}"
+              tooltip="{window.__bramMainChipTooltip ? window.__bramMainChipTooltip(sessionRoster) : 'Show the main conversation in the Transcript tab'}"
+              onClick="transcriptAgentId = ''; window.__bramSetVisibleRange(null); navigate('/transcript')" />
+            <!-- One continuous reverse-chron read: newest chip leftmost (after
+                 Main), then the dropdown continues newest→oldest top-down. Each
+                 chip pairs its label with a ghost ✕ that appends the agentId to
+                 dismissedAgentIds (dismissible-subagent-chips); dismissing a
+                 visible chip promotes the next agent up from the dropdown. The
+                 Main chip is intentionally never dismissible. A selection from
+                 the dropdown takes a chip (__bramFooterChipAgents). -->
+            <Items data="{window.__bramFooterChipAgents(sessionRoster, dismissedAgentIds, transcriptAgentId)}">
+              <HStack gap="0" verticalAlignment="center">
+                <Button
+                  label="{window.__bramAgentChipLabel($item)}"
+                  size="xs"
+                  variant="{transcriptAgentId === $item.agentId ? 'solid' : 'outlined'}"
+                  themeColor="{$item.state === 'finished' ? 'secondary' : 'primary'}"
+                  tooltip="{(window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
+                  onClick="transcriptAgentId = $item.agentId; window.__bramSetVisibleRange(null); navigate('/transcript')" />
+                <Button
+                  label="✕"
+                  size="xs"
+                  variant="ghost"
+                  tooltip="Dismiss this subagent — restore it later from the hidden menu"
+                  onClick="dismissedAgentIds = window.__bramDismissAgent(dismissedAgentIds, $item.agentId)" />
+              </HStack>
+            </Items>
+            <DropdownMenu
+              when="{window.__bramVisibleFooterAgents(sessionRoster, dismissedAgentIds).length > 3}"
+              label="{'+' + (window.__bramVisibleFooterAgents(sessionRoster, dismissedAgentIds).length - 3) + ' more'}"
+              alignment="end">
+              <property name="triggerTemplate">
+                <Button
+                  size="xs"
+                  variant="outlined"
+                  icon="chevrondown"
+                  iconPosition="end"
+                  label="{'+' + (window.__bramVisibleFooterAgents(sessionRoster, dismissedAgentIds).length - 3) + ' more'}" />
+              </property>
+              <Items data="{window.__bramFooterOverflowAgents(sessionRoster, dismissedAgentIds, transcriptAgentId)}">
+                <MenuItem
+                  label="{window.__bramAgentChipLabel($item)}"
+                  tooltip="{(window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
+                  onClick="transcriptAgentId = $item.agentId; window.__bramSetVisibleRange(null); navigate('/transcript')" />
+              </Items>
+            </DropdownMenu>
+            <!-- Recover dismissed subagents (subagent-dismiss-recoverable): shown
+                 only while the live roster still contains dismissed agents. Each
+                 entry restores that pane; Restore all clears the set. Reachable
+                 even when every subagent is hidden, because the strip's when also
+                 opens for hidden-in-roster agents. -->
+            <DropdownMenu
+              when="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(sessionRoster, dismissedAgentIds).length : 0) > 0}"
+              label="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(sessionRoster, dismissedAgentIds).length : 0) + ' hidden'}"
+              alignment="end">
+              <property name="triggerTemplate">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="chevrondown"
+                  iconPosition="end"
+                  label="{(window.__bramDismissedInRoster ? window.__bramDismissedInRoster(sessionRoster, dismissedAgentIds).length : 0) + ' hidden'}" />
+              </property>
+              <Items data="{window.__bramDismissedInRoster ? window.__bramDismissedInRoster(sessionRoster, dismissedAgentIds).slice().reverse() : []}">
+                <MenuItem
+                  label="{'↩ ' + window.__bramAgentChipLabel($item)}"
+                  tooltip="{'Restore ' + (window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
+                  onClick="dismissedAgentIds = window.__bramRestoreAgent(dismissedAgentIds, $item.agentId)" />
+              </Items>
+              <MenuItem
+                label="Restore all"
+                onClick="dismissedAgentIds = window.__bramRestoreAllAgents(dismissedAgentIds, sessionRoster)" />
+            </DropdownMenu>
+          </HStack>
+          <FooterIndexLabel />
+        </HStack>
+        <!-- composer-addressee-hugs-box (Jon): the chip slot moved from the
+             line's start to its end, so the status sits flush left and does
+             not shift when the chip appears. -->
         <!-- Gentle pulse while the agent is done and this content is
              unlooked-at — the ActivitySparkline's animation idiom. The
              animation rides the wrapping HStack, the sparkline's proven
@@ -1045,41 +1826,8 @@
             size="xs"
             variant="outlined"
             tooltip="New transcript content — jump to the live edge"
-            onClick="window.__bramUnseenJump(); navigate('/transcript')" />
+            onClick="navigate(window.__bramUnseenChipClick())" />
         </HStack>
-        <!-- Three segments, bold viewport name in the middle — "Main" or
-             the subagent's description carries the tie to the chip strip,
-             so IT gets the weight, not the chrome around it (Jon,
-             2026-09-07: "I want Main and Reinstate debounce probe to be
-             bold in the bottom row"). Segmentation lives in
-             __bramFooterSessionLineParts; gap=0 so only the segments' own
-             spaces separate them. fontWeight is a Text styling prop:
-             https://docs.xmlui.org/components/Text -->
-        <HStack gap="0" verticalAlignment="center">
-          <Text
-            fontSize="$fontSize-sm"
-            color="$textColor-secondary"
-            maxLines="1"
-            value="{window.__bramFooterSessionLineParts(window.__bramCurrentSessionOf(footerSessions.value), transcriptAgentId, footerAgents.value).pre}" />
-          <Text
-            fontSize="$fontSize-sm"
-            color="$textColor-secondary"
-            fontWeight="$fontWeight-bold"
-            maxLines="1"
-            value="{window.__bramFooterSessionLineParts(window.__bramCurrentSessionOf(footerSessions.value), transcriptAgentId, footerAgents.value).bold}" />
-          <Text
-            fontSize="$fontSize-sm"
-            color="$textColor-secondary"
-            maxLines="1"
-            value="{window.__bramFooterSessionLineParts(window.__bramCurrentSessionOf(footerSessions.value), transcriptAgentId, footerAgents.value).post}" />
-        </HStack>
-        <SpaceFiller />
-        <Text
-          when="{footerIndexStatus.value &amp;&amp; window.__bramFooterIndexLabel(footerIndexStatus.value)}"
-          fontSize="$fontSize-sm"
-          color="$textColor-secondary"
-          maxLines="1"
-          value="{window.__bramFooterIndexLabel(footerIndexStatus.value)}" />
       </HStack>
       <!-- Passive send-ledger note — in the sticky footer so it's always
            visible. Text comes from the host ledger's resolved outcomes;
@@ -1095,9 +1843,35 @@
         borderTop="1px solid $color-info-200">
         <HStack gap="$space-2" verticalAlignment="center">
           <Text
+            when="{!window.__bramSendLedgerNoticeStatusTail(sendLedgerDs.value, sendNoticeDismissed)}"
             fontSize="$fontSize-sm"
             width="*"
             value="{window.__bramSendLedgerNotice(sendLedgerDs.value, sendNoticeDismissed)}" />
+          <!-- link-send-notices-to-status: notices that point at the send
+               ledger end in a real Link to /status.
+               https://www.xmlui.org/docs/reference/components/Link -->
+          <HStack
+            when="{window.__bramSendLedgerNoticeStatusTail(sendLedgerDs.value, sendNoticeDismissed)}"
+            width="*"
+            gap="$space-1"
+            wrapContent="true">
+            <Text
+              fontSize="$fontSize-sm"
+              value="{window.__bramSendLedgerNotice(sendLedgerDs.value, sendNoticeDismissed)}" />
+            <Link to="/status" label="Status" />
+            <Text
+              fontSize="$fontSize-sm"
+              value="{window.__bramSendLedgerNoticeStatusTail(sendLedgerDs.value, sendNoticeDismissed)}" />
+          </HStack>
+          <!-- interrupted-notice-resend-button: Go on asks for the answer to
+               an interrupted reply; the agent already has the message.
+               https://www.xmlui.org/docs/reference/components/Button -->
+          <Button
+            when="{window.__bramSendLedgerNoticeGoOn(sendLedgerDs.value, sendNoticeDismissed)}"
+            label="Go on"
+            size="xs"
+            tooltip="Ask the agent to answer the message the Esc interrupted"
+            onClick="sendNoticeDismissed = window.__bramSendLedgerGoOn(sendLedgerDs.value)" />
           <Button
             label="✕"
             variant="ghost"
@@ -1106,64 +1880,12 @@
             onClick="sendNoticeDismissed = window.__bramDismissSendNotice(window.__bramSendLedgerNoticeKey(sendLedgerDs.value))" />
         </HStack>
       </VStack>
-      <!-- Terminal-attention banner (issue-234): fires only when the host
-           detector is active AND the terminal pane is hidden (derived in
-           the bramSubscribeTerminalAttention bridge, helpers.js). No
-           dismiss button by design — it clears itself on PTY activity
-           (host-side) or when the terminal becomes visible (client-side
-           join), so there is nothing to hand-dismiss. -->
-      <VStack
-        when="{terminalAttentionEvt.value &amp;&amp; terminalAttentionEvt.value.active}"
-        padding="$space-2"
-        gap="$space-1"
-        backgroundColor="$color-warn-50"
-        borderTop="1px solid $color-warn-200">
-        <HStack gap="$space-2" verticalAlignment="center">
-          <Text
-            fontSize="$fontSize-sm"
-            width="*"
-            color="$color-warn-700"
-            value="The terminal is waiting at a prompt Bram can't answer." />
-          <Button
-            label="Open terminal"
-            variant="outlined"
-            size="xs"
-            onClick="window.__bramOpenTerminalForAttention()" />
-        </HStack>
-      </VStack>
-      <!-- Compaction-in-progress banner (compaction-in-progress-banner):
-           fires when the host's CompactionTracker sees the live PTY tail
-           CONTAINS the provider's "Compacting conversation" progress line
-           AND the terminal pane is hidden (derived in the
-           bramSubscribeCompaction bridge, helpers.js). This is a
-           text-PRESENCE detector, not terminal_attention's byte-silence
-           one — compaction actively prints a spinner, so it auto-clears
-           the moment the tail no longer shows that line (compaction
-           finished). Informational, not a warning: compaction is
-           autonomous and needs no answer, so this uses the info palette
-           (not warn) and, unlike the terminal-attention banner above,
-           carries a ✕ dismiss (send-ledger-notice idiom) that hides only
-           the current episode — a later compaction re-shows it. -->
-      <VStack
-        when="{compactionEvt.value &amp;&amp; compactionEvt.value.active}"
-        padding="$space-2"
-        gap="$space-1"
-        backgroundColor="$color-info-50"
-        borderTop="1px solid $color-info-200">
-        <HStack gap="$space-2" verticalAlignment="center">
-          <Text
-            fontSize="$fontSize-sm"
-            width="*"
-            color="$color-info-700"
-            value="Compacting context — the agent will resume shortly." />
-          <Button
-            label="✕"
-            variant="ghost"
-            size="xs"
-            tooltip="Dismiss this notice"
-            onClick="window.__bramDismissCompaction()" />
-        </HStack>
-      </VStack>
+      <!-- Terminal-attention banner (issue-234): TerminalAttentionBanner.xmlui
+           owns its source (pane-sources-move-to-their-readers). -->
+      <TerminalAttentionBanner />
+      <!-- Compaction-in-progress banner: CompactionBanner.xmlui owns its
+           source (pane-sources-move-to-their-readers). -->
+      <CompactionBanner />
       <!-- issue-231 footer tips: one context-driven, dismissible Tip line at
            the footer bottom, picked by window.__bramPickTip from the settings
            snapshot. Re-picks on mount and on footerTipTick bumps; Next skips
@@ -1210,6 +1932,7 @@
           tooltip="{window.__bramTipDismissTooltip ? window.__bramTipDismissTooltip() : 'Dismiss this tip'}"
           onClick="footerTipTick = window.__bramDismissTip((window.__bramPickTip(footerTipSettings.value, footerSessions.value, footerTipTick) || {}).id, footerTipTick)" />
       </HStack>
+    </VStack>
     </VStack>
     </Theme>
   </Footer>

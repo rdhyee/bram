@@ -1,7 +1,8 @@
 <Component
   name="Worklist"
   var.expandedKeys="{window.__bramRestoreWorklist2Expansion($queryParams.expand)}"
-  var.diffKeys="{[]}"
+  var.worklistPendingOrder="{null}"
+  var.diffKeys="{window.__bramRestoreWorklist2DiffKeys()}"
   var.diffScopes="{{}}"
   var.hunkNavKeys="{{}}"
   var.worklist2Feedback="{{}}"
@@ -26,6 +27,13 @@
        state transfer, 2026-08-20). Chevron Button + when-bound body per
        https://www.xmlui.org/docs/howto/keep-per-item-state-in-a-loop —
        the old tab's proven shape. -->
+  <!-- issue-419-header-from-membership: the files table's ⓘ explanations.
+       One dialog for every cell; each ⓘ passes {title, body} to open(),
+       read here as $param
+       (https://www.xmlui.org/docs/reference/components/ModalDialog#open). -->
+  <ModalDialog id="fileCellInfoDialog" title="{$param &amp;&amp; $param.title}">
+    <Markdown content="{($param &amp;&amp; $param.body) || ''}" />
+  </ModalDialog>
   <DataSource
     id="worklist"
     url="/__worklist"
@@ -122,6 +130,12 @@
     id="overlapFocus"
     initial="{window.__bramOverlapFocus}"
     subscribe="{window.bramSubscribeOverlapFocus()}" />
+  <!-- review-overlaps-optional-setting: Settings → "Review overlaps in the
+       Worklist" (default off). Pushed, so the header follows the switch live. -->
+  <PushSource
+    id="reviewOverlapsPref"
+    initial="{window.__bramReviewOverlapsEnabled()}"
+    subscribe="{window.bramSubscribeReviewOverlaps()}" />
   <!-- issue-278: publish the selection so the Footer's gate bar can read it.
        The gate row is moving to the Footer because that is the one surface
        this App layout pins ("vertical-sticky ... the footer sticks to the
@@ -168,8 +182,82 @@
        the last-exchange dock it fed (sole consumer). The helpers.js
        projected-turns machinery stays — dormant here, still the transport
        other surfaces could subscribe to. -->
-  <VStack padding="$space-4" gap="$space-3">
+  <!-- freestyle-mode-pane: mode comes from /__enhance/status, which only
+       Main.xmlui bound; a peer-style DataSource here (refetched when a
+       /__mode choice lands, via the shared runEnhanceSetup pane action)
+       keeps the board markup below untouched except for its `when`. -->
+  <DataSource id="enhanceMode" url="/__enhance/status" />
+  <PushSource
+    id="modeChosenAct"
+    initial="{null}"
+    subscribe="{window.__bramSubscribePaneAction('runEnhanceSetup')}" />
+  <ChangeListener
+    listenTo="{modeChosenAct.value &amp;&amp; modeChosenAct.value.tick}"
+    onDidChange="() => { if (modeChosenAct.value &amp;&amp; !modeChosenAct.value.busy) enhanceMode.refetch(); }" />
+  <VStack
+    when="{enhanceMode.value &amp;&amp; enhanceMode.value.mode === 'freestyle'}"
+    padding="$space-4"
+    height="{$props.embedded ? 'auto' : '*'}"
+    gap="$space-3">
+    <Text>This folder is in freestyle mode: you work with the agent directly, in the message box or the terminal, with no Worklist in between. Switch to workflow when you want changes proposed and committed through one.</Text>
+    <!-- worklist-freestyle-note-why-switch (Jon, 2026-11-23): the sentence
+         above says what switching does; this one says why anyone would. -->
+    <Text><Text inline="true" fontWeight="$fontWeight-bold" value="Why switch?" /> In a longer session with more complex analysis the Worklist helps you organize subtasks and complete them in an orderly and accountable way. The Worklist also enables you to conserve tokens by starting new sessions that wake up with focused context courtesy of the Worklist.</Text>
+    <Text when="{window.__bramProjectFolderIs(enhanceMode.value, 'not-git')}" value="This folder has no git repository; switching creates one." />
+    <HStack>
+      <Button label="{window.__bramSwitchToWorkflowLabel(enhanceMode.value)}" onClick="window.__bramChooseMode('workflow')" />
+    </HStack>
+  </VStack>
+  <!-- Until the mode is chosen the chooser at the top of the pane is the
+       way in; the board waits (Jon's screenshot, 2026-11-22: "+ New item"
+       and "(no items)" under the chooser). -->
+  <VStack
+    when="{enhanceMode.value &amp;&amp; enhanceMode.value.mode === 'undecided'}"
+    padding="$space-4"
+    height="{$props.embedded ? 'auto' : '*'}"
+    gap="$space-3">
+    <Text>The Worklist starts once you choose how to work in this folder, at the top of this pane.</Text>
+  </VStack>
+  <!-- worklist-footer-pane-gate-overlap (Jon, 2026-11-24, screenshot): the
+       star root is for the bounded Worklist Page. Mounted in the Footer's
+       max-height pane (Main.xmlui, embedded="{true}") the star resolved to a
+       fraction of the pane with overflow visible, so the gate bar sat at the
+       pane's bottom edge while the board ran on behind it (measured with the
+       vendored bundle in WebKit and Chromium; the item's draft has the
+       table). `auto` there restores the pre-sweep layout: the pane scrolls
+       as a whole and the gate bar follows the last row. -->
+  <VStack
+    when="{!(enhanceMode.value &amp;&amp; (enhanceMode.value.mode === 'freestyle' || enhanceMode.value.mode === 'undecided'))}"
+    padding="$space-4"
+    height="{$props.embedded ? 'auto' : '*'}"
+    gap="$space-3">
+    <PinnedHeader gap="$space-3">
+    <property name="headerTemplate">
     <HStack gap="$space-3" verticalAlignment="center" paddingBottom="$space-2">
+      <!-- worklist-select-all-checkbox: one click selects every row, so
+           Do recommended lights without ticking each one (Jon, 2026-11-12).
+           In the header row, so it costs no vertical space. Same assignment
+           as the row boxes; disabled when they are. Driven by click, not
+           didChange: initialValue moves when rows are ticked by hand, and a
+           programmatic flip must never clear the selection. No `label`: a
+           labelled Checkbox stretched across the header and pushed the
+           title to the far right, so "All" is a plain Text beside it.
+           https://www.xmlui.org/docs/reference/components/Checkbox -->
+      <Checkbox
+        when="{!!(worklist.value &amp;&amp; worklist.value.items &amp;&amp; worklist.value.items.length)}"
+        initialValue="{window.__bramW2AllSelected(worklist.value &amp;&amp; worklist.value.items, worklist2Selected)}"
+        indeterminate="{window.__bramW2SomeSelected(worklist.value &amp;&amp; worklist.value.items, worklist2Selected)}"
+        enabled="{window.__bramWorklist2RowSelectable(inflightClaim.value)}"
+        onClick="worklist2Selected = window.__bramW2SelectAll(worklist.value &amp;&amp; worklist.value.items, worklist2Selected)" />
+      <!-- The tooltip sits on the label, not the Checkbox: a Checkbox with a
+           tooltip throws on every focus and blur (Toggle calls the Tooltip
+           trigger's composed handlers with no event),
+           https://github.com/xmlui-org/xmlui/issues/3958. Move it back once
+           that's fixed. -->
+      <Text
+        when="{!!(worklist.value &amp;&amp; worklist.value.items &amp;&amp; worklist.value.items.length)}"
+        tooltip="Select every item"
+        value="All" />
       <H2>Worklist</H2>
       <!-- Parity: + New item. Inline ask (the old tab's dialog distilled):
            items are proposed by the agent; this composes that ask. -->
@@ -177,6 +265,13 @@
         label="+ New item"
         size="xs"
         onClick="worklist2NewItemOpen = !worklist2NewItemOpen" />
+      <!-- nav-primary-list-and-more-group: History lives under More in the
+           nav; this is the discoverable way in. -->
+      <Button
+        label="History"
+        size="xs"
+        tooltip="Open the Worklist history: what landed and why (also under More in the nav)"
+        onClick="navigate('/history')" />
       <!-- issue-278 rung 1: the board states its own overlap total, so a
            reader knows the per-row marks are exhaustive without reading every
            row. Says "no shared files" when there are none - the absence is
@@ -192,6 +287,7 @@
            one file. -->
       <SpaceFiller />
       <Text
+        when="{reviewOverlapsPref.value === true}"
         fontSize="$fontSize-sm"
         color="$textColor-secondary"
         width="*"
@@ -199,12 +295,15 @@
         overflowMode="flow"
         value="{window.__bramOverlapHeaderLine(worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}" />
       <Button
-        when="{window.__bramOverlapAny(worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}"
+        when="{window.__bramOverlapReviewShown(reviewOverlapsPref.value, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}"
         label="{worklist2OverlapOpen ? 'Hide overlaps' : 'Review overlaps'}"
         variant="ghost"
         size="xs"
         onClick="worklist2OverlapOpen = window.__bramOverlapToggleOpen(worklist2OverlapOpen)" />
     </HStack>
+    </property>
+    <!-- pinned-header-standard-everywhere: the heading row stays put; the
+         board (overlap index, composer, rows) scrolls in PinnedHeader's body. -->
     <!-- issue-278 rung 2: the overlap index. One disclosure owns the graph,
          so a row never has to render its peer set - at twenty dense items that
          is the same news twenty times. Ordered HAZARD BEFORE POPULARITY by
@@ -219,12 +318,12 @@
          "No data available" table with no control left to close it
          (observed post-teardown, 2026-08-24). -->
     <VStack
-      when="{worklist2OverlapOpen &amp;&amp; window.__bramOverlapAny(worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}"
+      when="{worklist2OverlapOpen &amp;&amp; window.__bramOverlapReviewShown(reviewOverlapsPref.value, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}"
       gap="$space-1"
       padding="$space-3"
       border="1px solid $color-surface-200"
       borderRadius="$borderRadius">
-      <Text fontWeight="$fontWeight-bold" value="Shared files" />
+      <Text fontWeight="$fontWeight-bold" value="Files several items touch" />
       <!-- Table with proportional Columns, not hand-rolled HStacks with fixed
            rem widths. The hand-rolled version wasted horizontal space on every
            row (a 22rem FILE column for paths that are mostly shorter) and then
@@ -258,6 +357,11 @@
            cell wrappers because Table has no row-click event yet (the
            xmlui-side board is proposing one; collapse to onRowClick when
            it lands). The cell tint doubles as the pinned-row cue. -->
+      <!-- table-headers-explained: the columns' little-i, beside the table
+           (a Column header takes no markup), through the files table's
+           {title, body} dialog. https://www.xmlui.org/docs/reference/components/Column -->
+      <Button icon="info" size="xs" variant="ghost" label="What the columns mean"
+        onClick="fileCellInfoDialog.open(window.__bramColumnInfo('worklistOverlaps'))" />
       <Table
         data="{window.__bramOverlapDisplayIndex(worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}"
         onRowEnter="(item) => window.__bramSetOverlapFocus(item.claimants)"
@@ -302,7 +406,7 @@
              "files expected to change" header below (expected vs changed,
              the same tense problem). Until then the two-tense label plus the
              per-row `· planned` marker carry the distinction. -->
-        <Column header="planned / claimed by" width="3*">
+        <Column header="which items" width="3*">
           <HStack
             width="100%"
             cursor="pointer"
@@ -387,7 +491,33 @@
       color="$textColor-secondary">
       (no items)
     </Text>
-    <Items data="{worklist.value &amp;&amp; worklist.value.items ? worklist.value.items : []}">
+    <!-- issue-406-offer-to-clear-landed-rows: rows whose work was committed
+         outside the Worklist, offered for clearing in one click. The host
+         re-verifies each (POST /__worklist/clear-landed) and prunes only
+         those; the board refetches on worklist-changed. The rows it would
+         clear are tinted whenever the offer shows (Jon: "we need a stronger
+         indication of which row or rows apply"; then "we should not be
+         relying on hovering the button"). Peer for the binding:
+         Context.xmlui's warn-100 / transparent backgroundColor. -->
+    <HStack
+      when="{!!window.__bramLandedNote(worklist.value)}"
+      gap="$space-2"
+      verticalAlignment="center">
+      <!-- landed-row-clear-button: the count only; each flagged row has its
+           own Clear. -->
+      <Text color="$textColor-secondary" value="{window.__bramLandedNote(worklist.value)}" />
+    </HStack>
+    <!-- worklist-drag-reorder-and-link-labels: drag the ⋮⋮ grip to reorder.
+         DndItems is the vendored xmlui-dnd-list extension the Queue uses
+         (dce8049); it keys rows by item id, so a row's checkbox and
+         expansion follow its item through a drag. The host persists the
+         order (POST /__worklist/reorder). Until the board refetches,
+         worklistPendingOrder holds the dropped order so the row doesn't
+         snap back; it's ignored once the board's version moves on. -->
+    <DndItems
+      data="{window.__bramWorklistOrdered(worklist.value, worklistPendingOrder)}"
+      dragHandle="true"
+      onReorder="(newOrder) => worklistPendingOrder = window.__bramWorklistReorder(newOrder, worklist.value)">
       <!-- Row separation (review 2026-08-20): breathing room between
            items, which matters most when rows are expanded. Tightened
            2026-08-24 from $space-4 to $space-2 — with the stage glyph column
@@ -398,7 +528,8 @@
       <VStack
         gap="$space-1"
         paddingBottom="$space-2"
-        testId="worklist-row-{$item.id}">
+        backgroundColor="{window.__bramLandedRowTint($item)}"
+        automationId="worklist-row-{$item.id}">
         <!-- worklist2-remove-expander-chrome: no indicator glyphs (History's
              chrome-free section headers are the precedent); the header line
              itself is the toggle. The selection Checkbox sits OUTSIDE the
@@ -507,8 +638,14 @@
                L449) always pointed to; the earlier attempt's two-line-id
                regression is avoided by maxLines=1 + ellipsis truncation, with
                the full id recoverable in the tooltip it already carries. -->
-          <Text
-            value="{$item.id}"
+          <!-- The id reads as a link (Jon: "render the labels to look like
+               links"), so the row invites the click that expands it. No
+               onClick here: the enclosing HStack already flips expansion,
+               and a second handler would flip it back. Peer: the Link
+               toggle in Commits.xmlui.
+               https://www.xmlui.org/docs/reference/components/Link -->
+          <Link
+            label="{$item.id}"
             tooltip="{$item.id}"
             width="17rem"
             maxLines="1"
@@ -528,13 +665,26 @@
                the strip carried colorized amber text that needed ink to
                register; those colors are gone, so -sm reads fine and reclaims
                vertical space. -->
-          <Text
-            width="*"
-            fontSize="$fontSize-sm"
-            color="$textColor-secondary"
-            overflowMode="flow"
-            tooltipMarkdown="{window.__bramWorklist2StripTooltip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items, worklist.value &amp;&amp; worklist.value.attributionTotals)}"
-            value="{window.__bramWorklist2Strip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items, worklist.value &amp;&amp; worklist.value.attribution, worklist.value &amp;&amp; worklist.value.attributionTotals, agentStatus.value)}" />
+          <!-- strip-tooltip-wraps-via-template: XMLUI's Tooltip is as wide as
+               its longest line and has no width cap, so every long strip
+               tooltip has been broken by hand. A Tooltip component with a
+               tooltipTemplate renders a component instead of a string, and a
+               width-bound Markdown wraps like any other text; the same
+               string function feeds it.
+               https://www.xmlui.org/docs/reference/components/Tooltip#using-the-tooltip-component -->
+          <Tooltip width="*">
+            <property name="tooltipTemplate">
+              <Markdown
+                maxWidth="44ch"
+                content="{window.__bramWorklist2StripTooltip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items)}" />
+            </property>
+            <Text
+              width="*"
+              fontSize="$fontSize-sm"
+              color="$textColor-secondary"
+              overflowMode="flow"
+              value="{window.__bramWorklist2Strip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items, window.__bramOwnershipRunsByPath(worklist.value), agentStatus.value)}" />
+          </Tooltip>
           <!-- issue-278: the row backlink is GONE, on live evidence.
                It was redundant and, worse, it put a SECOND meaning of "shared"
                on a line that already had one. Live board, 2026-08-24:
@@ -555,6 +705,20 @@
                file table is where it belongs; the scan line keeps one sentence
                with one meaning. Board-level total stays in the header. -->
           </HStack>
+          <!-- landed-row-clear-button: a row whose work landed outside the
+               Worklist carries its own Clear, beside the text that says "if it
+               is, Clear it". Outside the expansion toggle, so clicking it
+               never expands the row. It replaces the banner's button, which
+               was visible but dimmed until a flagged row was ticked (Jon: "I
+               don't like the fact that the mechanism to clear it exists here,
+               but is inactive"). -->
+          <Button
+            when="{!!$item.landed}"
+            label="Clear"
+            variant="outlined"
+            size="xs"
+            tooltip="{window.__bramLandedRowClearTooltip($item)}"
+            onClick="window.__bramClearLandedOne($item.id)" />
         </HStack>
         <VStack
           when="{(expandedKeys || []).includes($item.id)}"
@@ -605,24 +769,64 @@
                  one body — and turns a 2,000-line untracked file into a row you
                  may decline to open rather than a wall. -->
             <!-- issue-327 file-table experiment: header row and file rows are
-                 a real Table, so the columns align by construction. Table has
-                 no single-click row event (only rowDoubleClick and hover —
-                 the Review-overlaps table above uses the hover pair), so
-                 "click the file row to open it" is single-row selection per
-                 the master-detail pattern:
-                 https://www.xmlui.org/docs/howto/build-a-master-detail-layout
-                 Selecting a row opens its Tabs below the table; selecting
-                 another switches. diffKeys stays the expansion source of
-                 truth — the Table's own selection is internal, positional
-                 state (the ExpandableItem class), trusted only for the
-                 highlight. -->
+                 a real Table, so the columns align by construction. A file's
+                 diff opens from the disclosure triangle in the first column,
+                 not from row selection (which needed a visible checkbox and
+                 gave no cue that rows were clickable). diffKeys is the one
+                 expansion state, keyed by item and path, never by position. -->
+            <!-- While a file's diff is open, the table narrows to that row;
+                 closing it brings the others back. -->
+            <!-- worklist2-files-disclosure (Jon, 2026-11-22): the table folds
+                 like Before / After below, closed by default, keyed
+                 `<id>::files` in expandedKeys like the prose sections. A
+                 22-file first commit otherwise fills the row before its
+                 prose. -->
+            <HStack
+              gap="$space-1"
+              verticalAlignment="center"
+              cursor="pointer"
+              onClick="expandedKeys = window.__bramFlipExpansionKey(expandedKeys, $item.id + '::files')">
+              <Text
+                color="$color-primary-600"
+                value="{window.__bramFilesDisclosureLabel(expandedKeys, $item)}" />
+            </HStack>
+            <VStack
+              when="{(expandedKeys || []).includes($item.id + '::files')}"
+              gap="$space-1">
+            <!-- table-headers-explained: the columns' little-i for the files
+                 table, same dialog as its cells. -->
+            <Button when="{$item.changedFiles}" icon="info" size="xs" variant="ghost" label="What the columns mean"
+              onClick="fileCellInfoDialog.open(window.__bramColumnInfo('worklistFiles'))" />
             <Table
               when="{$item.changedFiles}"
-              data="{$item.changedFiles}"
-              idKey="path"
-              rowsSelectable="{rowBegun}"
-              enableMultiRowSelection="{false}"
-              onSelectionDidChange="(sel) => diffKeys = window.__bramTableSelectDiff(diffKeys, rowId, sel)">
+              data="{window.__bramFilesTableRows($item.changedFiles, diffKeys, rowId)}"
+              idKey="path">
+              <!-- Disclosure triangle, the click target: ▶ closed, ▼ open,
+                   absent where the row can't expand. It replaces row
+                   selection as the way to open a diff (Jon: "hide the
+                   checkbox completely … treat the triangle as the active
+                   site"). A ghost Button gives the pointer cursor on hover;
+                   nested children replace its label, so the Text sets the
+                   size. Peer: the ghost ✕ in Commits.xmlui.
+                   https://www.xmlui.org/docs/reference/components/Button
+                   https://www.xmlui.org/docs/reference/components/Column -->
+              <!-- files-table-bigger-triangle-no-hidden-note: xl in 44px (was md
+                   in 36px). Jon: the triangle is the control, so it should
+                   read as one; the "Showing 1 of N files" caption that
+                   explained it is gone. -->
+              <Column header="" width="44px">
+                <Button
+                  when="{!!window.__bramDiffDisclosure(diffKeys, rowId, $item.path, rowBegun, rowItem)}"
+                  variant="ghost"
+                  size="xs"
+                  tooltip="{window.__bramDiffToggleTooltip(diffKeys, rowId, $item.path)}"
+                  onClick="diffKeys = window.__bramDiffToggleFile(diffKeys, rowId, $item.path)">
+                  <Text
+                    fontSize="$fontSize-xl"
+                    color="$textColor-secondary"
+                    value="{window.__bramDiffDisclosure(diffKeys, rowId, $item.path, rowBegun, rowItem)}" />
+                </Button>
+              </Column>
               <!-- "expected to change" is the planning tense; on a begun row
                    whose work is done it should read "changed". Same
                    static-header constraint as the overlaps table — waits on
@@ -633,19 +837,32 @@
                   fontSize="$fontSize-sm"
                   value="{$item.path}" />
               </Column>
-              <!-- 200px: the entangled "of" form ("+170 −1 of +416 −18")
-                   clipped its tail at 140px. -->
+              <!-- 200px: a row that hasn't started names the file's owner
+                   after the numbers ("+3 −1 (other-item's changes)"), which
+                   clipped at 140px. -->
               <Column header="changes" width="200px" headerHorizontalAlignment="start">
-                <!-- Entangled rows lead with the item's own take ("+170 −1 of
-                     +404 −18") so the header is visibly the sum of the
-                     column's first numbers — the addends were invisible
-                     before (Jon, 2026-09-04: "still does not add up"). -->
-                <Text
-                  variant="code"
-                  fontSize="$fontSize-sm"
-                  value="{window.__bramFileChangesCell($item, rowBegun)}" />
+                <!-- The cell shows the file's whole change ("+170 −1"); on a
+                     row that hasn't started it also names the item that is
+                     changing the file (__bramFileChangesCell). -->
+                <HStack gap="$space-1" verticalAlignment="center">
+                  <Text
+                    variant="code"
+                    fontSize="$fontSize-sm"
+                    value="{window.__bramFileChangesCell($item, rowBegun)}" />
+                  <!-- issue-419-header-from-membership: the ⓘ explanation,
+                       the Context tab's ghost-button pattern; one shared
+                       dialog takes the text as its open() parameter. -->
+                  <Button label="ⓘ" variant="ghost" size="xs"
+                    when="{!$item.ignored}"
+                    tooltip="Explain these changes"
+                    onClick="fileCellInfoDialog.open(window.__bramFileChangesExplain($item, rowItem, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value))" />
+                </HStack>
               </Column>
-              <Column header="shared with" width="3*" headerHorizontalAlignment="start">
+              <!-- worklist-files-column-wider: 1* (was 3*), so the files column's 2*
+                   gets two thirds of the flexible width, about half the table
+                   at the usual pane width. Column width takes no percentages
+                   (https://www.xmlui.org/docs/reference/components/Column#width). -->
+              <Column header="also changing" width="1*" headerHorizontalAlignment="start">
                 <!-- worklist-surface-planned-overlap: two tenses, carried by
                      LEADING LABELS in plain text, not by style (Jon,
                      2026-09-04: "don't use color. lead with done: or
@@ -653,23 +870,49 @@
                      file now; `planned:` = it merely declares this file —
                      zero of the CHANGES-column lines are its. Style-only
                      distinction failed twice: muting read as accident, and
-                     the counts read as belonging to the sharers. -->
-                <VStack gap="$space-0">
+                     the counts read as belonging to the sharers.
+                     issue-419-header-from-membership (Jon, 2026-10-13):
+                     relabelled `has lines here:` / `declares it, no lines
+                     here:`, from membership. The tense words described
+                     progress, while the column is about lines in this file:
+                     an item whose lines were all rewritten by another read
+                     `planned:`, as if it had never started.
+                     shared-with-one-line (Jon, 2026-10-30): counts on one line.
+                     Lists of long ids wrapped to three lines. The ⓘ names them.
+                     https://www.xmlui.org/docs/reference/components/Text#overflowmode -->
+                <HStack when="{!$item.ignored}" gap="$space-1" verticalAlignment="center">
                   <Text
-                    when="{window.__bramSharedWithBegun($item, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value).length > 0}"
-                    overflowMode="flow"
-                    value="{'done: ' + window.__bramJoinIds(window.__bramSharedWithBegun($item, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value))}" />
-                  <Text
-                    when="{window.__bramSharedWithPlanned($item, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value).length > 0}"
-                    overflowMode="flow"
-                    value="{'planned: ' + window.__bramJoinIds(window.__bramSharedWithPlanned($item, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value))}" />
-                </VStack>
+                    width="*"
+                    maxLines="1"
+                    overflowMode="ellipsis"
+                    value="{window.__bramSharedWithSummary($item, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}" />
+                <Button label="ⓘ" variant="ghost" size="xs"
+                  when="{!!window.__bramSharedWithSummary($item, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value)}"
+                  tooltip="Explain who else is changing this file"
+                  onClick="fileCellInfoDialog.open(window.__bramFileSharedExplain($item, rowItem, worklist.value &amp;&amp; worklist.value.items, inflightClaim.value))" />
+                </HStack>
               </Column>
             </Table>
             <Items
               when="{$item.changedFiles}"
               data="{$item.changedFiles}">
               <VStack gap="$space-0" width="100%">
+                <!-- Display-only ignored files use the existing bounded local
+                     preview, fetched on expand. Conditional rendering follows
+                     https://www.xmlui.org/docs/howto/hide-an-element-until-its-datasource-is-ready -->
+                <VStack
+                  when="{$item.ignored &amp;&amp; !$item.ignoredSummary &amp;&amp; window.__bramDiffExpanded(diffKeys, rowId, $item.path)}"
+                  gap="$space-1" paddingBottom="$space-2">
+                  <Text variant="caption" value="Local contents — ignored by git; these lines will not be committed." />
+                  <DataSource id="ignoredPreview" url="/__local-file-preview" queryParams="{{ path: $item.path }}" />
+                  <Text when="{ignoredPreview.inProgress}" variant="caption" value="Loading file…" />
+                  <Text when="{ignoredPreview.value &amp;&amp; !ignoredPreview.value.ok}" value="{ignoredPreview.value.error}" />
+                  <Text when="{ignoredPreview.value &amp;&amp; ignoredPreview.value.ok &amp;&amp; !ignoredPreview.value.content}" variant="caption" value="Empty file." />
+                  <Text when="{ignoredPreview.value &amp;&amp; ignoredPreview.value.truncated}" variant="caption" value="Preview limited to the first 200 KB." />
+                  <DiffView
+                    when="{ignoredPreview.value &amp;&amp; ignoredPreview.value.ok &amp;&amp; !!ignoredPreview.value.content}"
+                    text="{cappedDiffText(window.__bramIgnoredFilePatch($item.path, ignoredPreview.value))}" />
+                </VStack>
                 <!-- Gated on rowBegun, carried down from the section that used
                      to hold the single Diff view: a plan row that has begun
                      nothing must offer no diffs, or it would display a
@@ -678,212 +921,71 @@
                   when="{rowBegun &amp;&amp; window.__bramDiffExpanded(diffKeys, rowId, $item.path) &amp;&amp; window.__bramDiffForPath(rowItem, $item.path)}"
                   paddingBottom="$space-2"
                   var.filePatch="{(window.__bramDiffForPath(rowItem, $item.path) || {}).patch || ''}"
-                  var.fileRuns="{((worklist.value &amp;&amp; worklist.value.attribution) || {})[$item.path]}">
-                  <!-- issue-327: two views of one file. keepMounted because Tabs
-                       mounts only the active panel by default, and DiffView owns
-                       a DataSource posting to /__diff/annotate: without it every
-                       switch unmounts the diff and re-annotates it.
-                       https://www.xmlui.org/docs/reference/components/Tabs -->
-                  <Tabs keepMounted="true">
-                    <TabItem label="Diff">
-                      <!-- issue-327 scoped diff: scope, don't annotate. Every
-                           rendered diff has ONE owner — "All changes" is the
-                           combined patch (commit truth: whole-file staging takes
-                           all of it), and each claimant scope is that item's own
-                           interval diff, fetched lazily on selection. The
-                           Gerrit patch-set / GitHub per-commit convention; a
-                           scoped diff is against the item's own base, so its
-                           line numbers may not match the current file — that is
-                           what lets it show superseded work.
-                           https://www.xmlui.org/docs/reference/components/DataSource -->
-                      <VStack
-                        gap="$space-1"
-                        var.fileScope="{window.__bramDiffScope(diffScopes, rowId, $item.path, fileRuns)}">
-                          <DataSource
-                            id="scopedDiff"
-                            when="{fileScope !== '__all'}"
-                            url="/__worklist/interval-diff"
-                            queryParams="{{ id: fileScope, path: $item.path }}" />
-                          <HStack
-                            when="{(fileRuns || []).length > 0}"
-                            gap="$space-2"
-                            verticalAlignment="center">
-                            <Text variant="caption" value="Changes:" />
-                            <!-- valueTemplate: the selected value renders
-                                 centered by default and there is no theme var
-                                 for its alignment; a full-width start-aligned
-                                 Text is the documented fix.
-                                 https://www.xmlui.org/docs/howto/customize-a-selects-selected-value -->
-                            <Select
-                              width="30rem"
-                              data="{window.__bramDiffScopeOptions(filePatch, fileRuns, rowId)}"
-                              initialValue="{fileScope}"
-                              onDidChange="(v) => diffScopes = window.__bramSetDiffScope(diffScopes, rowId, $item.path, v)">
-                              <property name="valueTemplate">
-                                <Text width="100%" textAlign="start" value="{$item.label}" />
-                              </property>
-                            </Select>
-                          </HStack>
-                          <!-- worklist-file-hunk-navigation: step through the
-                               ACTIVE patch's hunks (the scope selector decides
-                               which patch renders, so nav counts the same
-                               capped text the DiffView shows). Cursor is
-                               id-keyed in hunkNavKeys; scroll finds the hunk
-                               header inside the wrapper below. -->
-                          <HunkNav
-                            when="{window.__bramHunkCount(cappedDiffText(fileScope === '__all' ? filePatch : ((scopedDiff.value || {}).patch || ''))) > 0}"
-                            matchCount="{window.__bramHunkCount(cappedDiffText(fileScope === '__all' ? filePatch : ((scopedDiff.value || {}).patch || '')))}"
-                            current="{window.__bramHunkNavGet(hunkNavKeys, rowId, $item.path, 'diff')}"
-                            onStep="(d) => hunkNavKeys = window.__bramDiffHunkStep(hunkNavKeys, rowId, $item.path, d, cappedDiffText(fileScope === '__all' ? filePatch : ((scopedDiff.value || {}).patch || '')), fileScope === '__all' ? diffAllView : diffScopedView)" />
-                          <DiffView
-                            id="diffAllView"
-                            when="{fileScope === '__all'}"
-                            text="{cappedDiffText(filePatch)}" />
-                          <DiffView
-                            id="diffScopedView"
-                            when="{fileScope !== '__all' &amp;&amp; !!(scopedDiff.value &amp;&amp; scopedDiff.value.patch)}"
-                            text="{cappedDiffText(scopedDiff.value.patch)}" />
-                          <Text
-                            when="{fileScope !== '__all' &amp;&amp; scopedDiff.value &amp;&amp; !scopedDiff.value.patch}"
-                            variant="caption"
-                            value="No changes recorded in this scope's claim intervals for this file." />
-                      </VStack>
-                    </TabItem>
-                    <!-- Ownership is a SUMMARY from the row item's point of
-                         view, not a line-by-line rendering — the file view was
-                         rejected at rendered review as illegible. One row per
-                         claimant: their own added lines, and the one thing the
-                         scoped diff cannot show — whether their work shares a
-                         hunk with this item's (inseparable in a whole-file
-                         commit) or sits in separate hunks. -->
-                    <TabItem label="Ownership">
-                      <!-- Same column geometry as the file table above
-                           (filesColCh / 140px / star, $space-2 gap), so the
-                           claimant sits under "files expected to change", the
-                           count under "changes", and the relation under
-                           "shared with". No item colors: the "(this item)"
-                           suffix and the relation text carry the meaning. -->
-                      <VStack gap="$space-1" paddingVertical="$space-2">
-                        <!-- Separability is measured on demand (git apply
-                             check, host-side), one fetch per expanded file —
-                             never on board build. Relations stay blank until
-                             the verdicts arrive rather than guessing. -->
-                        <DataSource
-                          id="pathIndependence"
-                          url="/__worklist/independence"
-                          queryParams="{{ path: $item.path }}" />
-                        <Table data="{window.__bramOwnershipSummary(filePatch, fileRuns, rowId, pathIndependence.value)}">
-                          <Column header="claimant" width="3*" headerHorizontalAlignment="start">
-                            <Text
-                              variant="code"
-                              fontSize="$fontSize-sm"
-                              value="{window.__bramClaimantCell($item, rowId)}" />
-                          </Column>
-                          <Column header="unique" width="90px" headerHorizontalAlignment="start">
-                            <Text
-                              variant="code"
-                              fontSize="$fontSize-sm"
-                              value="{'+' + $item.added}" />
-                          </Column>
-                          <Column header="what commit does" width="3*" headerHorizontalAlignment="start">
-                            <Text
-                              overflowMode="flow"
-                              value="{$item.relation}" />
-                          </Column>
-                        </Table>
-                      </VStack>
-                    </TabItem>
-                    <!-- worklist-file-context-view: the WHOLE current file with
-                         each item's lines tinted in place — the big picture the
-                         scoped Diff and the Ownership summary lose. Reuses
-                         /__local-file-preview (working-tree content, 200 KB cap)
-                         and the payload's attribution runs. Fetches on expand;
-                         one local read per opened file. -->
-                    <TabItem label="File">
-                      <VStack gap="$space-0" paddingVertical="$space-2">
-                        <!-- file-tab-truncation-misses-changes: this view wants
-                             the WHOLE file (elision keeps the DOM small); the
-                             route's 200 KB default is for point previews and
-                             silently served a 2.4 MB lib.rs as its first
-                             ~4,900 lines, hiding the item's changes entirely. -->
-                        <DataSource
-                          id="fileContext"
-                          url="{'/__local-file-preview?maxBytes=8000000&amp;path=' + encodeURIComponent($item.path)}" />
-                        <VStack
-                          when="{fileContext.value &amp;&amp; fileContext.value.ok}"
-                          gap="$space-0"
-                          var.ctxRows="{window.__bramFileContextRows(fileContext.value.content, fileRuns, rowId, worklist.value &amp;&amp; worklist.value.items)}">
-                          <!-- worklist-file-hunk-navigation: step through the
-                               highlight blocks. The List virtualizes, so the
-                               step helper scrolls via scrollToIndex on the
-                               component ref — a DOM query cannot reach an
-                               unmounted row
-                               (https://www.xmlui.org/docs/reference/components/List#scrolltoindex).
-                               Large files arrive already elided: unhighlighted
-                               stretches collapse into labeled cut rows in
-                               __bramFileContextRows, so every block is nearby. -->
-                          <Text
-                            when="{window.__bramFileTruncationNote(fileContext.value)}"
-                            fontSize="$fontSize-sm"
-                            color="$textColor-secondary"
-                            value="{window.__bramFileTruncationNote(fileContext.value)}" />
-                          <HunkNav
-                            when="{window.__bramFileHunkCount(ctxRows) > 0}"
-                            noun="highlight"
-                            matchCount="{window.__bramFileHunkCount(ctxRows)}"
-                            current="{window.__bramHunkNavGet(hunkNavKeys, rowId, $item.path, 'file')}"
-                            onStep="(d) => hunkNavKeys = window.__bramFileHunkStep(hunkNavKeys, rowId, $item.path, d, ctxRows, fileCtxList)" />
-                          <!-- worklist2-file-tab-rerender-blowup: List, not
-                               Items — Items re-renders every element on every
-                               render and is documented for <~100 items
-                               (xmlui.org/docs/howto/iterate-without-a-container-element);
-                               a 200 KB file is thousands of rows. List
-                               virtualizes inside its own bounded viewport.
-                               Ownership colors ride on the row objects (bg/fg,
-                               baked in __bramFileContextRows with the memoized
-                               array identity) so no per-row binding touches
-                               worklist.value. -->
-                          <List
-                            id="fileCtxList"
-                            data="{ctxRows}"
-                            idKey="k"
-                            height="24rem">
-                            <HStack
-                              width="100%"
-                              gap="$space-2"
-                              verticalAlignment="start"
-                              backgroundColor="{$item.bg}">
-                              <Text
-                                width="3rem"
-                                textAlign="end"
-                                variant="caption"
-                                fontFamily="$fontFamily-monospace"
-                                fontSize="$fontSize-xs"
-                                color="$textColor-secondary"
-                                value="{$item.n}" />
-                              <Text
-                                width="*"
-                                whiteSpace="pre-wrap"
-                                fontFamily="$fontFamily-monospace"
-                                fontSize="$fontSize-sm"
-                                color="{$item.fg}"
-                                value="{$item.text}" />
-                            </HStack>
-                          </List>
-                          <Text
-                            when="{fileContext.value.truncated}"
-                            variant="caption"
-                            color="$textColor-secondary"
-                            paddingTop="$space-1"
-                            value="⋯ file truncated at 200 KB; owned regions past this point are not shown." />
-                        </VStack>
-                        <Text
-                          when="{fileContext.value &amp;&amp; !fileContext.value.ok}"
-                          variant="caption"
-                          value="{(fileContext.value &amp;&amp; fileContext.value.error) || 'Preview unavailable.'}" />
-                      </VStack>
-                    </TabItem>
-                  </Tabs>
+                  var.fileRuns="{window.__bramFileRuns(worklist.value, $item.path)}"
+                  var.fileRemovedRuns="{window.__bramFileRemovedRuns(worklist.value, $item.path)}"
+                  var.scopeBasePatch="{window.__bramScopeBasePatch(rowItem, $item.path)}">
+                  <!-- issue-327 scoped diff: scope, don't annotate. "All"
+                       is the combined patch (commit truth: whole-file
+                       staging takes all of it). issue-425-retire-replay:
+                       each claimant scope is cut from that SAME current
+                       patch, keeping the hunks holding lines membership
+                       credits to it (__bramScopedPatch), so it shows what
+                       the item's commit takes rather than its claim-interval
+                       history. scopedPatch sits on an inner VStack because
+                       it reads fileScope, declared on this one; variables
+                       reach descendants.
+                       https://www.xmlui.org/docs/howto/communicate-between-sibling-components -->
+                  <VStack
+                    gap="$space-1"
+                    var.fileScope="{window.__bramDiffScope(diffScopes, rowId, $item.path, fileRuns)}">
+                    <VStack
+                      gap="$space-1"
+                      var.scopedPatch="{window.__bramScopedPatch(scopeBasePatch, fileRuns, fileRemovedRuns, fileScope, filePatch)}">
+                      <HStack
+                        when="{(fileRuns || []).length + (fileRemovedRuns || []).length > 0}"
+                        gap="$space-2"
+                        verticalAlignment="center">
+                        <Text variant="caption" value="Show:" />
+                        <!-- valueTemplate: the selected value renders
+                             centered by default and there is no theme var
+                             for its alignment; a full-width start-aligned
+                             Text is the documented fix.
+                             https://www.xmlui.org/docs/howto/customize-a-selects-selected-value -->
+                        <Select
+                          width="30rem"
+                          data="{window.__bramDiffScopeOptions(scopeBasePatch, fileRuns, rowId, fileRemovedRuns)}"
+                          initialValue="{fileScope}"
+                          onDidChange="(v) => diffScopes = window.__bramSetDiffScope(diffScopes, rowId, $item.path, v)">
+                          <property name="valueTemplate">
+                            <Text width="100%" textAlign="start" value="{$item.label}" />
+                          </property>
+                        </Select>
+                      </HStack>
+                      <!-- worklist-file-hunk-navigation: step through the
+                           ACTIVE patch's hunks (the scope selector decides
+                           which patch renders, so nav counts the same
+                           capped text the DiffView shows). Cursor is
+                           id-keyed in hunkNavKeys; scroll finds the hunk
+                           header inside the wrapper below. -->
+                      <HunkNav
+                        when="{window.__bramHunkCount(cappedDiffText(scopedPatch)) > 0}"
+                        matchCount="{window.__bramHunkCount(cappedDiffText(scopedPatch))}"
+                        current="{window.__bramHunkNavGet(hunkNavKeys, rowId, $item.path, 'diff')}"
+                        onStep="(d) => hunkNavKeys = window.__bramDiffHunkStep(hunkNavKeys, rowId, $item.path, d, cappedDiffText(scopedPatch), fileScope === '__all' ? diffAllView : diffScopedView)" />
+                      <DiffView
+                        id="diffAllView"
+                        when="{fileScope === '__all'}"
+                        text="{cappedDiffText(filePatch)}" />
+                      <DiffView
+                        id="diffScopedView"
+                        when="{fileScope !== '__all' &amp;&amp; !!scopedPatch}"
+                        text="{cappedDiffText(scopedPatch)}" />
+                      <Text
+                        when="{fileScope !== '__all' &amp;&amp; !scopedPatch}"
+                        variant="caption"
+                        value="None of these changes are in this file." />
+                    </VStack>
+                  </VStack>
                 </VStack>
               </VStack>
             </Items>
@@ -894,6 +996,7 @@
               data="{window.__bramWorklistItemFiles($item)}">
               <Text value="{$item}" variant="code" fontSize="$fontSize-sm" />
             </Items>
+            </VStack>
           </VStack>
           <!-- prose-section-headers-clickable: chevron + pointer + accent so
                these read as toggles, not labels — the file rows' old glyph
@@ -976,7 +1079,7 @@
                as information, not a control. -->
         </VStack>
       </VStack>
-    </Items>
+    </DndItems>
     <!-- worklist2-batch-selection (as clarified): ONE control row serves
          one or several — the Iterate-N principle applied to every verb.
          Appears when anything is ticked; the message is about the set and
@@ -1050,5 +1153,6 @@
          full conversation instead of a peek. This reverses the earlier
          dock-and-dim design (2026-08 era) by the same author's live verdict;
          the dock's markup is in git history if the pendulum swings back. -->
+    </PinnedHeader>
   </VStack>
 </Component>

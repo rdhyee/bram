@@ -2,12 +2,38 @@
   name="Status"
   var.refreshTick="{0}"
   var.rowInfoTitle="{''}"
-  var.rowInfoDescription="{''}">
+  var.rowInfoDescription="{''}"
+  var.statusOpen="{window.__bramStatusOpenLoad()}">
 
   <DataSource id="status" url="/__coordination-status?t={refreshTick}" />
-  <DataSource id="sessionSize" url="/__session-size?t={refreshTick}" pollIntervalInSeconds="30" />
+  <!-- issue-415: live guard self-test. Runs the installed guard chain
+       against a throwaway project when the tab opens and on Refresh; no
+       polling (docs/developing-bram.md, Push over polling). -->
+  <DataSource id="guardSelftest" url="/__guard/selftest?t={refreshTick}" />
+  <!-- issue-469-status-dry-run: what the 0.8.4 state-folder move would do.
+       Read-only; refetched on Refresh, no polling. -->
+  <DataSource id="stateDirPlan" url="/__state-dir/plan?t={refreshTick}" />
+  <!-- issue-469-mixed-folder-dialog: Status's way back from Not now. The
+       button calls window.__bramStateMoveDecide (a plain fetch); the host
+       pushes state-dir-changed and the plan refetches on it, the PushSource
+       idiom of AlertsPulse.xmlui. Not an APICall: its completion reached the
+       pane ~30 s late (issue-469-state-move-pane-fixes). -->
+  <PushSource id="stateDirPlanEvt" initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('state-dir-changed')}" />
+  <ChangeListener listenTo="{stateDirPlanEvt.value &amp;&amp; stateDirPlanEvt.value.tick}"
+    onDidChange="window.__bramRefetchOnLiveEvent(stateDirPlanEvt.value, stateDirPlan)" />
 
-  <VStack padding="$space-6" gap="$space-4">
+  <!-- issue-498-launch-run-command: the way back from Allow or Don't allow.
+       Same plain-fetch + PushSource idiom as the state-move rows above. -->
+  <DataSource id="launchRunView" url="/__launch-run?t={refreshTick}" />
+  <PushSource id="launchRunViewEvt" initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('launch-run-changed')}" />
+  <ChangeListener listenTo="{launchRunViewEvt.value &amp;&amp; launchRunViewEvt.value.tick}"
+    onDidChange="window.__bramRefetchOnLiveEvent(launchRunViewEvt.value, launchRunView)" />
+
+  <VStack padding="$space-6" gap="$space-4" height="*">
+   <PinnedHeader gap="$space-4">
+    <property name="headerTemplate">
     <HStack gap="$space-3" verticalAlignment="center">
       <Heading level="h2">Status</Heading>
       <SpaceFiller />
@@ -19,28 +45,123 @@
       <Button
         label="Refresh"
         size="sm"
-        onClick="refreshTick = refreshTick + 1; status.refetch(); sessionSize.refetch();" />
+        onClick="refreshTick = refreshTick + 1; status.refetch(); guardSelftest.refetch(); stateDirPlan.refetch();" />
     </HStack>
+    </property>
 
-    <VStack when="{sessionSize.value &amp;&amp; sessionSize.value.humanBytes}" gap="$space-2">
-      <Heading level="h3">Session size</Heading>
-      <HStack gap="$space-3" verticalAlignment="center">
-        <Text fontWeight="$fontWeight-bold" value="{sessionSize.value.humanBytes}" />
+    <!-- issue-415: whether the worklist guard actually runs and decides as
+         expected, probed rather than presumed. Pass, or the failing cases
+         with the guard's own decision and reason. -->
+    <VStack when="{guardSelftest.value}" gap="$space-2">
+      <!-- status-page-folds-every-section: controlled folds keyed by name, the
+           Tasks rows' pattern (not ExpandableItem, whose state is positional).
+           Heading: https://www.xmlui.org/docs/reference/components/Heading -->
+      <HStack gap="$space-3" verticalAlignment="center" cursor="pointer"
+        onClick="statusOpen = window.__bramStatusToggle(statusOpen, 'guard')">
+        <Text fontSize="$fontSize-xl" color="$textColor-secondary" value="{window.__bramTaskChevron(statusOpen, 'guard')}" />
+        <Heading level="h3">Guard</Heading>
+        <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{'— ' + statusSectionSubhead('Guard')}" />
         <Text
           fontWeight="$fontWeight-bold"
-          color="{sessionSize.value.state === 'red' ? '$color-danger-700' : (sessionSize.value.state === 'amber' ? '$color-warn-700' : '$color-success-700')}"
-          value="{sessionSize.value.state}" />
-        <Text
-          when="{sessionSize.value.provider}"
-          fontSize="$fontSize-sm"
-          color="$textColor-secondary"
-          value="{'(' + sessionSize.value.provider + ')'}" />
+          color="{guardSelftest.value.ok ? '$color-success-700' : '$color-danger-700'}"
+          value="{window.__bramGuardSelftestSummary(guardSelftest.value)}" />
       </HStack>
       <Text
-        when="{sessionSize.value.guidance}"
+        when="{statusOpen.includes('guard')}"
         fontSize="$fontSize-sm"
         color="$textColor-secondary"
-        value="{sessionSize.value.guidance}" />
+        value="{window.__bramGuardRegistrationLine(guardSelftest.value)}" />
+      <Text
+        when="{statusOpen.includes('guard')}"
+        fontSize="$fontSize-sm"
+        color="$textColor-secondary"
+        value="{window.__bramGuardRoutingLine(guardSelftest.value)}" />
+      <Table when="{statusOpen.includes('guard')}" data="{guardSelftest.value.cases || []}">
+        <Column header="case" width="230px" bindTo="id" />
+        <Column header="expected" width="90px" bindTo="expect" />
+        <Column header="guard said" width="100px">
+          <Text
+            fontWeight="$fontWeight-bold"
+            color="{$item.pass ? '$color-success-700' : '$color-danger-700'}"
+            value="{$item.got}" />
+        </Column>
+        <Column header="reason">
+          <Text fontSize="$fontSize-sm" value="{$item.reason}" overflowMode="flow" breakMode="word" />
+        </Column>
+      </Table>
+    </VStack>
+
+    <!-- issue-469-status-dry-run: the state folder's plan, formatted by the
+         window.__bramStateDirPlan* helpers. Items, not List: short lists
+         (tracked is capped at 200 by the host). -->
+    <VStack when="{window.__bramLaunchRunText(launchRunView.value, 'configured')}" gap="$space-2">
+      <Heading level="h3">Launch command</Heading>
+      <!-- launch-run-setting: the switch and the command live in Settings. -->
+      <Text
+        value="{window.__bramLaunchRunText(launchRunView.value, 'line')}"
+        tooltip="{window.__bramLaunchRunText(launchRunView.value, 'where')}" />
+
+    </VStack>
+    <VStack when="{stateDirPlan.value}" gap="$space-2">
+      <HStack gap="$space-3" verticalAlignment="center" cursor="pointer"
+        onClick="statusOpen = window.__bramStatusToggle(statusOpen, 'state-folder')">
+        <Text fontSize="$fontSize-xl" color="$textColor-secondary" value="{window.__bramTaskChevron(statusOpen, 'state-folder')}" />
+        <Heading level="h3">State folder</Heading>
+        <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{'— ' + statusSectionSubhead('State folder')}" />
+      </HStack>
+      <VStack when="{statusOpen.includes('state-folder')}" gap="$space-2">
+      <!-- issue-469-leftover-folder-reported: state still in resources/, why,
+           and the relaunch that retries the move. -->
+      <VStack when="{window.__bramStateDirLeftover(stateDirPlan.value, 'show')}" gap="$space-2">
+        <Text when="{!window.__bramStateDirLeftover(stateDirPlan.value, 'warn')}" fontWeight="$fontWeight-bold" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'line')}" />
+        <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'warn')}" fontWeight="$fontWeight-bold" color="$color-warn-700" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'line')}" />
+        <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'why')}" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'why')}" />
+        <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'obstacle')}" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'obstacle')}" />
+        <Button
+          when="{window.__bramStateDirLeftover(stateDirPlan.value, 'offer')}"
+          label="Migrate and relaunch"
+          variant="outlined"
+          size="xs"
+          tooltip="{window.__bramStateDirLeftover(stateDirPlan.value, 'tip')}"
+          onClick="window.__bramStateMigrateRelaunch()" />
+      </VStack>
+      <!-- status-reports-a-completed-move: once moved, say what happened;
+           the dry run below describes a move that is done, so it hides. -->
+      <Text when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'line')}" />
+      <Text when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" value="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'left')}" />
+      <Text when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" value="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'settings')}" />
+      <Text when="{!window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" fontSize="$fontSize-sm" color="$textColor-secondary" value="{stateDirPlan.value.note}" />
+      <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanFolderLine(stateDirPlan.value)}" />
+      <Text value="{window.__bramStateDirPlanLiveClaimLine(stateDirPlan.value)}" />
+      <HStack when="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'pending')}" verticalAlignment="center" wrapContent="true" gap="$space-2">
+        <Text value="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'text')}" />
+        <Button
+          when="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'offer')}"
+          label="Move at next launch"
+          variant="outlined"
+          size="xs"
+          tooltip="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'stays')}"
+          onClick="window.__bramStateMoveDecide('move')" />
+      </HStack>
+      <VStack when="{!window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" gap="$space-2">
+        <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'wouldMove')}" />
+        <Items data="{stateDirPlan.value.wouldMove || []}">
+          <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
+        </Items>
+        <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'foreign')}" />
+        <Items data="{stateDirPlan.value.foreign || []}">
+          <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
+        </Items>
+      </VStack>
+      <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'tracked')}" />
+      <Items data="{window.__bramStateDirPlanTrackedPaths(stateDirPlan.value)}">
+        <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
+      </Items>
+      <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'nested')}" />
+      <Items data="{stateDirPlan.value.nested || []}">
+        <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
+      </Items>
+      </VStack>
     </VStack>
 
     <Text
@@ -63,7 +184,10 @@
 
     <Items data="{status.value &amp;&amp; status.value.sections || []}">
       <VStack gap="$space-2">
-        <HStack gap="$space-2" verticalAlignment="baseline">
+        <!-- keyed by title, never position: the list refreshes -->
+        <HStack gap="$space-2" verticalAlignment="baseline" cursor="pointer"
+          onClick="statusOpen = window.__bramStatusToggle(statusOpen, 'coord:' + $item.title)">
+          <Text fontSize="$fontSize-xl" color="$textColor-secondary" value="{window.__bramTaskChevron(statusOpen, 'coord:' + $item.title)}" />
           <Heading level="h3" value="{$item.title}" />
           <Text
             when="{statusSectionSubhead($item.title)}"
@@ -71,7 +195,7 @@
             color="$textColor-secondary"
             value="{'— ' + statusSectionSubhead($item.title)}" />
         </HStack>
-        <Table data="{$item.rows}">
+        <Table when="{statusOpen.includes('coord:' + $item.title)}" data="{$item.rows}">
           <Column header="signal" width="190px">
             <HStack gap="$space-1" verticalAlignment="center">
               <Button
@@ -82,12 +206,6 @@
                 onClick="rowInfoTitle = $item.signal; rowInfoDescription = statusSignalDescription($item.signal); rowInfoDialog.open()" />
               <Text value="{$item.signal}" overflowMode="flow" breakMode="word" />
             </HStack>
-          </Column>
-          <Column header="level" width="80px">
-            <Text
-              fontWeight="$fontWeight-bold"
-              color="{$item.level === 'error' ? '$color-danger-700' : ($item.level === 'warn' ? '$color-warn-700' : ($item.level === 'ok' ? '$color-success-700' : '$textColor-secondary'))}"
-              value="{$item.level || 'n/a'}" />
           </Column>
           <!-- status-dual-source-visibility: rows cross-checked against the
                mirror db carry a `sources` object; the ⇄ marker identifies
@@ -100,16 +218,26 @@
             tooltip="{$item.sources ? 'db: ' + $item.sources.db + ' · file: ' + $item.sources.file : ''}">
             <Text
               fontWeight="$fontWeight-bold"
-              value="{$item.state}{$item.sources ? ' ⇄' : ''}" />
+              value="{window.__bramStatusNA($item.state)}{$item.sources ? ' ⇄' : ''}" />
           </Column>
           <Column header="detail">
-            <Text value="{$item.detail}" overflowMode="flow" breakMode="word" />
+            <VStack gap="$space-1">
+              <Text value="{$item.detail}" overflowMode="flow" breakMode="word" />
+              <Text
+                when="{$item.action}"
+                fontSize="$fontSize-sm"
+                fontWeight="$fontWeight-bold"
+                color="{window.__bramStatusActionColor($item)}"
+                overflowMode="flow"
+                breakMode="word"
+                value="{window.__bramStatusActionText($item)}" />
+            </VStack>
           </Column>
           <Column header="last seen" width="175px">
             <Text
               fontSize="$fontSize-sm"
               color="$textColor-secondary"
-              value="{$item.seen || 'n/a'}" />
+              value="{window.__bramStatusNA($item.seen)}" />
           </Column>
         </Table>
       </VStack>
@@ -129,5 +257,6 @@
       </VStack>
     </ModalDialog>
     </Theme>
+   </PinnedHeader>
   </VStack>
 </Component>

@@ -1,6 +1,12 @@
 <Component name="Transcript"
+  var.orientSent="{window.__bramOrientSent()}"
+  var.firstCommitSent="{false}"
+  var.freestyleNoteSeen="{window.__bramFreestyleNoteSeen()}"
   var.fullscreenImage="{null}">
-  <!-- Bounded List as the sole scroller. The List gets height="*" inside a
+  <!-- (#427: the List now sits at height="100%" inside the measured
+       Stack below, which bounds it; the history that follows still
+       explains why a bounded List is required.)
+       Bounded List as the sole scroller. The List gets height="*" inside a
        height="100%" parent, so it fills the remaining viewport and scrolls
        within its OWN virtua container (footer stays docked, page does not
        grow) -- the star-fill-through-Page pattern proven by Workspace's
@@ -66,18 +72,17 @@
     id="transcriptFindClearEvt"
     initial="{null}"
     subscribe="{window.bramSubscribeTranscriptFindClear()}" />
+  <!-- read-scoped-rendering-on: the turn's end clears the menu-prose bridge
+       (__bramAppendMenuEvents) when no record ever lands. Event-driven, the
+       same subscription Issues.xmlui uses. -->
+  <PushSource
+    id="turnEndEvt"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('agent-turn-end')}" />
   <!-- Pending menus no longer interleave here: the footer in Main.xmlui is
        the single canonical menu surface (same place on every tab, always
        visible). The menu-prose provisional block went with it; the real
        assistant record renders when it lands. -->
-  <!-- Session metadata for the header: /__sessions/list flags the live
-       session with current:true and carries title/mtime/size. Auto-detects
-       the provider when none is passed (see list_sessions). Refetched on
-       sessions-list-changed so the size/date track the growing live file. -->
-  <DataSource
-    id="transcriptSessions"
-    url="/__sessions/list"
-    queryParams="{{ limit: 20 }}" />
   <!-- Subagent stream for the chip-selected view (agentId prop from the
        footer chips strip). Refreshed by the dedicated subagents-changed
        signal (subagent JSONL appends never reach sessions-list-changed —
@@ -103,13 +108,6 @@
   <ChangeListener
     listenTo="{transcriptSubagentsChangedEvt.value &amp;&amp; transcriptSubagentsChangedEvt.value.tick}"
     onDidChange="() => { if ($props.agentId) { subagentTurns.refetch(); } }" />
-  <PushSource
-    id="transcriptSessionsChangedEvt"
-    initial="{null}"
-    subscribe="{window.bramSubscribeTauriEvent('sessions-list-changed')}" />
-  <ChangeListener
-    listenTo="{transcriptSessionsChangedEvt.value &amp;&amp; transcriptSessionsChangedEvt.value.tick}"
-    onDidChange="() => transcriptSessions.refetch()" />
   <!-- Feedback refs (iterate turns) are resolved inside the host
        projection; no client-side feedback map is needed. -->
   <Theme maxWidth-ModalDialog="95vw">
@@ -125,7 +123,7 @@
   </Theme>
   <VStack
     height="100%"
-    padding="$space-4"
+    paddingTop="$space-4"
     gap="$space-2"
     <!-- issue-275-a1 step 1: canonical lifecycle names. `onInit` / `onCleanup`
          are documented as legacy compatibility ALIASES for `onMount` /
@@ -145,24 +143,35 @@
          NOT `onBeforeDispose`, which the item originally proposed: that hook
          is exposed only by container components (App, Page, Form, NestedApp,
          Container). This is a VStack, so moving the body there would silently
-         do nothing. -->
-    onMount="window.__bramRegisterTranscriptScroll(() => { atBottom = window.__bramFollowTransition(false, 'footer-arrow-up', $props.agentId); transcriptList.scrollToTop(); }, () => { window.__bramClearTranscriptFind('footer-arrow-down'); atBottom = window.__bramFollowTransition(true, 'footer-arrow-down', $props.agentId); window.__bramBottomJumpRetry(transcriptList, 'footer-arrow-down', $props.agentId, events.length); }); window.__bramTranscriptMount()"
+         do nothing.
+
+         new-below-chip-dead-before-transcript-mount: one call now. The two
+         closures stay here because they assign this component's xs vars
+         (atBottom) and reach transcriptList; __bramTranscriptOnMount
+         registers them and runs the mount work, with an enter trace. -->
+    onMount="window.__bramTranscriptOnMount(() => { atBottom = window.__bramFollowTransition(false, 'footer-arrow-up', $props.agentId); transcriptList.scrollToTop(); }, () => { window.__bramClearTranscriptFind('footer-arrow-down'); atBottom = window.__bramFollowTransition(true, 'footer-arrow-down', $props.agentId); window.__bramBottomJumpRetry(transcriptList, 'footer-arrow-down', $props.agentId, events.length); }, (dir) => { youStepSeq = window.__bramYouStep(dir, events, transcriptList, $props.agentId); })"
     onUnmount="window.__bramTranscriptUnmount(atBottom, events.length, $props.agentId)"
-    var.events="{window.__bramTranscriptEventsFromTurns($props.agentId ? subagentTurns.value : turnsEvt.value, null)}"
+    var.allEvents="{window.__bramLiveTranscriptEvents($props.agentId ? subagentTurns.value : turnsEvt.value, null, (turnEndEvt.value &amp;&amp; turnEndEvt.value.tick) || 0)}"
+    var.youOnly="{window.__bramYouOnlyInitial()}"
+    var.events="{window.__bramShownTranscriptEvents(allEvents, youOnly)}"
+    var.youTick="{''}"
+    var.youStepSeq="{0}"
+    var.youNav="{window.__bramYouNavState(events, youTick + ':' + youStepSeq)}"
     var.eventsVersion="{($props.agentId ? (subagentTurns.value &amp;&amp; subagentTurns.value.total) : (turnsEvt.value &amp;&amp; turnsEvt.value.revision)) || events.length}"
     var.expanded="{[]}"
+    var.compactToggled="{[]}"
     var.atBottom="{!window.__bramVisibleRange || window.__bramVisibleRange.atBottom !== false}"
     var.repinArmed="{false}"
     var.settleArmed="{false}"
-    var.mountReturnState="{window.__bramVisibleRange || null}"
-    var.mountFollow="{window.__bramMountFollow(mountReturnState, $props.agentId)}"
+    var.mountReturnState="{$queryParams.at ? null : (window.__bramVisibleRange || null)}"
+    var.mountFollow="{$queryParams.at ? false : window.__bramMountFollow(mountReturnState, $props.agentId)}"
+    var.linkAt="{$props.agentId ? 0 : (Number($queryParams.at) || 0)}"
     var.mountPinArmed="{true}"
     var.mountPinTicks="{0}"
     var.findText="{''}"
     var.appliedNeedle="{''}"
     var.findCursor="{0}"
-    var.findPlan="{null}"
-    var.currentSession="{((transcriptSessions.value || []).find(s => s.current)) || ((transcriptSessions.value || [])[0])}">
+    var.findPlan="{null}">
     <!-- transcript-stream-switch-mount-keyed: a chip switch REMOUNTS this
          component (transcript-mount-pin/-restore fire per switch), so
          98b9f84's ChangeListener on $props.agentId never fired — zero
@@ -188,10 +197,26 @@
          size observer races at load). Needs an explicit backgroundColor
          or scrolled content shows through (per the sticky-header
          how-to). -->
-    <StickySection stickTo="top" top="$height-AppHeader" backgroundColor="$backgroundColor">
-      <HStack verticalAlignment="center" gap="$space-2" paddingVertical="$space-2">
+    <StickySection stickTo="top" backgroundColor="$backgroundColor"
+      paddingHorizontal="$space-4">
+      <!-- header-wraps-instead-of-overflowing: with the terminal open the
+           pane is ~406px, and heading + count + the 16rem find box don't fit
+           on one line. An HStack "keeps all children in a single row and may
+           overflow"; that overflow made the page's two scrollbars take turns
+           (transcript-split-height flip loop, its `wide` field named the
+           find box). Wrapping drops the find box to its own line instead.
+           https://www.xmlui.org/docs/howto/wrap-items-across-multiple-rows -->
+      <HStack verticalAlignment="center" gap="$space-2" paddingVertical="$space-2" wrapContent="true">
         <Heading level="h2">Transcript</Heading>
-        <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{events.length + ' events'}" />
+        <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{window.__bramTranscriptCountLabel(events, allEvents, youOnly)}" />
+        <!-- transcript-show-only-you-messages (Peggy): narrow the List to your
+             own turns. `events` is the shown set (helpers.js
+             __bramShownTranscriptEvents), so find, follow and the You nav act
+             on what is shown. The listener below the List lands the reader
+             where they were. https://www.xmlui.org/docs/reference/components/Switch -->
+        <Switch label="Only mine" labelPosition="start"
+          initialValue="{youOnly}"
+          onDidChange="(v) => youOnly = window.__bramYouOnlySet(v, events, allEvents, $props.agentId)" />
         <FindBar id="transcriptFindBar" placeholder="Find in transcript…"
           clearRevision="{transcriptFindClearEvt.value &amp;&amp; transcriptFindClearEvt.value.tick}"
           matchCount="{findPlan ? findPlan.total : 0}"
@@ -199,39 +224,170 @@
           showCount="{findText.trim().length >= 2}"
           onNeedleChange="(v) => findText = v"
           onStep="(d) => findCursor = window.__bramFindCursorStep(findPlan ? findPlan.total : 0, findCursor, d)" />
+        <!-- transcript-worklist-expander-bar: the Show/Hide worklist button
+             that lived here is now the bar at the bottom of the transcript,
+             where the pane it opens appears (#427's split, below). -->
       </HStack>
     </StickySection>
-    <Text
-      when="{currentSession}"
-      fontSize="$fontSize-sm"
-      maxLines="1"
-      value="{window.__bramSessionMetaLine(currentSession)}" />
+    <!-- transcript-session-line-removed (Jon, 2026-11-07): the session line
+         under the header ("CLAUDE peggy asks · id … · size") duplicated the
+         footer's status line, so it and its /__sessions/list source are gone. -->
     <!-- Subagent-view banner: which agent's stream is showing and whether
          it is still running. The footer's Main chip swaps back. -->
     <Text
       when="{$props.agentId}"
+      paddingHorizontal="$space-4"
       fontSize="$fontSize-sm"
       fontWeight="bold"
       color="$color-primary-600"
       value="{window.__bramSubagentHeaderLine(subagentTurns.value)}" />
-    <Text
-      when="{events.length === 0}"
-      color="$textColor-secondary"
-      value="No transcript yet." />
+    <!-- new-repo-orientation: while the repo-startup greeting shows (the
+         same startupGreetingVisible the first-run landing keys on), offer
+         the guided orientation. The turn names the playbook Setup seeds, so
+         the agent is handed the procedure rather than recalling it. The
+         click also opens the Worklist pane below (#427's split), since the
+         playbook's first act is proposing the site as an item; toggling
+         from false opens it and persists the choice.
+         https://www.xmlui.org/docs/reference/components/DataSource
+         https://www.xmlui.org/docs/reference/components/Button -->
+    <DataSource id="orientStatus" url="/__enhance/status" />
+    <!-- freestyle-mode-pane: the offers below read the mode, the Setup record
+         and the agent-launch stamp, all of which move during a session (a
+         choice, Setup, a new session). Refetch on the host's
+         enhance-status-changed tick, as Main.xmlui does for its own copy;
+         a fetch-once status hid the First commit offer after a new session
+         (2026-11-22). -->
+    <PushSource
+      id="orientStatusEvt"
+      initial="{0}"
+      subscribe="{window.bramSubscribeEnhanceStatusTick()}" />
+    <ChangeListener
+      listenTo="{orientStatusEvt.value}"
+      onDidChange="() => orientStatus.refetch()" />
+    <HStack
+      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; orientStatus.value &amp;&amp; orientStatus.value.startupGreetingOrientMe &amp;&amp; window.__bramOrientOfferAllowed(orientStatus.value)}"
+      width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
+      paddingHorizontal="$space-4">
+      <!-- width="*": the text takes the row's remainder and wraps, so the
+           button can't be pushed off the edge
+           (https://www.xmlui.org/docs/howto/keep-a-star-sized-element-from-collapsing). -->
+      <Text fontSize="$fontSize-sm" width="*"
+        value="{window.__bramOrientOfferText(orientStatus.value)}" />
+      <Button label="Orient me" size="sm"
+        onClick="toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md'); orientSent = true; window.__bramMarkOrientSent(); emitEvent('openWorklist')" />
+      <!-- orient-me-dismiss-x: hide without orienting; remembered per project
+           like the click above. -->
+      <Button label="✕" variant="ghost" size="sm"
+        tooltip="Hide this; nothing is sent"
+        onClick="orientSent = true; window.__bramMarkOrientSent()" />
+    </HStack>
+    <!-- freestyle-mode-pane: the repo the workflow choice just created has
+         no commits. Offer the first one through the Worklist, as Orient me
+         does for orientation (Jon, 2026-11-22). The turn asks the agent to
+         propose it as an item, so nothing is committed until Start & commit.
+         Same shape as the Orient me row above. The offer waits until the
+         folder holds something of the user's, and the turn leaves Setup's
+         seeded files for the draft to call out rather than folding them in
+         (first-commit-offer-waits-for-user-content, Jon 2026-11-24: in a
+         folder with no files of their own the agent proposed Setup's 19). -->
+    <HStack
+      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; window.__bramFirstCommitOfferAllowed(orientStatus.value)}"
+      width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
+      paddingHorizontal="$space-4">
+      <Text fontSize="$fontSize-sm" width="*"
+        value="This repo has no commits yet. Make the first one through the Worklist: the agent proposes it as an item, you read what it will commit, and you click Start &amp; commit." />
+      <Button label="First commit" size="sm"
+        onClick="toTurn('Propose the first commit of this new repo as one Worklist item covering the files I have added to the folder. In the draft, say what each file is and why it belongs in the repo. List the files Setup wrote (CLAUDE.md, AGENTS.md, .claude/) separately and say whether they belong in the repo, so I can decide. Do not commit until I click Start and commit.'); firstCommitSent = true; emitEvent('openWorklist')" />
+      <Button label="✕" variant="ghost" size="sm"
+        tooltip="Hide this; nothing is sent"
+        onClick="firstCommitSent = true" />
+    </HStack>
+    <!-- freestyle-mode-pane: right after choosing Freestyle the user wants
+         to know how to proceed, not how to switch back (Jon, 2026-11-22).
+         Shown while the folder is in freestyle until read once (the Orient
+         me persistence). WORDING is Jon's to settle. -->
+    <!-- pane-follow-ups-from-harness-narrative (Jon, 2026-11-22: "banner
+         not tinted?"): the Setup-complete banner's tint, so the two banners
+         of the first-wake flow read as one family. -->
+    <HStack
+      when="{!$props.agentId &amp;&amp; !freestyleNoteSeen &amp;&amp; orientStatus.value &amp;&amp; orientStatus.value.mode === 'freestyle'}"
+      width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
+      paddingHorizontal="$space-4" backgroundColor="$color-info-100">
+      <Text width="*"
+        value="You're freestyling! Talk to the agent in the message box below or in the terminal; this Transcript shows the conversation, Sessions keeps every session, and Search finds anything said before. If you decide you want changes proposed and committed through a Worklist, switch to workflow from the Worklist tab." />
+      <Button label="✕" variant="ghost" size="sm"
+        tooltip="Got it"
+        onClick="freestyleNoteSeen = true; window.__bramMarkFreestyleNoteSeen()" />
+    </HStack>
+    <!-- #427: the List's bounded height. This tab's page scrolls
+         (load-bearing; app-wide scrollWholePage=false was rejected on
+         evidence in 410d069), so nothing above bounds a "*" height. The
+         height is MEASURED -- this Stack's top to the footer's top,
+         re-measured on resize events (helpers.js
+         bramSubscribeTranscriptSplitHeight) -- because a guessed
+         calc(100vh - 300px) overflowed the page by 134px and hid the last
+         lines under the message box. The List scrolls itself inside it.
+         (The #427 Worklist split that lived here moved to the Footer:
+         worklist-bar-on-every-page.) -->
+    <PushSource id="splitHeight" initial="{0}"
+      subscribe="{window.bramSubscribeTranscriptSplitHeight()}" />
+    <!-- worklist-bar-on-every-page: the Worklist bar and pane moved to the
+         App Footer, under every tab, so this tab no longer splits. The
+         List keeps its measured, bounded height (the Footer's height, pane
+         included, is one of the measured terms), and it no longer remounts
+         when the pane opens or closes: only its height changes. -->
+    <Stack automationId="transcript-split" height="{window.__bramTranscriptSplitHeightCss(splitHeight.value)}" gap="0">
     <List
       id="transcriptList"
-      testId="transcript-list"
-      height="*"
+      automationId="transcript-list"
+      height="100%"
       data="{(findPlan &amp;&amp; findPlan.rows) || events}"
       idKey="{findPlan ? '__findKey' : 'id'}"
       onScroll="(ev) => atBottom = window.__bramFollowClassify(atBottom, ev.atEnd, $props.agentId)"
-      onVisibleRangeDidChange="(range) => window.__bramSetVisibleRange(range)">
-      <property name="emptyListTemplate"><Fragment/></property>
-      <VStack gap="$space-1" paddingVertical="$space-1">
-        <!-- user message -->
+      onVisibleRangeDidChange="(range) => youTick = window.__bramSetVisibleRangeYou(range, transcriptList, $props.agentId, events)">
+      <!-- transcript-worklist-bar-full-width: the empty message lives in
+           the List's own empty state
+           (https://www.xmlui.org/docs/reference/components/List). Above the
+           split it was 35 px that vanished when the transcript loaded, which
+           shifted the split up until the next re-measure ~0.8 s later: the
+           bar's jump up and back on every load.
+           transcript-tool-expand-lag: keep this Text static. A
+           when="{events.length === 0}" here delayed tool-row expansion by up
+           to ~10 s (mechanism unknown; bisected to this binding). The List
+           shows this for an empty transcript and a find with no matches
+           alike, hence the neutral wording. -->
+      <property name="emptyListTemplate">
+        <Text
+          paddingHorizontal="$space-4"
+          color="$textColor-secondary"
+          value="Nothing to show." />
+      </property>
+      <VStack gap="$space-1" paddingVertical="$space-1" paddingHorizontal="$space-4">
+        <!-- transcript-host-notes-render-as-bram: host notes that were
+             prepended to the user's message render as quiet "Bram" lines
+             above the You row (they were shown at the same weight as what
+             the user typed). Display only; the agent still receives them
+             inline. https://www.xmlui.org/docs/reference/components/Items -->
         <VStack
-          when="{$item.kind === 'user'}"
-          backgroundColor="$color-surface-100"
+          when="{$item.kind === 'user' &amp;&amp; $item.hostNotes &amp;&amp; $item.hostNotes.length}"
+          gap="$space-0_5"
+          paddingHorizontal="$space-2">
+          <Items data="{$item.hostNotes}">
+            <HStack gap="$space-2">
+              <Text value="Bram" fontWeight="bold" fontSize="$fontSize-sm" color="$textColor-secondary" />
+              <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{$item}" />
+            </HStack>
+          </Items>
+        </VStack>
+        <!-- user message. transcript-you-messages-stand-out (Peggy): an
+             accent bar and a primary tint mark your turns at a glance; the
+             agent's rows stay unboxed. borderLeft is the layout shorthand
+             (https://www.xmlui.org/docs/styles-and-themes/theme-variables);
+             the tone switch adapts the tint in dark mode. -->
+        <VStack
+          when="{$item.kind === 'user' &amp;&amp; $item.text}"
+          backgroundColor="$color-primary-50"
+          borderLeft="3px solid $color-primary-500"
           padding="$space-2"
           borderRadius="$borderRadius"
           gap="$space-1">
@@ -241,17 +397,56 @@
                highlightText/highlightActiveIndex ride the find decoration
                (__needle/__activeOcc/__blockIdx baked by the find plan; inert
                otherwise). -->
-          <Markdown content="{$item.text}" interpolateBindings="false" allowHtml="false"
+          <Markdown content="{window.__bramHardBreaks($item.text)}" interpolateBindings="false" allowHtml="false"
             highlightText="{window.__bramSearchTerms($item.__needle)}"
             highlightActiveIndex="{$item.__activeOcc}" />
         </VStack>
-        <!-- assistant text -->
+        <!-- assistant text, and thinking (transcript-thinking-inline): Claude
+             Code 2.1.280 began writing into thinking blocks the short notes it
+             used to emit as reply text (every earlier version left them empty,
+             and the host drops empty ones), so they render exactly as reply
+             text did before the upgrade -- no fold, no separate styling. -->
         <Markdown
-          when="{$item.kind === 'text'}"
+          when="{$item.kind === 'text' || $item.kind === 'thinking'}"
           interpolateBindings="false" allowHtml="false"
-          content="{$item.text}"
+          content="{window.__bramLinkTargetsForRender($item.text)}"
           highlightText="{window.__bramSearchTerms($item.__needle)}"
           highlightActiveIndex="{$item.__activeOcc}" />
+        <!-- issue-470-compaction-summary-collapsed: Claude Code's compaction
+             hand-off summary (helpers.js __bramLiveTranscriptEvents) renders
+             as one muted line instead of a "You" turn, the full text one
+             click away. Open/closed is keyed by the row's content-derived id
+             in compactToggled (rows flipped from the Settings default), the
+             same id-keyed when-gated fold the tool rows use above, never
+             ExpandableItem's own positional state in a List
+             (docs/developing-bram.md §Failure modes).
+             https://www.xmlui.org/docs/reference/components/Link
+             https://www.xmlui.org/docs/reference/components/List -->
+        <VStack when="{$item.kind === 'compaction'}" gap="$space-0_5">
+          <Link noIndicator="true" onClick="compactToggled = window.__bramToggleInArray(compactToggled, $item.id)">
+            <Text
+              fontSize="$fontSize-sm"
+              fontStyle="italic"
+              color="$textColor-secondary"
+              value="{(window.__bramCompactionOpen(compactToggled, $item) ? '▾ ' : '▸ ') + window.__bramCompactionLabel($item) + (window.__bramCompactionOpen(compactToggled, $item) ? ' · Hide' : ' · Show')}" />
+          </Link>
+          <Text
+            when="{$item.__findPreview}"
+            fontSize="$fontSize-sm"
+            color="$textColor-secondary"
+            value="{$item.__findPreview}"
+            highlightText="{window.__bramSearchTerms($item.__needle)}"
+            highlightActiveIndex="{$item.__activeOcc}" />
+          <VStack
+            when="{window.__bramCompactionOpen(compactToggled, $item)}"
+            backgroundColor="$color-surface-50"
+            padding="$space-2"
+            borderRadius="$borderRadius">
+            <Markdown
+              content="{window.__bramHardBreaks($item.text)}"
+              interpolateBindings="false" allowHtml="false" />
+          </VStack>
+        </VStack>
         <!-- task notification: quiet system-note row (host-reclassified
              subagent completion report — never rendered as "You") -->
         <Text
@@ -281,32 +476,28 @@
             </Link>
           </Items>
         </VStack>
-        <!-- thinking (foldable) -->
-        <VStack when="{$item.kind === 'thinking'}" gap="$space-0_5">
-          <Link noIndicator="true" onClick="expanded = window.__bramToggleInArray(expanded, $item.id)">
-            <Text
-              fontSize="$fontSize-sm"
-              fontStyle="italic"
-              color="$textColor-secondary"
-              value="{((expanded || []).includes($item.id) ? '▾' : '▸') + '  💭 thinking'}" />
-          </Link>
-          <Text
-            when="{$item.__findPreview}"
-            fontSize="$fontSize-sm"
-            color="$textColor-secondary"
-            value="{$item.__findPreview}"
-            highlightText="{window.__bramSearchTerms($item.__needle)}"
-            highlightActiveIndex="{$item.__activeOcc}" />
-          <VStack
-            when="{(expanded || []).includes($item.id)}"
-            backgroundColor="$color-surface-50"
-            padding="$space-2"
-            borderRadius="$borderRadius">
-            <!-- Expanded body: unmarked while finding (the preview above
-                 is the counted, active-highlighted surface). -->
-            <Markdown content="{$item.text}" interpolateBindings="false" allowHtml="false"
-              highlightText="{$item.__findPreview ? [] : window.__bramSearchTerms($item.__needle)}" />
-          </VStack>
+        <!-- transcript-shows-produced-images: the images a turn produced or
+             named in the repo, inline and open with the path under each,
+             click for fullscreen, the way the pasted-image strip above
+             renders. transcript-file-rows-images-only (Jon, 2026-11-23: "the
+             extra file viewers are overkill"): the adapter hands this row
+             only image files, so a turn that merely edited files shows
+             nothing here. https://www.xmlui.org/docs/reference/components/Image -->
+        <VStack when="{$item.kind === 'files'}" gap="$space-2" paddingVertical="$space-1">
+          <Items data="{$item.files || []}">
+            <VStack gap="$space-0_5">
+              <Link onClick="fullscreenImage = $item.path" noIndicator="true">
+                <Image
+                  src="{window.imageSrcForPath($item.path)}"
+                  maxHeight="360px"
+                  fit="contain" />
+              </Link>
+              <Text
+                fontSize="$fontSize-sm"
+                color="$textColor-secondary"
+                value="{$item.repoPath || $item.path}" />
+            </VStack>
+          </Items>
         </VStack>
         <!-- tool call (foldable) -->
         <VStack when="{$item.kind === 'tool'}" gap="$space-0_5">
@@ -320,12 +511,13 @@
                rows (describe-edit-write-rows made every edit row a describe
                target — 4 repins/1.5s on one expand, 2026-07-24 trace). Follow
                resumes when the user scrolls back to the bottom. -->
-          <Link noIndicator="true" onClick="expanded = window.__bramExpandTool(expanded, $item); atBottom = window.__bramFollowTransition(false, 'tool-expand', $props.agentId)">
+          <Link noIndicator="true" onClick="expanded = window.__bramExpandTool(expanded, $item, $props.agentId, 'transcript'); atBottom = window.__bramFollowTransition(false, 'tool-expand', $props.agentId)">
             <HStack gap="$space-1" verticalAlignment="center">
               <!-- promote-tool-descriptions-to-row (inverted): the row leads
-                   with intent; hover shows the RAW command line — the
+                   with intent; the RAW command line shows on expand — the
                    opposite of the original command-first, describe-on-expand
-                   arrangement. native-tool-descriptions-by-default: the
+                   arrangement. transcript-tool-row-no-hover (Jon, 2026-11-19):
+                   the row no longer repeats the command in a hover tooltip. native-tool-descriptions-by-default: the
                    agent-authored description (Claude's Bash tool requires
                    one) renders with no opt-in and no API key; the Haiku
                    aiDescription, when the ai.describeCommands opt-in
@@ -334,7 +526,6 @@
               <Text
                 fontSize="$fontSize-sm"
                 fontWeight="bold"
-                tooltip="{($item.commandDisplay || $item.summary || '').slice(0, 500)}"
                 value="{((expanded || []).includes($item.id) ? '▾' : '▸') + '  🔧 ' + $item.name + ($item.nameDetail ? ' (' + $item.nameDetail + ')' : '')}" />
               <!-- native-intent-for-read-edit-rows: the chain gains the
                    preceding-narration rung (__bramRowIntent) so Read/Edit
@@ -345,13 +536,11 @@
                 fontSize="$fontSize-sm"
                 color="$textColor-secondary"
                 maxLines="1"
-                tooltip="{($item.commandDisplay || $item.summary || '').slice(0, 500)}"
                 value="{'— ' + window.__bramRowIntent($item)}" />
               <Text
                 when="{!window.__bramRowIntent($item) &amp;&amp; $item.summary &amp;&amp; $item.summary !== $item.name}"
                 fontSize="$fontSize-sm"
                 color="$textColor-secondary"
-                tooltip="{($item.commandDisplay || $item.summary || '').slice(0, 500)}"
                 value="{$item.summary}" />
             </HStack>
           </Link>
@@ -435,6 +624,36 @@
         </VStack>
       </VStack>
     </List>
+    </Stack>
+    <!-- transcript-you-message-nav: the ▲/▼ for your messages live beside
+         the message box (MessageAgentComposer.xmlui) and step through the
+         closure onMount registers. A step returns a step number; this sets
+         atBottom=false, the find-step contract. youNav (a var above) computes
+         their enablement and publishes it (helpers.js bramSubscribeYouNav). -->
+    <ChangeListener
+      listenTo="{youStepSeq}"
+      onDidChange="() => youStepSeq > 0 ? (atBottom = false) : null" />
+    <ChangeListener
+      listenTo="{youOnly}"
+      onDidChange="() => window.__bramYouOnlyRestore(events, allEvents, transcriptList, $props.agentId)" />
+    <!-- Opening the Worklist pane (now in the App Footer, passed in as
+         $props.worklistOpen) shrinks the transcript; land it on the newest
+         turn, the message most likely to name the rows to act on. Same
+         follow-then-retry jump as the agent-chip switch below.
+         worklist-bar-on-every-page: the pane no longer remounts the List
+         (no Splitter here), so a close needs no re-landing, and the
+         splitter's onResize re-jump becomes a jump on the measured height
+         changing, which is when the shrink or growth actually lands.
+         transcript-worklist-open-keeps-reading: the contract is that opening
+         the Worklist lands the newest turn ONLY for a reader who was
+         following; a reader who scrolled up stays put, and so does follow
+         (helpers.js __bramWorklistOpenLand). Event driven, no timed wait. -->
+    <ChangeListener
+      listenTo="{$props.worklistOpen}"
+      onDidChange="() => atBottom = window.__bramWorklistOpenLand($props.worklistOpen, atBottom, transcriptList, $props.agentId, events.length)" />
+    <ChangeListener
+      listenTo="{splitHeight.value}"
+      onDidChange="window.__bramBottomJumpRetry(transcriptList, 'worklist-resize', $props.agentId, null)" />
     <!-- Explicit follow-bottom (replaces scrollAnchor="bottom" and its
          content-wrapper re-stick ResizeObserver, xmlui #3599). onScroll keeps
          atBottom in sync (fires only on user scrolls; programmatic scrolls are
@@ -531,6 +750,18 @@
       interval="250"
       enabled="{mountPinArmed}"
       onTick="() => { mountPinTicks = mountPinTicks + 1; if (!mountFollow) { mountPinArmed = false; atBottom = window.__bramFollowTransition(false, 'mount-restore-reading', $props.agentId); if (mountReturnState &amp;&amp; mountReturnState.startIndex > 0) { transcriptList.scrollToIndex(mountReturnState.startIndex); } window.__bramIframeTrace('transcript-mount-restore', {index: (mountReturnState &amp;&amp; mountReturnState.startIndex) || 0, events: events.length}); } else if (window.__bramVisibleRange &amp;&amp; window.__bramVisibleRange.endIndex >= events.length - 1) { mountPinArmed = false; window.__bramFollowVerify('mount-pin', $props.agentId, events.length); window.__bramIframeTrace('transcript-mount-pin', {ticks: mountPinTicks, events: events.length}); } else if (mountPinTicks > 8) { mountPinArmed = false; window.__bramIframeTrace('follow-state', {op: 'pin-abandoned', cause: 'mount-pin', ticks: mountPinTicks, total: events.length, endIndex: (window.__bramVisibleRange &amp;&amp; window.__bramVisibleRange.endIndex) || -1, agentId: $props.agentId || 'main'}); window.__bramFollowVerify('mount-pin-abandoned', $props.agentId, events.length); } else { transcriptList.scrollToBottom(); } }" />
+    <!-- log-rows-baseline-and-spacing: /transcript?at=<ms>, from a Log
+         entry's time. The mount neither restores the old position nor pins
+         to the bottom (mountReturnState null, mountFollow false: the
+         restore branch above just enters READING), and this Timer lands on
+         the turn that began at or after the moment, retrying until the
+         events load (__bramTranscriptLinkStep returns 0 when done). A
+         Timer, not delay(), for the same unmount reason as the pin above.
+         https://www.xmlui.org/docs/howto/deep-link-to-a-tab-or-section -->
+    <Timer
+      interval="250"
+      enabled="{linkAt > 0}"
+      onTick="() => { linkAt = window.__bramTranscriptLinkStep(transcriptList, events, linkAt, $props.agentId); }" />
     <ChangeListener
       listenTo="{$props.agentId}"
       onDidChange="() => { atBottom = window.__bramFollowTransition(true, 'agent-chip-switch', $props.agentId); repinArmed = true; window.__bramIframeTrace('subagent-switch', {agentId: $props.agentId || 'main', events: events.length}); window.__bramBottomJumpRetry(transcriptList, 'agent-chip-switch', $props.agentId, events.length); }" />

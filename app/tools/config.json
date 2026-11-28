@@ -1,10 +1,11 @@
 {
   "xmluiConfig": {
-    "compileScripts": true
+    "compileScripts": false,
+    "readScopedRendering": true,
+    "xsVerbose": false,
+    "xsVerboseLogMax": 200
   },
   "appGlobals": {
-    "xsVerbose": true,
-    "xsVerboseLogMax": 200,
     "heartbeatDriftThresholdMs": 250
   },
   "themes": [
@@ -20,6 +21,9 @@
     "icon.hat-glasses": "resources/hat-glasses.svg",
     "icon.circle-dashed": "resources/circle-dashed.svg",
     "icon.circle-dot": "resources/circle-dot.svg",
-    "icon.circle-pause": "resources/circle-pause.svg"
+    "icon.circle-pause": "resources/circle-pause.svg",
+    "icon.checkbox-checked": "resources/checkbox-checked.svg",
+    "icon.external-link": "resources/external-link.svg",
+    "icon.info": "resources/info.svg"
   }
 }
