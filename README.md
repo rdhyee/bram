@@ -50,7 +50,18 @@ UI section.
 - Footer: Shows agent status and the current session, and lets you message the agent.
 
 
+### Workflow or Freestyle
+
+The first time Bram wakes up in a folder it hasn't seen, it asks: **How do you want to work in this folder?** Two cards answer it.
+
+- **Workflow** is Bram as the next section describes it. **Work this way** runs Setup, which seeds the conventions and guard hooks into the folder, and from then on changes flow through the Worklist: the agent proposes an item, you start it, you commit it. In a folder with no git repository the button reads **Create a repo and work this way**: Bram runs `git init` first, then Setup.
+- **Freestyle** writes nothing into your folder and installs no hooks. You talk to the agent in the message box or the terminal, and the Git tab shows what changed and commits the files you tick; where there is no repository yet it offers **Start a repository**, a plain `git init`.
+
+Both modes share the Transcript, Files (including what the agent has read this session), Context, Cost, Sessions and the footer's nudge when a session has grown past the point where a fresh one would serve you better. The choice is remembered for this folder on this computer. A freestyle folder moves to workflow later with **Switch to workflow** on the Worklist tab. There is no switch back from workflow yet.
+
 ### Workflow
+
+This section describes Workflow mode.
 
 On the *Worklist* tab, create Worklist items in conversation ("Hey agent, let's do x") or with the *+ New item* button, which can also cite an open issue. Either way the agent proposes an item: a short plan with Before and After notes, naming the files it expects to alter.
 
@@ -167,7 +178,7 @@ Sources: [What is Smart App Control](https://support.microsoft.com/en-us/topic/w
 
 ### First-run setup
 
-The first time you launch `claude`, `codex`, `opencode` or `agy` in a repo, Bram checks what that provider needs and prompts once if anything is missing — no prompt on later launches. Accepting Bram's setup prompt installs the Worklist conventions the agent reads each session plus provider-specific hooks that enforce the Worklist and show permission menus. A provider-neutral authorization record and watcher-revert fallback back up those hooks.
+Setup runs when you choose **Workflow** on Bram's first wake in a folder, or later when you click **Switch to workflow** on the Worklist tab. It never runs in a freestyle folder, and once a folder is set up, later launches leave it alone. Setup installs the Worklist conventions the agent reads each session plus provider-specific hooks that enforce the Worklist and show permission menus. A provider-neutral authorization record and watcher-revert fallback back up those hooks.
 
 The agents differ in the trust step you see after Bram writes those files:
 
@@ -175,6 +186,7 @@ The agents differ in the trust step you see after Bram writes those files:
 - **Codex setup** has an explicit trust/approval step. Bram updates `~/.codex/config.toml` with hook registrations that point at `~/.bram/bram-guard`, writes Bram `developer_instructions`, and adds a repo-local `AGENTS.md` block. Codex then shows its hook approval screen; approve it only when it points at Bram-owned paths such as `~/.bram/bram-guard`, `~/.codex/config.toml`, and this repo's `AGENTS.md`. The Codex `PreToolUse` hook gates `apply_patch`, `Bash`, `Write`, `Edit`, and mutation-shaped MCP tools; the Codex permission hook shows `PermissionRequest` / `PostToolUse` menus in Bram's agent pane.
 - **OpenCode setup** is repo-local, with no trust screen. Bram writes `.opencode/plugins/bram.js` and adds an `instructions` entry to `.opencode/opencode.json` so OpenCode loads the conventions every session. It does this only where OpenCode can run: its CLI is on your PATH, it is the active agent, or the plugin is already installed. The plugin is OpenCode's counterpart of the `PreToolUse` hook: before each tool call that can change the project, it asks `~/.bram/bram-guard`, and it refuses the call unless the answer is an allow, including when the guard can't be reached. It also forwards OpenCode's turns and permission prompts to Bram's agent pane. Setup keeps a `.opencode/plugins/bram.js` you wrote yourself (one without Bram's marker) and reports that it did.
 - **Antigravity setup** is repo-local; the trust screen you see is agy's own folder-trust prompt the first time it opens a workspace. Bram merges a `bram-worklist-guard` group into `.agents/hooks.json`, keeping your own groups, and writes the conventions as always-on rules in `.agents/rules/bram-conventions-<n>.md`. It does this only where Antigravity can run: `agy` is on your PATH, it is the active agent, or Bram's group is already installed. The group runs `~/.bram/bram-guard` as a `PreToolUse` hook before agy's `write_file`, `edit_file`, `run_command` and `call_mcp_tool`, and the call is refused unless the answer is an allow. Setup keeps a rule you wrote yourself under one of those names, and leaves alone a `.agents/hooks.json` that isn't JSON; it reports both. Where `.agents/` has no tracked files and no `.gitignore`, Setup writes a `.agents/.gitignore` naming what it seeded.
+- **The guard governs the project, not the machine.** Every provider's hook polices paths under the repo Bram manages. An edit anywhere else (a dotfile in your home folder, another repo) is allowed and logged with `reason=unmanaged-repo`, the same as it would be without Bram.
 - **Do not approve unexpected Codex paths.** If the Codex approval screen lists hook commands other than `~/.bram/bram-guard` or config changes somewhere other than the expected Codex/project files, stop and inspect them first.
 
 Hook names mean the same thing in Claude and Codex:
@@ -188,20 +200,22 @@ A healthy Codex hook screen should show Bram's installed lifecycle hooks as both
 <details>
 <summary>Setup internals: hook adapters, guard source-of-truth, and how conventions.md binds each provider</summary>
 
-Once you launch an agent through Bram's terminal, the agent pane checks what that provider still needs for the current repo and prompts only when setup is missing.
+When you choose Workflow, Setup checks what the current provider needs in this folder and installs what is missing; later launches find it in place.
+
+Setup writes a provider's own files only where that provider is installed (its CLI on your PATH, the active agent, or its files already in place): Codex's `~/.codex/config.toml`, OpenCode's `.opencode/`, Antigravity's `.agents/`. A provider it skips is named in the run's skipped list (`codex: not installed`), and installing it later and launching it in the folder runs Setup for it then. Claude's files are always written.
 
 Current behavior:
 
-- **Claude in a fresh repo** — prompt once. Setup installs the provider-neutral core plus the Claude-specific adapter.
-- **Claude in a repo that is already set up** — no prompt.
-- **Codex in a fresh repo** — prompt once. Setup installs the provider-neutral core, the codex hook adapter, and the codex `developer_instructions`, and it also refreshes the shared Claude-side artifacts that live in the repo.
-- **Codex in a repo where setup has already run** — no prompt. The repo and user-global Codex setup artifacts are already in place.
-- **OpenCode in a fresh repo** — prompt once. Setup installs the provider-neutral core, the OpenCode plugin, and the `instructions` entry in `.opencode/opencode.json`.
-- **OpenCode in a repo where setup has already run** — no prompt.
-- **Antigravity in a fresh repo** — prompt once. Setup installs the provider-neutral core, Bram's hook group in `.agents/hooks.json`, and the always-on rules in `.agents/rules/`.
-- **Antigravity in a repo where setup has already run** — no prompt.
+- **Claude in a fresh workflow folder** — Setup installs the provider-neutral core plus the Claude-specific adapter.
+- **Claude in a folder that is already set up** — nothing to install.
+- **Codex in a fresh workflow folder** — Setup installs the provider-neutral core, the codex hook adapter, and the codex `developer_instructions`, and it also refreshes the shared Claude-side artifacts that live in the repo.
+- **Codex in a folder where setup has already run** — nothing to install. The repo and user-global Codex setup artifacts are already in place.
+- **OpenCode in a fresh workflow folder** — Setup installs the provider-neutral core, the OpenCode plugin, and the `instructions` entry in `.opencode/opencode.json`.
+- **OpenCode in a folder where setup has already run** — nothing to install.
+- **Antigravity in a fresh workflow folder** — Setup installs the provider-neutral core, Bram's hook group in `.agents/hooks.json`, and the always-on rules in `.agents/rules/`.
+- **Antigravity in a folder where setup has already run** — nothing to install.
 
-When the prompt runs, Bram installs two layers:
+When Setup runs, Bram installs these layers:
 
 - A provider-neutral core: Bram records the latest structured `approved:` / `drop:` payload in `resources/.worklist-authorization.json` and uses that local record when validating Worklist removals. The desktop watcher can revert an invalid prune as a defense-in-depth fallback if a hook ever fails to fire.
 - A Claude adapter: `~/.bram/bram-guard guard claude-worklist`, registered in `.claude/settings.json` as a `PreToolUse` hook for `Write`, `Edit`, `Bash`, and `mcp__.*`. The hook denies edits to project files not covered by a proposed/applied worklist item (with the explicit opt-out phrase "just do it" in the last user message as the escape hatch), validates worklist-prune authorization for changes to `resources/worklist.json` itself, and blocks mutation-shaped Bash commands without worklist coverage. Setup also registers `~/.bram/bram-guard guard claude-permission-menu` for Claude permission and AskUserQuestion surfacing in the agent pane.
@@ -224,7 +238,7 @@ still references it.
 
 PreToolUse hooks are the generic extension point — both Claude Code and codex expose them — so the two adapters share the same shape: each runs *before* the agent invokes a tool, receives a JSON payload describing the pending call on stdin, and can exit 0 to allow, return a deny decision to block (stderr/permissionDecisionReason goes back to the agent as a tool error), or fail to launch. OpenCode has no such hook, so its adapter is a plugin (`.opencode/plugins/bram.js`) whose `execute.before` tool hook asks the same guard (`~/.bram/bram-guard guard opencode-worklist`) and throws to refuse the call; OpenCode's model reads the message as the refusal. The plugin fails closed: no guard, no answer, or an unreadable answer is a deny. Antigravity does expose `PreToolUse`, in `.agents/hooks.json`; its group runs `~/.bram/bram-guard guard antigravity-worklist`, which maps agy's tools onto Claude's before the shared policy decides. Because agy runs a call when a hook exits 0 with empty output, the registered command turns empty output into a deny.
 
-That means first-run setup is provider-aware in when it prompts but provider-symmetric in what it installs: launching either `claude` or `codex` and accepting the prompt sets up the shared core, the Codex-side `AGENTS.md` guidance block, the Codex `developer_instructions`, the Worklist guard hooks, and the permission-menu surfacing hooks. The OpenCode plugin and its `instructions` entry are the exception: Setup writes them only where OpenCode can run, so projects whose users never run OpenCode get no `.opencode/` directory. Antigravity's hook group and rules are the same kind of exception: projects whose users never run `agy` get no `.agents/hooks.json` or `.agents/rules/`.
+That means Setup is provider-symmetric in what it installs: choosing Workflow with either `claude` or `codex` running sets up the shared core, the Codex-side `AGENTS.md` guidance block, the Codex `developer_instructions`, the Worklist guard hooks, and the permission-menu surfacing hooks. The OpenCode plugin and its `instructions` entry are the exception: Setup writes them only where OpenCode can run, so projects whose users never run OpenCode get no `.opencode/` directory. Antigravity's hook group and rules are the same kind of exception: projects whose users never run `agy` get no `.agents/hooks.json` or `.agents/rules/`.
 
 #### How `conventions.md` governs each agent
 
@@ -312,6 +326,73 @@ it (command-line flags win):
 `openApp` is `true` for the app's own address, or a route. In the running
 app, the header's **Open app ↗** button opens the same address, and the ⓘ
 dialog shows it with a **Copy** button.
+
+### A command to run at each launch
+
+A repo can name a helper for Bram to run each time it opens, such as a
+script that starts the app's back end:
+
+```json
+{
+  "launch": { "run": "./start.sh" }
+}
+```
+
+- **It runs once per launch,** from the project root (`sh -c`, or `cmd /C`
+  on Windows), and Bram doesn't wait for it. Its output goes to
+  `.bram/bram-traces/launch-run.log`, and the Status tab's **Launch command**
+  section shows how its last run ended.
+- **Bram doesn't own it.** Unlike `server`, it isn't the app's address, and
+  Bram doesn't stop it when it quits. Whatever it starts keeps running. So
+  the command should return quickly and reuse what's already running, as
+  Bram Studio's `start.sh` does.
+- **It's a setting.** Settings → **Launch command** shows the command and
+  a **Run it each time Bram opens** switch. Both are saved for this computer
+  in `.bram/settings.json`, which overrides the repo's `.bram.json`. The
+  switch is on by default when a repo names a command; to have it off, set
+  `"runAtLaunch": false` beside `run`.
+- **It asks first.** A cloned repo's command doesn't run until you click
+  **Allow** on the banner, on each computer. Allow runs it right away, too,
+  and is kept for that exact command: change the command and Bram asks
+  again. **Don't allow** turns the switch off. Turning the switch on in
+  Settings counts as Allow.
+- **Turning it off can stop it too.** A repo can also name a stop command,
+  `"stop": "./start.sh --stop"`, which Bram runs when the switch goes off,
+  but only after the run command was allowed on this computer. Bram can't
+  stop the server itself, since the command detaches it. Quitting Bram stops
+  nothing.
+
+### The Companion App section in Settings
+
+Settings → **Companion App** gathers these keys in one place, split by who
+sets them. **From the repo** shows what the app's makers committed for
+everyone (the name, greeting, prompts, launch and stop commands), each with
+where it came from; **Propose a change…** asks the agent for a Worklist item
+that edits `.bram.json`, since Bram never writes that tracked file itself.
+**For this computer** holds your preferences: run the launch command, start
+minimized, show the app inside Bram, and open it at launch. These save to
+`.bram/settings.json` over the repo's defaults.
+
+### A repo's own first message
+
+The first time Bram wakes in a repo it hasn't seen, it says hello. A repo
+can supply that hello itself — useful when the repo is an app whose users
+arrive knowing nothing about Bram:
+
+```json
+{
+  "greeting": { "file": "docs/welcome.md", "name": "Bram Studio", "orientMe": false }
+}
+```
+
+Bram introduces the text — "Hello — this is the agent that comes with
+**Bram Studio**. Its makers left you this introduction:" — then quotes the
+file (Markdown, up to 16 KB; `name` falls back to the folder name). Because
+`.bram.json` is committed, the message is there the moment the repo is
+cloned. `"orientMe": false` hides the **Orient me** tour offer for repos
+whose first-time reader is an end user rather than a developer. The file
+path must be inside the repo; a missing or escaping path falls back to
+Bram's own greeting.
 
 ## Voice input
 

@@ -71,17 +71,36 @@
        scroll container here defeats ResultList's virtualization (every row
        mounted; see Issues.xmlui, issues-status-lightweight, for the receipts).
        https://www.xmlui.org/docs/howto/pin-a-toolbar-above-a-bounded-scroll-region -->
-  <VStack padding="$space-4" gap="$space-4">
-    <HStack gap="$space-3" verticalAlignment="center">
-      <Heading level="h2">History</Heading>
-      <SearchBox
-        boxWidth="22rem"
-        placeholder="Filter history…"
-        initialValue="{searchQuery}"
-        inProgress="{historyList.inProgress}"
-        onQueryChange="(q) => { searchQuery = q; setLastSearchQuery(q) }"
-        onClear="searchQuery = ''; setLastSearchQuery('')" />
-    </HStack>
+  <!-- freestyle-mode-pane: History is the Worklist's record, so in freestyle
+       (or before the choice) the tab says so instead of an empty list.
+       Status refetched on the host's enhance-status tick. -->
+  <DataSource id="enhanceMode" url="/__enhance/status" />
+  <PushSource
+    id="enhanceModeEvt"
+    initial="{0}"
+    subscribe="{window.bramSubscribeEnhanceStatusTick()}" />
+  <ChangeListener
+    listenTo="{enhanceModeEvt.value}"
+    onDidChange="() => enhanceMode.refetch()" />
+  <VStack when="{window.__bramTabHold(enhanceMode.value, 'history')}" padding="$space-4" gap="$space-3" height="*">
+    <Heading level="h2">History</Heading>
+    <Text>{window.__bramTabHold(enhanceMode.value, 'history')}</Text>
+  </VStack>
+  <VStack when="{!window.__bramTabHold(enhanceMode.value, 'history')}" padding="$space-4" gap="$space-4" height="*">
+    <PinnedHeader gap="$space-4">
+      <property name="headerTemplate">
+        <HStack gap="$space-3" verticalAlignment="center">
+          <Heading level="h2">History</Heading>
+          <SearchBox
+            boxWidth="22rem"
+            placeholder="Filter history…"
+            initialValue="{searchQuery}"
+            inProgress="{historyList.inProgress}"
+            onQueryChange="(q) => { searchQuery = q; setLastSearchQuery(q) }"
+            onClear="searchQuery = ''; setLastSearchQuery('')" />
+        </HStack>
+      </property>
+
 
     <Spinner when="{historyList.inProgress &amp;&amp; !historyList.loaded}" />
 
@@ -134,6 +153,7 @@
       color="$textColor-secondary"
       fontSize="$fontSize-sm"
       value="No worklist history yet." />
+    </PinnedHeader>
   </VStack>
 
   <!-- issue-67: opens the deep-linked entry directly, independent of

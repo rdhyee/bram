@@ -71,6 +71,14 @@ projection pass. Whether a child gets exported at all is still open.
 - **`running`:** the transcript changed within
   `SUBAGENT_RECENT_ACTIVITY_MS` (2 minutes).
 - **`waiting`:** neither. It's stopped or wedged, and Bram doesn't guess which.
+  One case it does know: a stamped interim notice ("waiting on its own
+  background work") in the parent newer than the agent's last transcript write
+  means it is paused right now, so it reads `waiting` at once instead of after
+  the two-minute window (`st_parent_interim_pause_after`,
+  `st_subagent_state_resolved`), and the row's `waitReason` says
+  `background-work`; silence alone gives `no-record`. The chip hover names
+  the difference. A resume moves the agent's transcript past the notice and
+  recency rules again.
 
 Only explicit evidence sets `finished`. A failed read yields `waiting`, never a
 false completion. Keep that rule for the new providers:
@@ -86,6 +94,19 @@ false completion. Keep that rule for the new providers:
   an empty `agent_type` (see the
   [specimen index](agent-specimens/README.md)), so don't read it as "a
   subagent ran".
+- **Claude's foreground shape has no notice** (#505). An Agent call answered
+  inline (`"requestShape":"foreground"` in the `.meta.json` sidecar; the
+  built-in `web-fetch` type runs this way even when asked for background)
+  writes no `<task-notification>` to the parent, and the three seen so far
+  reached the host with no `SubagentStart` or `SubagentStop` either, so neither
+  completion rule above can ever fire and the agent read `waiting` for life.
+  For that shape only, the sidecar's `"finished":true` counts
+  (`st_sidecar_finished`). It is not trusted for the background shape: a
+  background agent that stops to wait on its own background work (issue 244)
+  already has `"finished":true` in its sidecar while it waits (observed
+  2026-11-20 23:05 on Claude Code 2.1.330, agent `a1b736f62e6664483`, five
+  seconds after the interim notice and three minutes before its resume), so
+  for that shape the flag means "stopped", not "done".
 
 ## Failure classes to design against
 
@@ -121,11 +142,38 @@ entirely unowned. A subagent's timing is suspected but unconfirmed. Line
 ownership is tracked in #436, and #454's grant redesign may change this class.
 Don't count it as understood.
 
+## The subagent spine
+
+Subagent state is a host-owned record, shaped like the
+[turn-state spine](spine.md): `SubagentSpine` holds one `SubagentState` per
+agent of the active session, and `refresh_subagent_spine(app, source)` is the
+one arbitration point. It gathers the same inputs the roster always read
+(transcript mtimes, the sidecar, the start/stop ledger, the delegated
+bindings, the parent's notices, the clock), runs the pure rules above, diffs
+against the held rows, stamps `source` / `reason` / `sinceMs` on the rows
+whose visible state moved, writes one `[subagents] op=state` trace line per
+transition, and emits `subagent-state-changed` only then. `/__agents` serves
+the record.
+
+Callers name themselves: `watcher` (a subagent write, or a parent append and
+so its notices), `hook` (SubagentStart / SubagentStop), `tick` (the clock,
+every 5 s, so the recency window and the stop rule land on time with no
+file change), `fetch` (the route). The parent transcript is read once per
+change (`ParentScan`, keyed by length and mtime), not once per fetch.
+
+Before the spine, every row was recomputed per fetch and the pane learned of
+changes only from file signals; the clock and the parent sent none, so timed
+transitions and an interim notice were invisible until something else
+prodded a refetch (2026-11-21 07:19:17Z: the notice landed, nothing emitted,
+the chip read ● through the pause). Debug it the spine way: if the record
+was right, fix the consumer; if wrong, fix the gather or a rule.
+
 ## Refresh
 
-Follow [Push over polling](developing-bram.md#push-over-polling). Children
-should arrive through `subagents-changed`, so the pane needs no new
-subscription.
+Follow [Push over polling](developing-bram.md#push-over-polling). The footer
+roster refetches on `subagent-state-changed`, which the spine emits for any
+cause. `subagents-changed` stays the content signal for the Transcript's
+subagent view and the peek, which change without a state change.
 
 For Codex, the host polls. On macOS the directory watcher reports a rollout only
 at its create and its writer's close, not on appends (reproduced with `notify`

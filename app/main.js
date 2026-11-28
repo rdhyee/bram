@@ -151,6 +151,34 @@ invoke("log_from_right_pane", {
   };
   document.addEventListener("pointerdown", onInput, true);
   document.addEventListener("keydown", onInput, true);
+
+  // pane-click-miss (pane-wedge-instrumentation, #515): a pointerdown the
+  // parent sees inside the tools iframe's rectangle is one the pane did not
+  // get, which names an overlay or a misplaced iframe. One per second.
+  let lastMiss = 0;
+  document.addEventListener("pointerdown", (ev) => {
+    try {
+      const pane = document.getElementById("tools-pane");
+      if (!pane || ev.target === pane) return;
+      const rect = pane.getBoundingClientRect();
+      if (ev.clientX < rect.left || ev.clientX >= rect.right
+        || ev.clientY < rect.top || ev.clientY >= rect.bottom) return;
+      const now = Date.now();
+      if (now - lastMiss < 1000) return;
+      lastMiss = now;
+      invoke("log_from_right_pane", {
+        payload: {
+          kind: "iframe-trace",
+          subkind: "pane-click-miss",
+          context: "parent",
+          target: describe(ev.target),
+          x: Math.round(ev.clientX - rect.left),
+          y: Math.round(ev.clientY - rect.top),
+          swapping: window.__bramToolsSwapping === true,
+        },
+      }).catch(() => {});
+    } catch (e) {}
+  }, true);
 })();
 
 const TERM_FONT_KEY = "bram.terminal.fontSize";
@@ -176,8 +204,19 @@ const readSavedFontSize = () => {
   }
 };
 
+const isWindows = navigator.userAgent.toLowerCase().includes("windows");
+// WebKitGTK's user agent carries "X11; Linux". On Linux, fontconfig answers a
+// missing family (Menlo, Monaco) with its nearest substitute, a sans font, and
+// xterm.js lays it on the monospace grid (#510). The generic `monospace`
+// resolves to the font the user configured. macOS resolves the generic to
+// Courier, so the named list stays for everything else.
+const isLinux = !isWindows && /Linux/i.test(navigator.userAgent);
+const TERMINAL_FONT_FAMILY = isLinux
+  ? "monospace"
+  : 'Menlo, Monaco, "Courier New", monospace';
+
 const term = new Terminal({
-  fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+  fontFamily: TERMINAL_FONT_FAMILY,
   fontSize: readSavedFontSize(),
   cursorBlink: true,
   theme: { background: "#000000", foreground: "#e0e0e0" },
@@ -189,7 +228,6 @@ const fitAddon = new FitAddon.FitAddon();
 term.loadAddon(fitAddon);
 const PTY_RESIZE_MIN_INTERVAL_MS = 40;
 const VIEWPORT_RESTORE_WINDOW_MS = 750;
-const isWindows = navigator.userAgent.toLowerCase().includes("windows");
 
 const container = document.getElementById("terminal");
 term.open(container);
@@ -517,6 +555,14 @@ term.attachCustomKeyEventHandler((ev) => {
     // No selection: let xterm.js send ^C → SIGINT.
   }
   if (!isMac && ev.ctrlKey && (ev.key === "V" || ev.key === "v")) {
+    // WebKitGTK rejects navigator.clipboard.readText() in this window (#511).
+    // Returning false keeps xterm.js from turning Ctrl+V into a ^V byte and
+    // leaves the key to the browser, whose native paste event xterm.js's own
+    // paste listener on its textarea handles (bracketed when the app asked
+    // for it). That listener stops propagation, so the container listener
+    // above never doubles it. WebView2 resolves readText(), so Windows keeps
+    // the path below.
+    if (isLinux) return false;
     const handled = readClipboardAndPasteToTerminal(
       ev.shiftKey ? "ctrl-shift-v" : "ctrl-v",
     );
@@ -2029,6 +2075,7 @@ listen("pty-send-sent", (e) => {
     const parent = oldTools.parentElement;
     if (!parent || toolsSwapping) return;
     toolsSwapping = true;
+    window.__bramToolsSwapping = true; // read by pane-click-miss (#515)
 
     // Preserve the current XMLUI route across hot-reload. Without this,
     // the new iframe loads tools/index.html with no hash → router
@@ -2057,6 +2104,7 @@ listen("pty-send-sent", (e) => {
       newTools.id = "tools-pane";
       parent.replaceChild(newTools, oldTools);
       toolsSwapping = false;
+      window.__bramToolsSwapping = false;
     }
     newTools.addEventListener("load", onLoad);
     parent.appendChild(newTools);
@@ -2438,6 +2486,27 @@ listen("pty-send-sent", (e) => {
     typeof activeStartedAtMs === "number" &&
     Date.now() - activeStartedAtMs >= IFRAME_ORPHAN_GRACE_MS;
 
+  // voice-onset-instrumentation: the mic's name and processing settings, so
+  // a slow first second can be read against auto gain, echo cancellation and
+  // noise suppression.
+  const voiceTrackSettings = (stream) => {
+    try {
+      const t = stream && typeof stream.getAudioTracks === "function" ? stream.getAudioTracks()[0] : null;
+      if (!t) return {};
+      const s = typeof t.getSettings === "function" ? t.getSettings() : {};
+      return {
+        label: t.label || "",
+        echoCancellation: s.echoCancellation,
+        autoGainControl: s.autoGainControl,
+        noiseSuppression: s.noiseSuppression,
+        sampleRate: s.sampleRate,
+        latency: s.latency,
+      };
+    } catch (e) {
+      return { settingsError: String(e) };
+    }
+  };
+
   const mediaRecorderConfig = () => {
     const opusWebm = "audio/webm;codecs=opus";
     if (
@@ -2692,7 +2761,7 @@ listen("pty-send-sent", (e) => {
 
   // Start the live loop on the recording's stream. Its partials go to the
   // pane editor that owns the recording.
-  const startLive = async (mediaStream, target, requestId) => {
+  const startLive = async (mediaStream, target, requestId, onReady) => {
     const loop = window.BramDictation.createLoop({
       engine: voiceEngine,
       trace: voiceLog,
@@ -2705,6 +2774,7 @@ listen("pty-send-sent", (e) => {
       onAttach: () => {
         live = loop;
       },
+      onHearing: () => onReady("hearing"),
       onPartial: (p) => {
         if (!target || !target.source) return;
         try {
@@ -2727,7 +2797,9 @@ listen("pty-send-sent", (e) => {
       },
     });
     loop.target = target;
-    if (!(await loop.start(mediaStream)) && live === loop) live = null;
+    const attached = await loop.start(mediaStream);
+    if (!attached && live === loop) live = null;
+    if (!attached) onReady("no-live");
   };
 
   // Stop capturing, commit what's left, and return the live text.
@@ -2892,6 +2964,7 @@ listen("pty-send-sent", (e) => {
       tracks: stream && typeof stream.getAudioTracks === "function"
         ? stream.getAudioTracks().length
         : null,
+      ...voiceTrackSettings(stream),
     });
     audioChunks = [];
     const recorderConfig = mediaRecorderConfig();
@@ -3043,9 +3116,20 @@ listen("pty-send-sent", (e) => {
     mediaRecorder.start();
     activeRecorderStarted = true;
     voiceLog("mediaRecorder-start", { requestId: incomingId });
-    if (!fullPassReserved()) startLive(stream, target, incomingId);
-    if (active && typeof active === "object" && active.source) {
-      armIframeRecordingWatchdog();
+    if (active && typeof active === "object" && active.source) armIframeRecordingWatchdog();
+    // voice-ready-when-mic-hears: the button turns to recording only once
+    // the mic delivers sound. A fresh mic can send exact zeros for ~1 s
+    // after getUserMedia resolves (2026-11-13: 11-12 zero blocks), and words
+    // spoken then are never captured. Event-driven, once per dictation: the
+    // live loop's first nonzero block, or at once when no live loop runs.
+    const readyStartedAt = Date.now();
+    let readySent = false;
+    const sendReady = (via) => {
+      if (readySent) return;
+      if (currentRequestId() !== incomingId || activeStopRequested) return;
+      readySent = true;
+      voiceLog("voice-ready", { requestId: incomingId, via, msFromStart: Date.now() - readyStartedAt });
+      if (!(active && typeof active === "object" && active.source)) return;
       postIframeVoiceState("recording");
       try {
         active.source.postMessage(
@@ -3062,7 +3146,9 @@ listen("pty-send-sent", (e) => {
           error: String(e),
         });
       }
-    }
+    };
+    if (fullPassReserved()) sendReady("no-live");
+    else startLive(stream, target, incomingId, sendReady);
   };
 
   const stopRecording = (stopAtMs, source) => {

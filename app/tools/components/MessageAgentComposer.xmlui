@@ -60,6 +60,44 @@
   <ChangeListener
     listenTo="{sendRestore.value &amp;&amp; sendRestore.value.tick}"
     onDidChange="() => window.__bramApplySendRestore(sendRestore.value, composerBox, toast)" />
+  <!-- doorway-stage-a-repo-prompt: a page Bram serves named a repo prompt
+       (/__doorway/stage); it lands in this box unsent, focused. Same
+       PushSource + ChangeListener shape as send-restore above
+       (https://www.xmlui.org/docs/reference/components/ChangeListener).
+       Replay on: a stage posted before this subscriber existed (the host
+       remembers it) is replayed to it. A replayed stage is applied once, by
+       __bramApplyDoorwayStage's timestamp guard, so a remount does not
+       re-stage a prompt already sent. -->
+  <PushSource
+    id="doorwayStage"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('doorway-stage')}" />
+  <ChangeListener
+    listenTo="{doorwayStage.value &amp;&amp; doorwayStage.value.tick}"
+    onDidChange="() => window.__bramApplyDoorwayStage(doorwayStage.value, composerBox)" />
+
+  <PushSource id="asyncQuestion" initial="{null}" subscribe="{window.bramSubscribeQuestionCard}" />
+  <VStack when="{asyncQuestion.value &amp;&amp; $props.activeProvider === 'codex'}"
+    var.card="{asyncQuestion.value}" gap="$space-1" width="100%">
+    <Items data="{card.questions}">
+      <VStack var.question="{$item}" gap="$space-1" width="100%">
+        <Text value="{question.title}" />
+        <HStack gap="$space-1" wrapContent="true">
+          <Items data="{question.options}">
+            <Button label="{$item}" variant="outlined" size="xs" enabled="{!card.pending}"
+              onClick="() => { window.__bramSetQuestionAnswer(card.key, question.index, $item); answerBox.setValue($item); if (card.questions.length === 1) window.__bramSendQuestionReply(card.key); }" />
+          </Items>
+        </HStack>
+        <TextBox id="answerBox" width="100%" placeholder="Your answer"
+          initialValue="{card.answers[question.index]}" enabled="{!card.pending}"
+          onDidChange="(v) => window.__bramSetQuestionAnswer(card.key, question.index, v)" />
+      </VStack>
+    </Items>
+    <Text when="{card.error}" value="{card.error}" />
+    <Button label="{card.pending ? 'Sending…' : 'Send answer'}" size="xs"
+      enabled="{!card.pending &amp;&amp; card.answers.every(a => a.trim().length > 0)}"
+      onClick="window.__bramSendQuestionReply(card.key)" />
+  </VStack>
 
   <!-- Form is retained only for TextArea.enterSubmits. Draft persistence is
        debounced in helpers.js; blur and submit flush/clear explicitly. -->
@@ -77,7 +115,7 @@
     <!-- misaddressed-feedback-resends-as-chat: one click unticks the item,
          resends the message as chat, and notes the record. -->
     <HStack when="{window.__bramMisaddressedLabel(misaddressed.value)}"
-      testId="composer-misaddressed" width="100%" gap="$space-2"
+      automationId="composer-misaddressed" width="100%" gap="$space-2"
       verticalAlignment="center" paddingLeft="3rem">
       <Text fontSize="$fontSize-sm" color="$textColor-secondary"
         value="{window.__bramMisaddressedLabel(misaddressed.value)}" />
@@ -122,7 +160,9 @@
     <HStack width="100%" gap="$space-2" verticalAlignment="center">
       <!-- composer-addressee-hugs-box (Jon): mic with Esc under it, one
            tight stack, centered on the box. -->
-      <VStack width="2.5rem" gap="$space-2" horizontalAlignment="center">
+      <!-- composer-mic-esc-spacing (Jon, 2026-11-25: "more vertical space
+           betw mic and esc"); still shorter than the 3-row box. -->
+      <VStack width="2.5rem" gap="$space-4" horizontalAlignment="center">
         <Button
           label="{voiceRecording ? (worklistVoiceRecordingActive ? '⏹' : '⏳') : '🎤'}"
           variant="ghost"

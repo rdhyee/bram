@@ -294,6 +294,62 @@ fn is_home(dir: &Path, home: Option<&Path>) -> bool {
     }
 }
 
+// --- the user's mode record (freestyle-mode-host, decision 2026-11-22) -------
+//
+// `~/.bram/folders.json` (or `$BRAM_USER_STATE_DIR/folders.json`, the
+// harness's isolation) records, per folder on this machine, whether the user
+// chose workflow or freestyle. The host writes it from `POST /__mode`; an
+// agent never does, in any provider, because the choice is the user's and the
+// record is what the next launch reads. The file sits outside every project
+// tree, where the coverage checks below would otherwise allow a write.
+pub const USER_MODE_RECORD_LEAF: &str = "folders.json";
+
+const USER_MODE_RECORD_BODY: &str = "host-owned-mode-record: this file is Bram's record of how the user chose to work in each folder on this machine (workflow or freestyle).\nThe host writes it when the user chooses in the agent pane; an agent never does. If the user wants a different mode, point them at the first-wake chooser or the Worklist tab's Switch to workflow button.";
+
+fn user_mode_record_path() -> Option<PathBuf> {
+    let dir = match std::env::var_os("BRAM_USER_STATE_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => home_dir()?.join(STATE_DIR_NEW),
+    };
+    Some(dir.join(USER_MODE_RECORD_LEAF))
+}
+
+// Paths compare after `\` folds to `/` (docs/developing-bram.md, Paths).
+fn fold_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// Whether `target`, as a file tool names it, is the user's mode record.
+/// Accepts a `~/` spelling and surrounding quotes.
+pub fn is_user_mode_record(target: &str) -> bool {
+    let Some(record) = user_mode_record_path() else {
+        return false;
+    };
+    let t = target.trim().trim_matches(|c| c == '"' || c == '\'');
+    if t.is_empty() {
+        return false;
+    }
+    let expanded = match (t.strip_prefix("~/"), home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        _ => t.to_string(),
+    };
+    fold_path(&abspath(&expanded)) == fold_path(&abspath_of(&record))
+}
+
+/// Whether a shell command names the user's mode record: by its absolute
+/// path, or by any `.bram/folders.json` spelling (`~/`, `$HOME/`). Reads are
+/// fine; callers pair this with a write test.
+pub fn bash_names_user_mode_record(command: &str) -> bool {
+    let folded = command.replace('\\', "/");
+    if folded.contains(".bram/folders.json") {
+        return true;
+    }
+    match user_mode_record_path() {
+        Some(record) => folded.contains(&fold_path(&abspath_of(&record))),
+        None => false,
+    }
+}
+
 /// Whether `dir/.bram` is Bram's (judell/bram#469): it carries one of the two
 /// markers every Bram-made state folder has, `.migrated-from` (the mover) or a
 /// `.gitignore` whose content is exactly `*` (`ensure_new_state_dir`, the
@@ -2992,7 +3048,7 @@ fn abspath_of(p: &Path) -> PathBuf {
     abspath(&p.to_string_lossy())
 }
 
-fn find_project_root(start: &str) -> Option<PathBuf> {
+pub(crate) fn find_project_root(start: &str) -> Option<PathBuf> {
     let mut cur = abspath(start);
     loop {
         // issue-469: Bram's `.bram/` at each level, so a nested instance's
@@ -3428,6 +3484,184 @@ fn live_authorization_ids(project_root: &Path) -> Option<HashSet<String>> {
         .map(String::from)
         .collect();
     (!ids.is_empty()).then_some(ids)
+}
+
+// --- esc-strand-missed-arrow-in-message: a withdrawn approval is not authority
+// On 2026-11-26 an Esc withdrew an approval (auth-record op=invalidate
+// reason=pty-escape) and put the message back in Claude Code's input box; the
+// item was then dropped. Fifteen minutes later up arrow and Enter in the
+// terminal re-sent it, and the agent edited a file under an item that no
+// longer existed: the guard read the turn as addressed from its text, and a
+// Start turn needs no `resolve`. The record decides, never the text.
+//
+// Each provider checks a submitted `approved:` prompt where the prompt first
+// becomes visible, through this one function: Claude's UserPromptSubmit and
+// Antigravity's PreInvocation (in the guard), Codex's new user record and
+// OpenCode's `session.inbox.delivered` (in the host). Codex registers no
+// prompt hook: a new Codex hook event raises its "Hooks need review" prompt.
+// A withdrawn approval writes this sidecar; any other prompt clears it. While
+// it stands, the guard denies file edits outside the worklist and its drafts.
+pub(crate) const WITHDRAWN_APPROVAL_LEAF: &str = ".withdrawn-approval.json";
+// A fallback bound: the next prompt or the turn's end clears the sidecar.
+const WITHDRAWN_APPROVAL_MAX_AGE_MS: i64 = 30 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum WithdrawnReason {
+    /// The record was invalidated (an Esc, an agent switch).
+    Interrupted,
+    /// The record on disk is for something else: a drop, or later approval.
+    Replaced,
+    /// An approved id is no longer on the board (dropped or committed).
+    NotOnBoard,
+    /// There is no record at all.
+    NoRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WithdrawnApproval {
+    pub ids: Vec<String>,
+    pub reason: WithdrawnReason,
+    #[serde(default)]
+    pub interrupted_at_ms: Option<i64>,
+    pub at_ms: i64,
+    pub source: String,
+}
+
+// The parts of `.worklist-authorization.json` this check reads. Consumption
+// is deliberately not one: a `resolve` read marks the record consumed while
+// the approval stays usable for advance and commit.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AuthRecordView {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    interrupted_at_ms: Option<f64>,
+}
+
+/// The ids of an `approved:` prompt, or None for any other prompt. The JSON
+/// is read as the first value after the prefix, so trailing text is ignored.
+pub(crate) fn approved_prompt_ids(prompt: &str) -> Option<Vec<String>> {
+    let rest = prompt.trim_start().strip_prefix("approved:")?.trim_start();
+    let mut de = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+    let v = de.next()?.ok()?;
+    let ids: Vec<String> = v
+        .get("items")?
+        .as_array()?
+        .iter()
+        .filter_map(|it| it.get("id").and_then(|x| x.as_str()))
+        .map(String::from)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Why this approval is no longer live, or None when it is.
+pub(crate) fn withdrawn_reason(
+    project_root: &Path,
+    ids: &[String],
+) -> Option<(WithdrawnReason, Option<i64>)> {
+    let Ok(text) = std::fs::read_to_string(state_path(project_root, AUTH_LEAF)) else {
+        return Some((WithdrawnReason::NoRecord, None));
+    };
+    let rec: AuthRecordView = serde_json::from_str(&text).unwrap_or_default();
+    if rec.kind != "approved" || !ids.iter().all(|id| rec.ids.contains(id)) {
+        return Some((WithdrawnReason::Replaced, None));
+    }
+    if let Some(at) = rec.interrupted_at_ms {
+        return Some((WithdrawnReason::Interrupted, Some(at as i64)));
+    }
+    let on_board: HashSet<String> = codex_items_by_id(&current_worklist_text(project_root))
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if !ids.iter().all(|id| on_board.contains(id)) {
+        return Some((WithdrawnReason::NotOnBoard, None));
+    }
+    None
+}
+
+/// Check a submitted prompt: write the sidecar when it is a withdrawn
+/// approval, clear it for any other prompt. Returns the withdrawn approval.
+pub(crate) fn note_submitted_prompt(
+    project_root: &Path,
+    prompt: &str,
+    source: &str,
+) -> Option<WithdrawnApproval> {
+    let path = state_path(project_root, WITHDRAWN_APPROVAL_LEAF);
+    let withdrawn = approved_prompt_ids(prompt).and_then(|ids| {
+        withdrawn_reason(project_root, &ids).map(|(reason, interrupted_at_ms)| WithdrawnApproval {
+            ids,
+            reason,
+            interrupted_at_ms,
+            at_ms: now_ms() as i64,
+            source: source.to_string(),
+        })
+    });
+    match &withdrawn {
+        Some(w) => {
+            if let Ok(text) = serde_json::to_string(w) {
+                let _ = std::fs::write(&path, text);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    withdrawn
+}
+
+/// The standing withdrawn approval, if any and not past the fallback bound.
+pub(crate) fn active_withdrawn_approval(project_root: &Path) -> Option<WithdrawnApproval> {
+    let text = std::fs::read_to_string(state_path(project_root, WITHDRAWN_APPROVAL_LEAF)).ok()?;
+    let w: WithdrawnApproval = serde_json::from_str(&text).ok()?;
+    (now_ms() as i64 - w.at_ms <= WITHDRAWN_APPROVAL_MAX_AGE_MS).then_some(w)
+}
+
+/// Clear the sidecar at a turn's end, unless it was written in the last 2 s
+/// (the turn-end detector can fire on the previous turn's end record, as
+/// end_turn_context_unless_fresh guards against). Returns whether it cleared.
+pub(crate) fn clear_withdrawn_approval_at_turn_end(project_root: &Path) -> bool {
+    let path = state_path(project_root, WITHDRAWN_APPROVAL_LEAF);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    if let Ok(w) = serde_json::from_str::<WithdrawnApproval>(&text) {
+        if now_ms() as i64 - w.at_ms < 2000 {
+            return false;
+        }
+    }
+    std::fs::remove_file(&path).is_ok()
+}
+
+fn withdrawn_reason_words(w: &WithdrawnApproval) -> &'static str {
+    match w.reason {
+        WithdrawnReason::Interrupted => "it was withdrawn when the turn was interrupted",
+        WithdrawnReason::Replaced => "a later Worklist action replaced it",
+        WithdrawnReason::NotOnBoard => "the item is no longer on the Worklist",
+        WithdrawnReason::NoRecord => "Bram has no record of it",
+    }
+}
+
+/// The note the agent gets with the prompt (where the provider can take one).
+pub(crate) fn withdrawn_approval_context(w: &WithdrawnApproval) -> String {
+    format!(
+        "Bram: this `approved:` message for {} is not authorization: {}. It was probably re-sent from the terminal. Don't edit files for it; tell the user to tick the item and click Start again if they still want the work.",
+        w.ids.join(", "),
+        withdrawn_reason_words(w)
+    )
+}
+
+/// The guard's deny text while a withdrawn approval stands.
+pub(crate) fn withdrawn_approval_body(w: &WithdrawnApproval) -> String {
+    format!(
+        "Blocked: this turn's `approved:` message for {} is not authorization ({}). File edits are refused for the rest of this turn. Tell the user what you would have done and ask them to tick the item and click Start again if they still want it.",
+        w.ids.join(", "),
+        withdrawn_reason_words(w)
+    )
 }
 
 fn trace_would_deny_unaddressed(project_root: &Path, provider: &str, tool: &str, rel: &str) {
@@ -3943,35 +4177,73 @@ fn resolve_session_root(payload: &Value) -> Option<PathBuf> {
 // --- the pipeline -------------------------------------------------------------
 
 /// Shadow verdict for one PreToolUse payload. `None` means this provider has no
-/// ported policy.
+/// ported policy. The provider is also the caller named in any `would-deny`
+/// breadcrumb; when the two differ, use `shadow_worklist_decision_for`.
 pub fn shadow_worklist_decision(provider: &str, payload: &Value) -> Option<ShadowVerdict> {
-    match provider {
-        "claude-rs" => Some(claude_decision(payload)),
+    shadow_worklist_decision_for(provider, provider, payload)
+}
+
+/// Same dispatch, with the policy and the caller named separately.
+/// `policy_provider` picks the ported policy (`guard.rs` folds `opencode-rs`
+/// and `antigravity-rs` into `claude-rs`); `caller` is the real provider,
+/// which the Claude policy's observe-only `would-deny` breadcrumbs name
+/// (judell/bram#512). `None` means `policy_provider` has no ported policy.
+pub fn shadow_worklist_decision_for(
+    policy_provider: &str,
+    caller: &str,
+    payload: &Value,
+) -> Option<ShadowVerdict> {
+    match policy_provider {
+        "claude-rs" => Some(claude_decision(caller, payload)),
         "codex-rs" => Some(codex_decision(payload)),
         _ => None,
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+struct EnforcementCfg {
+    #[serde(default)]
+    worklist: Option<WorklistEnf>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WorklistEnf {
+    #[serde(default)]
+    enforcement: Option<String>,
+}
+
+/// Read `worklist.enforcement` from one config file that exists. `Err(())`
+/// means a read or parse error (fail closed); `Ok(None)` means no such key.
+fn read_enforcement(path: &Path) -> Result<Option<String>, ()> {
+    let bytes = std::fs::read(path).map_err(|_| ())?;
+    let cfg: EnforcementCfg = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    Ok(cfg.worklist.and_then(|w| w.enforcement))
+}
+
 /// Per-repo pause of Worklist coverage enforcement for Claude. Reads
-/// `worklist.enforcement` from `.bram.json` (legacy `.xmlui-desktop.json`);
-/// any error or other value means enforcement stays on.
+/// `worklist.enforcement` in the order Settings writes it: Bram's
+/// `.bram/settings.json` when the state folder exists and the file holds the
+/// key, else the first of `.bram.json` / `.xmlui-desktop.json` that exists.
+/// Any read or parse error in a file that exists, or any other value, means
+/// enforcement stays on.
 pub fn claude_enforcement_paused(cwd: &Path) -> bool {
     let Some(root) = find_project_root(&cwd.to_string_lossy()) else {
         return false;
     };
+    if has_state_dir(&root) {
+        let path = state_dir(&root).join("settings.json");
+        if path.exists() {
+            match read_enforcement(&path) {
+                Err(()) => return false,
+                Ok(Some(v)) => return v == "paused",
+                Ok(None) => {}
+            }
+        }
+    }
     for name in [".bram.json", ".xmlui-desktop.json"] {
         let path = root.join(name);
         if path.exists() {
-            let Ok(bytes) = std::fs::read(&path) else {
-                return false;
-            };
-            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                return false;
-            };
-            return value
-                .pointer("/worklist/enforcement")
-                .and_then(|v| v.as_str())
-                == Some("paused");
+            return matches!(read_enforcement(&path), Ok(Some(v)) if v == "paused");
         }
     }
     false
@@ -3980,11 +4252,15 @@ pub fn claude_enforcement_paused(cwd: &Path) -> bool {
 /// Context text handed to Claude at SessionStart / UserPromptSubmit while
 /// enforcement is paused. Factual phrasing on purpose.
 pub fn enforcement_paused_context() -> &'static str {
-    "Worklist enforcement is paused for Claude in this repository: the user turned it off in Bram's Settings (.bram.json worklist.enforcement = \"paused\"). While it is paused, Bram's guard does not deny edits that no Worklist item covers, and the user manages the work and its commits directly, without Worklist items. Bram's conventions about proposing an item before editing, and the Start / Commit gate, do not apply while this is in effect. The guard's other checks (session URLs in commits, signatures on forge writes, subagent lifecycle calls) still apply."
+    "Worklist enforcement is paused for Claude in this repository: the user turned it off in Bram's Settings (worklist.enforcement = \"paused\"). While it is paused, Bram's guard does not deny edits that no Worklist item covers, and the user manages the work and its commits directly, without Worklist items. Bram's conventions about proposing an item before editing, and the Start / Commit gate, do not apply while this is in effect. The guard's other checks (session URLs in commits, signatures on forge writes, subagent lifecycle calls) still apply."
 }
 
-fn claude_decision(payload: &Value) -> ShadowVerdict {
-    let v = claude_decision_inner(payload);
+/// The Claude policy. It decides Claude-shaped payloads from any provider:
+/// Claude Code natively, OpenCode and Antigravity through `opencode_policy_payload`
+/// / `antigravity_policy_payload` in `guard.rs`. The name is the payload dialect,
+/// not the caller; `caller` is the real provider, named in `would-deny` breadcrumbs.
+fn claude_decision(caller: &str, payload: &Value) -> ShadowVerdict {
+    let v = claude_decision_inner(caller, payload);
     if v.decision == "deny"
         && (v.reason.starts_with("no-coverage") || v.reason.starts_with("bash-write-no-coverage"))
         && claude_enforcement_paused(&payload_cwd(payload))
@@ -3994,21 +4270,21 @@ fn claude_decision(payload: &Value) -> ShadowVerdict {
     v
 }
 
-fn claude_decision_inner(payload: &Value) -> ShadowVerdict {
+fn claude_decision_inner(caller: &str, payload: &Value) -> ShadowVerdict {
     let tool_name = str_field(payload, "tool_name");
     if tool_name == "Bash" {
-        return bash_branch(payload);
+        return bash_branch(caller, payload);
     }
     if tool_name.starts_with("mcp__") {
-        return mcp_branch(payload, &tool_name);
+        return mcp_branch(caller, payload, &tool_name);
     }
     if tool_name != "Write" && tool_name != "Edit" {
         return allow("no-trace:not-write-edit", "-");
     }
-    write_edit_branch(payload, &tool_name)
+    write_edit_branch(caller, payload, &tool_name)
 }
 
-fn bash_branch(payload: &Value) -> ShadowVerdict {
+fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     let ti = tool_input(payload);
     let command = ti
         .get("command")
@@ -4155,6 +4431,18 @@ fn bash_branch(payload: &Value) -> ShadowVerdict {
             "Worklist lifecycle calls (/__worklist/resolve, /__worklist/mutate, worklist-commit) stay in the orchestrator's own turn, after delegated subagents return. A subagent transcript cannot make them directly. See 'Delegating worklist items to subagents' in conventions.md.",
         );
     }
+    // freestyle-mode-host: a shell write that names the user's mode record is
+    // refused whatever the project (the file is outside every project tree).
+    if bash_names_user_mode_record(&command) && (bash_writes(&command) || has_redirect(&command)) {
+        return deny_msg(
+            "host-owned-mode-record",
+            "-",
+            "Bash",
+            &preview,
+            &cwd_s,
+            USER_MODE_RECORD_BODY,
+        );
+    }
     if forge_issue_only_write(&command) {
         return allow("forge-issue-only", "-");
     }
@@ -4203,13 +4491,23 @@ fn bash_branch(payload: &Value) -> ShadowVerdict {
     {
         return allow("bram-lifecycle-channel", "-");
     }
+    if let Some(w) = active_withdrawn_approval(&project_root) {
+        return deny_msg(
+            "withdrawn-approval",
+            "-",
+            "Bash",
+            &preview,
+            &cwd_s,
+            &withdrawn_approval_body(&w),
+        );
+    }
     let covered = worklist_covered_files(&project_root);
     if !covered.is_empty() || fresh_bypass(&project_root, "*") {
         // issue-387: this is the coarse "does ANY item cover the worklist"
         // allow -- the gap `trace_would_deny_unaddressed` never reaches on
         // Bash. Refine it into a per-target observation without changing
         // the allow itself.
-        trace_bash_would_deny(&project_root, "claude-rs", &command, &covered, |raw| {
+        trace_bash_would_deny(&project_root, caller, &command, &covered, |raw| {
             let candidate = if Path::new(raw).is_absolute() {
                 PathBuf::from(raw)
             } else {
@@ -4254,16 +4552,30 @@ fn bash_branch(payload: &Value) -> ShadowVerdict {
     )
 }
 
-fn mcp_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
+fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
     let ti = tool_input(payload);
     let cwd = payload_cwd(payload);
     if !mcp_is_mutation(tool_name) {
         return allow("mcp-read-only", "-");
     }
+    let cwd_s = cwd.to_string_lossy().to_string();
+    // freestyle-mode-host: any string in the input that names the user's mode
+    // record refuses the write, before the project-root lookup.
+    let mut strings: Vec<String> = Vec::new();
+    collect_strings(&ti, &mut strings);
+    if let Some(hit) = strings.iter().find(|s| is_user_mode_record(s)) {
+        return deny_msg(
+            "host-owned-mode-record",
+            hit.clone(),
+            tool_name,
+            hit,
+            &cwd_s,
+            USER_MODE_RECORD_BODY,
+        );
+    }
     let Some(project_root) = find_project_root(&cwd.to_string_lossy()) else {
         return allow("unmanaged-repo", "-");
     };
-    let cwd_s = cwd.to_string_lossy().to_string();
     let candidates =
         mcp_candidate_paths(&ti, &project_root, |s| normalize_target(&project_root, s));
     if candidates.is_empty() {
@@ -4283,7 +4595,7 @@ fn mcp_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
         // indistinguishable from a harmless connector call at this point,
         // so it is traced rather than silently allowed -- see
         // `trace_mcp_write_verb_no_candidates`.
-        trace_mcp_write_verb_no_candidates(&project_root, "claude-rs", tool_name);
+        trace_mcp_write_verb_no_candidates(&project_root, caller, tool_name);
         return allow("mcp-no-candidate-paths", "-");
     }
     let agent_id = str_field(payload, "agent_id");
@@ -4322,7 +4634,7 @@ fn mcp_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
         if is_lifecycle_path(&project_root, &rel) || is_covered || fresh_bypass(&project_root, &rel)
         {
             if is_covered && !is_lifecycle_path(&project_root, &rel) {
-                trace_would_deny_unaddressed(&project_root, "claude-rs", tool_name, &rel);
+                trace_would_deny_unaddressed(&project_root, caller, tool_name, &rel);
             }
             continue;
         }
@@ -4351,11 +4663,24 @@ fn mcp_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
     allow("covered-by-worklist-item", "-")
 }
 
-fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
+fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
     let ti = tool_input(payload);
     let fp = ti.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
     if fp.is_empty() {
         return allow("no-trace:no-file-path", "-");
+    }
+    // freestyle-mode-host: the user's mode record is outside every project
+    // tree, so it must be refused before the project-root lookup below would
+    // allow it as `outside-project`.
+    if is_user_mode_record(fp) {
+        return deny_msg(
+            "host-owned-mode-record",
+            fp,
+            tool_name,
+            fp,
+            &process_cwd(),
+            USER_MODE_RECORD_BODY,
+        );
     }
     let start = Path::new(fp)
         .parent()
@@ -4392,6 +4717,18 @@ fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
     let worklist_rel = state_rel(&project_root, WORKLIST_LEAF);
     if rel != worklist_rel && is_lifecycle_path(&project_root, &rel) {
         return allow("bram-lifecycle-channel", rel);
+    }
+    if rel != worklist_rel && !is_worklist_draft(&project_root, &rel) {
+        if let Some(w) = active_withdrawn_approval(&project_root) {
+            return deny_msg(
+                "withdrawn-approval",
+                rel.clone(),
+                tool_name,
+                &rel,
+                &hook_cwd,
+                &withdrawn_approval_body(&w),
+            );
+        }
     }
 
     // Standing exemption (Raymond, 2026-10-14): a session's own wrap-up write
@@ -4551,7 +4888,7 @@ fn write_edit_branch(payload: &Value, tool_name: &str) -> ShadowVerdict {
     // coverage verdict's own copy is only consulted for the allow leg.
     let (is_covered, _worktree) = coverage_verdict(&covered, &rel);
     if is_covered {
-        trace_would_deny_unaddressed(&project_root, "claude-rs", tool_name, &rel);
+        trace_would_deny_unaddressed(&project_root, caller, tool_name, &rel);
         return allow("covered-by-worklist-item", rel);
     }
     let session_root = resolve_session_root(payload);
@@ -5615,6 +5952,10 @@ fn codex_apply_patch_branch(
     covered: &HashSet<String>,
 ) -> ShadowVerdict {
     let raw_targets = patch_targets(tool_input);
+    // freestyle-mode-host: the user's mode record is never an agent's to patch.
+    if let Some(hit) = raw_targets.iter().find(|t| is_user_mode_record(t)) {
+        return codex_deny(USER_MODE_RECORD_BODY, hit);
+    }
     let trace_target = raw_targets
         .first()
         .map(|t| codex_normalize_target(cwd, t).unwrap_or_else(|| t.clone()))
@@ -5725,6 +6066,11 @@ verify coverage."
             // non-terminal, so it is not the breadcrumb's decision.
             continue;
         }
+        if let Some(w) = active_withdrawn_approval(cwd) {
+            let mut v = deny("withdrawn-approval", &trace_target);
+            v.message = withdrawn_approval_body(&w);
+            return v;
+        }
         let (is_covered, worktree) = coverage_verdict(covered, &rel);
         if is_covered || codex_fresh_bypass(cwd, &rel) {
             if is_covered {
@@ -5762,6 +6108,12 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    // freestyle-mode-host: same refusal as the Claude Bash site.
+    if bash_names_user_mode_record(&command)
+        && (codex_bash_writes(&command) || has_redirect(&command))
+    {
+        return codex_deny(USER_MODE_RECORD_BODY, "-");
+    }
 
     if is_gh_body_at_antipattern(&command) {
         // Python appends `Detected: <regex match>` as a third line. The traced
@@ -5874,6 +6226,11 @@ and retry. See judell/bram#277.",
             return codex_allow("intent-stale-overwrite", "-");
         }
         return codex_allow("passed-checks", "-");
+    }
+    if let Some(w) = active_withdrawn_approval(cwd) {
+        let mut v = deny("withdrawn-approval", "-");
+        v.message = withdrawn_approval_body(&w);
+        return v;
     }
     if !covered.is_empty() || codex_fresh_bypass(cwd, "*") {
         // issue-387: same coarse-allow refinement as the Claude Bash branch.
@@ -6207,6 +6564,67 @@ mod guard_policy_tests {
         assert_eq!(would_deny_reason(&root, "c.js"), "general-turn-item-edit");
         let ids = begun_item_ids(&root);
         assert!(ids.contains("begun") && ids.contains("done") && !ids.contains("unstarted"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // judell/bram#512: the `would-deny` breadcrumb names the real caller, not
+    // the policy that decided. `guard.rs` folds antigravity-rs (and
+    // opencode-rs) into the Claude policy; before this the line read
+    // `claude-rs would-deny …` beside an `antigravity-rs PreToolUse …` line
+    // for the same evaluation, and read as two guards disagreeing.
+    #[test]
+    fn would_deny_breadcrumb_names_real_caller_not_policy() {
+        let root = scratch("would-deny-caller");
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
+        // The empty authorization file marks the repo managed and holds no
+        // live grant, so the probe fires.
+        std::fs::write(root.join(AUTH_REL), "{}").unwrap();
+        std::fs::write(
+            root.join(WORKLIST_REL),
+            serde_json::json!({ "items": [
+                { "id": "unstarted", "status": "proposed", "files": ["a.js"] },
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let payload = serde_json::json!({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": root.join("a.js").to_string_lossy(), "old_string": "a", "new_string": "b"},
+            "cwd": root.to_string_lossy(),
+        });
+        let v = shadow_worklist_decision_for("claude-rs", "antigravity-rs", &payload).unwrap();
+        assert_eq!(
+            (v.decision.as_str(), v.reason.as_str()),
+            ("allow", "covered-by-worklist-item")
+        );
+        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
+            .unwrap_or_default();
+        let line = events
+            .lines()
+            .find(|l| l.contains(" would-deny "))
+            .unwrap_or_else(|| panic!("no would-deny line in events: {events}"));
+        // `<ts> <provider> would-deny <tool> target=… auth=none ctx=none reason=…`
+        let mut fields = line.split_whitespace();
+        let _ts = fields.next();
+        assert_eq!(fields.next(), Some("antigravity-rs"), "line: {line}");
+        assert_eq!(fields.next(), Some("would-deny"), "line: {line}");
+        assert_eq!(fields.next(), Some("Edit"), "line: {line}");
+        assert!(line.contains("target=a.js"), "line: {line}");
+        assert!(
+            line.contains("reason=proposed-only-coverage"),
+            "line: {line}"
+        );
+        assert!(!events.contains("claude-rs would-deny"), "events: {events}");
+
+        // The one-argument wrapper still names its provider as the caller.
+        let v = shadow_worklist_decision("claude-rs", &payload).unwrap();
+        assert_eq!(v.reason, "covered-by-worklist-item");
+        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
+            .unwrap_or_default();
+        assert!(
+            events.contains("claude-rs would-deny Edit"),
+            "events: {events}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8448,6 +8866,65 @@ mod guard_policy_tests {
     }
 
     #[test]
+    fn enforcement_paused_in_bram_settings_only() {
+        let root = managed_claude("enf-settings-only");
+        std::fs::write(
+            root.join(".bram/settings.json"),
+            r#"{"worklist":{"enforcement":"paused"},"ui":{}}"#,
+        )
+        .unwrap();
+        let v = write_uncovered(&root);
+        assert_eq!(v.decision, "allow");
+        assert!(
+            v.reason.starts_with("enforcement-paused:no-coverage"),
+            "{}",
+            v.reason
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforcement_settings_on_wins_over_root_paused() {
+        let root = paused_claude("enf-settings-on", "paused");
+        std::fs::write(
+            root.join(".bram/settings.json"),
+            r#"{"worklist":{"enforcement":"on"}}"#,
+        )
+        .unwrap();
+        let v = write_uncovered(&root);
+        assert_eq!(v.decision, "deny");
+        assert!(v.reason.starts_with("no-coverage"), "{}", v.reason);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforcement_settings_without_key_falls_through_to_root() {
+        let root = paused_claude("enf-settings-nokey", "paused");
+        std::fs::write(root.join(".bram/settings.json"), r#"{"ui":{}}"#).unwrap();
+        let v = write_uncovered(&root);
+        assert_eq!(v.decision, "allow");
+        assert!(
+            v.reason.starts_with("enforcement-paused:no-coverage"),
+            "{}",
+            v.reason
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforcement_unmarked_dot_bram_settings_ignored() {
+        let root = managed_claude("enf-unmarked");
+        std::fs::remove_file(root.join(".bram/.gitignore")).unwrap();
+        std::fs::write(
+            root.join(".bram/settings.json"),
+            r#"{"worklist":{"enforcement":"paused"}}"#,
+        )
+        .unwrap();
+        assert!(!claude_enforcement_paused(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn enforcement_on_still_denies_uncovered_write() {
         let root = paused_claude("enf-on", "on");
         let v = write_uncovered(&root);
@@ -10562,5 +11039,72 @@ mod state_dir_tests {
         let old = "Read and follow this Bram turn: @resources/outbound-turns/7-turn.json"; // state-dir: literal ok (the retired name, under test)
         assert_eq!(outbound_turn_text(&root, old), "");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+// freestyle-mode-host (decision 2026-11-22): the user's mode record is the
+// host's alone. One test, because it sets the process-wide
+// BRAM_USER_STATE_DIR and the rest of the suite must not see it move.
+#[cfg(test)]
+mod user_mode_record_tests {
+    use super::{
+        bash_names_user_mode_record, codex_apply_patch_branch, is_user_mode_record,
+        write_edit_branch,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn the_mode_record_is_refused_to_every_agent_write_surface() {
+        let dir = std::env::temp_dir().join(format!("bram-user-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("BRAM_USER_STATE_DIR", &dir);
+        let record = dir.join("folders.json");
+        let record_s = record.to_string_lossy().into_owned();
+
+        // Recognition: the record by path, with quotes, and not its neighbors.
+        assert!(is_user_mode_record(&record_s));
+        assert!(is_user_mode_record(&format!("\"{}\"", record_s)));
+        assert!(!is_user_mode_record(
+            &dir.join("other.json").to_string_lossy()
+        ));
+        assert!(!is_user_mode_record("/some/project/.bram/worklist.json"));
+        assert!(!is_user_mode_record(""));
+
+        // Shell spellings: absolute, tilde and $HOME forms; a plain read of
+        // something else is not a hit.
+        assert!(bash_names_user_mode_record(&format!(
+            "jq . x > {}",
+            record_s
+        )));
+        assert!(bash_names_user_mode_record(
+            "echo '{}' >> ~/.bram/folders.json"
+        ));
+        assert!(bash_names_user_mode_record(
+            "cp a \"$HOME/.bram/folders.json\""
+        ));
+        assert!(!bash_names_user_mode_record("git status"));
+
+        // A fired violation on the Claude Write surface.
+        let payload = json!({ "tool_input": { "file_path": record_s } });
+        let v = write_edit_branch("claude", &payload, "Write");
+        assert_eq!(v.decision, "deny");
+        assert_eq!(v.reason, "host-owned-mode-record");
+        assert!(v.message.contains("an agent never does"));
+
+        // And on Codex's apply_patch.
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-x\n+y\n*** End Patch\n",
+            record_s
+        );
+        let v = codex_apply_patch_branch(
+            &dir,
+            &json!({ "patch": patch, "input": patch }),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(v.decision, "deny");
+        assert!(v.reason.starts_with("host-owned-mode-record"));
+
+        std::env::remove_var("BRAM_USER_STATE_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,6 +20,18 @@
   var.lastRenameOriginalTitle=""
   var.lastRenameTitle="">
 
+  <!-- session-links-by-id: /sessions?session=<provider>:<id> shows that
+       session in a panel above the list, whatever the active provider.
+       Derived <variable>s, not var.s, so they follow the route as it changes.
+       https://docs.xmlui.org/howto/deep-link-to-a-tab-or-section -->
+  <variable name="linked" value="{window.__bramSessionAddress($queryParams.session)}" />
+  <variable name="linkedRow" value="{window.__bramLinkedSessionRow(linkedList.value, linked)}" />
+  <DataSource
+    id="linkedList"
+    url="/__sessions/list"
+    queryParams="{{ provider: linked &amp;&amp; linked.provider }}"
+    when="{!!linked}" />
+
   <!-- Browse list with full-text filtering through the shared SQLite index and
        inline SessionDetail. Search hits are joined back to the lightweight
        session metadata rows so browse actions and columns remain available. -->
@@ -47,24 +59,74 @@
     queryParams="{{ provider: currentProvider }}"
     when="{(sessionsExpanded || searchQuery.trim().length >= 2) &amp;&amp; !!currentProvider}" />
 
+  <!-- sessions-search-all-providers: while a query is active, every provider's
+       full list is fetched so a hit from any provider joins to its row. The
+       current provider's list is sessionsFull above, so it is not fetched
+       twice. https://www.xmlui.org/docs/reference/components/DataSource -->
+  <DataSource
+    id="searchListClaude"
+    url="/__sessions/list"
+    queryParams="{{ provider: 'claude' }}"
+    when="{searchReady &amp;&amp; currentProvider !== 'claude'}" />
+  <DataSource
+    id="searchListCodex"
+    url="/__sessions/list"
+    queryParams="{{ provider: 'codex' }}"
+    when="{searchReady &amp;&amp; currentProvider !== 'codex'}" />
+  <DataSource
+    id="searchListOpencode"
+    url="/__sessions/list"
+    queryParams="{{ provider: 'opencode' }}"
+    when="{searchReady &amp;&amp; currentProvider !== 'opencode'}" />
+  <DataSource
+    id="searchListAntigravity"
+    url="/__sessions/list"
+    queryParams="{{ provider: 'antigravity' }}"
+    when="{searchReady &amp;&amp; currentProvider !== 'antigravity'}" />
+
   <DataSource
     id="sessionsSearch"
     url="/__search"
     queryParams="{{ q: searchQuery, limit: 500, types: 'session' }}"
     when="{searchQuery.trim().length >= 2}" />
 
+  <!-- The context threshold (sessions.suggestAtContextTokens) that colors a
+       row's CONTEXT cell, read the way Settings and the footer tip read it. -->
+  <DataSource id="contextThresholdSettings" url="/__settings" />
+
   <variable
     name="sessionsSource"
     value="{((sessionsExpanded || searchQuery.trim().length >= 2) &amp;&amp; sessionsFull.value) ? sessionsFull.value : (sessionsFirstPage.value || [])}" />
   <variable name="searchNeedle" value="{searchQuery.trim().toLowerCase()}" />
   <variable name="searchReady" value="{searchNeedle.length >= 2}" />
+  <!-- sessions-search-all-providers: every provider's list is in (the current
+       one is sessionsFull) before hits are joined, so a hit is not shown as
+       unlisted just because its list is still loading. A list that failed
+       counts as settled (its hits show as unlisted rows), so one provider's
+       error can't blank the whole search. -->
+  <variable name="searchListsLoaded" value="{
+    (sessionsFull.loaded || !!sessionsFull.error)
+      &amp;&amp; (currentProvider === 'claude' || searchListClaude.loaded || !!searchListClaude.error)
+      &amp;&amp; (currentProvider === 'codex' || searchListCodex.loaded || !!searchListCodex.error)
+      &amp;&amp; (currentProvider === 'opencode' || searchListOpencode.loaded || !!searchListOpencode.error)
+      &amp;&amp; (currentProvider === 'antigravity' || searchListAntigravity.loaded || !!searchListAntigravity.error)
+  }" />
   <variable name="filteredSessions" value="{
     searchReady
-      ? (sessionsSearch.value || [])
-          .map(hit => (sessionsSource || []).find(s => s.id === hit.id &amp;&amp; s.provider === hit.provider))
-          .filter(s => !!s)
+      ? (searchListsLoaded &amp;&amp; sessionsSearch.value
+          ? window.__bramSessionsSearchRows(sessionsSearch.value, [sessionsFull.value, searchListClaude.value, searchListCodex.value, searchListOpencode.value, searchListAntigravity.value])
+          : [])
       : (searchNeedle ? [] : (sessionsSource || []))
   }" />
+
+  <!-- sessions-search-all-providers: the tab follows an agent switch. Meta's
+       onLoaded resets currentProvider (and the expansion) when the provider
+       differs; before this the tab got no prop and refetched meta only on
+       sessions-list-changed.
+       https://www.xmlui.org/docs/reference/components/ChangeListener -->
+  <ChangeListener
+    listenTo="{$props.activeProvider}"
+    onDidChange="sessionsMeta.refetch()" />
   <!-- sessions-delete-pending-self-heal: drop pending ids still present in the
        list so a stuck "pending" row re-enables. -->
   <ChangeListener
@@ -205,18 +267,21 @@
     listenTo="{sessionsListChangedEvt.value &amp;&amp; sessionsListChangedEvt.value.tick}"
     onDidChange="() => { sessionsMeta.refetch(); sessionsFirstPage.refetch(); if (sessionsExpanded || searchNeedle) sessionsFull.refetch(); }" />
 
-  <VStack padding="$space-4" gap="$space-3" overflowY="auto" height="100%">
+  <!-- pinned-header: heading, filters and the column-header row stay put;
+       the session rows scroll under them (PinnedHeader.xmlui). No emitEvent
+       in the moved markup. -->
+  <VStack padding="$space-4" gap="0" height="*">
+   <PinnedHeader gap="0">
+    <property name="headerTemplate">
+     <VStack gap="$space-3">
     <HStack gap="$space-3" verticalAlignment="center">
-      <Link when="{$queryParams.from === 'tip'}" noIndicator
-        tooltip="Back to where you were" onClick="navigate(-1)">
-        <Text value="← Back" />
-      </Link>
+      <BackLink when="{$queryParams.from === 'tip' || !!linked}" />
       <Heading level="h2">Sessions</Heading>
       <SearchBox
         boxWidth="22rem"
         placeholder="Filter sessions…"
         initialValue="{searchQuery}"
-        inProgress="{searchReady &amp;&amp; (sessionsSearch.inProgress || sessionsFull.inProgress)}"
+        inProgress="{searchReady &amp;&amp; (sessionsSearch.inProgress || sessionsFull.inProgress || searchListClaude.inProgress || searchListCodex.inProgress || searchListOpencode.inProgress || searchListAntigravity.inProgress)}"
         onQueryChange="(q) => { searchQuery = q; setLastSearchQuery(q) }"
         onClear="searchQuery = ''; setLastSearchQuery(''); expandedId = null" />
       <Button
@@ -226,11 +291,10 @@
         tooltip="Start a fresh session and make it current"
         onClick="newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionOpen = true" />
     </HStack>
-    <Text
-      when="{sessionsMeta.value}"
-      fontSize="$fontSize-sm"
-      color="$textColor-secondary"
-      value="{sessionsMeta.value.count > 0 ? ('Auto-detected provider: ' + sessionsMeta.value.provider + ' (' + sessionsMeta.value.count + ' session' + (sessionsMeta.value.count === 1 ? '' : 's') + ')') : ('Auto-detected provider: ' + sessionsMeta.value.provider + ' (no sessions yet)')}" />
+    <!-- sessions-search-all-providers (Jon, 2026-11-25): no provider header.
+         The tab follows the agent dropdown, so "Auto-detected provider" only
+         repeated it, and a "Matches across …" line under search was noise;
+         each search row names its provider. -->
     <VStack
       when="{sessionsMeta.value &amp;&amp; sessionsMeta.value.discoveryNotes &amp;&amp; sessionsMeta.value.discoveryNotes.length > 0}"
       gap="$space-1"
@@ -242,7 +306,6 @@
       </Items>
     </VStack>
 
-    <VStack gap="0" width="100%">
       <HStack
         gap="$space-3"
         paddingHorizontal="$space-3"
@@ -251,8 +314,24 @@
         borderBottom="1px solid $borderColor">
         <Text width="*" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="TITLE" />
         <Text width="140px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="MODIFIED" />
+        <!-- sessions-table-context-and-floor: tooltip is plain text,
+             https://www.xmlui.org/docs/howto/show-a-multi-line-or-formatted-tooltip -->
+        <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="CONTEXT" tooltip="Tokens in this session's last call: what its next turn would send. Past the threshold in Settings it turns the warning color: start a new session for that work." />
+        <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="FLOOR" tooltip="Tokens in its first call: about where a fresh session starts." />
         <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="SIZE" />
       </HStack>
+     </VStack>
+    </property>
+      <VStack when="{!!linked}" gap="$space-2" padding="$space-3" borderBottom="1px solid $borderColor">
+        <!-- session-links-by-id: labelled as the Context tab labels it; the
+             way back is the header's BackLink, as on Context. -->
+        <Text fontWeight="$fontWeight-bold" value="{window.__bramLinkedSessionLabel(linked)}" />
+        <Text when="{!!linkedRow}" value="{linkedRow &amp;&amp; linkedRow.title}" />
+        <Text when="{linkedList.loaded &amp;&amp; !linkedRow}" fontSize="$fontSize-sm" color="$textColor-secondary"
+          value="Not in this project's session list" />
+        <SessionDetail when="{!!linkedRow || linkedList.loaded}" sessionId="{linked &amp;&amp; linked.id}" provider="{linked &amp;&amp; linked.provider}"
+          height="600px" />
+      </VStack>
       <Items data="{filteredSessions}">
         <VStack gap="0" borderBottom="1px solid $borderColor">
           <HStack
@@ -263,26 +342,32 @@
             opacity="{(pendingDeletes.includes($item.id) || pendingRenames.includes($item.id)) ? 0.5 : 1}">
             <!-- sessions-switch-icon-and-land-on-transcript: icon-only switch/reload button -->
             <Button
+              when="{!$item.unlisted}"
               icon="{$item.current ? 'restart' : 'swap'}"
               variant="ghost"
               size="xs"
               enabled="{!$item.pending &amp;&amp; !(pendingDeletes.includes($item.id) || pendingRenames.includes($item.id))}"
               tooltip="{$item.pending ? 'Available after the first message creates the Codex session' : (pendingDeletes.includes($item.id) ? 'delete pending' : (pendingRenames.includes($item.id) ? 'rename pending' : ($item.current ? 'Reload this session (restarts the agent)' : 'Switch to this session (restarts the agent on it)')))}"
               onClick="window.__bramReloadAgentSessionClick($item.provider, $item.id, toast)" />
+            <!-- Rename before delete (Jon, 2026-11-23): the common action sits
+                 next to the switch button, the destructive one at the end.
+                 Delete confirms before it sends. -->
             <Button
-              label="{deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy &amp;&amp; lastDeleteId === $item.id ? '…' : '✕'}"
-              variant="ghost"
-              size="xs"
-              enabled="{window.__bramSessionEditEnabled($item, 'delete', pendingDeletes, pendingRenames) &amp;&amp; !(deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy)}"
-              tooltip="{window.__bramSessionEditTooltip($item, 'delete', pendingDeletes, pendingRenames)}"
-              onClick="lastDeleteId = $item.id; if (confirm('Delete session?', 'This cannot be undone.', 'Delete')) window.__bramPaneAction('deleteSession', '/__sessions/delete', { query: { id: $item.id, provider: $item.provider } })" />
-            <Button
+              when="{!$item.unlisted}"
               label="✎"
               variant="ghost"
               size="xs"
               enabled="{window.__bramSessionEditEnabled($item, 'rename', pendingDeletes, pendingRenames)}"
               tooltip="{window.__bramSessionEditTooltip($item, 'rename', pendingDeletes, pendingRenames)}"
               onClick="renamingSession = { id: $item.id, provider: $item.provider, title: ($item.title || '') }; renameDraft = ($item.title || '')" />
+            <Button
+              when="{!$item.unlisted}"
+              label="{deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy &amp;&amp; lastDeleteId === $item.id ? '…' : '✕'}"
+              variant="ghost"
+              size="xs"
+              enabled="{window.__bramSessionEditEnabled($item, 'delete', pendingDeletes, pendingRenames) &amp;&amp; !(deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy)}"
+              tooltip="{window.__bramSessionEditTooltip($item, 'delete', pendingDeletes, pendingRenames)}"
+              onClick="lastDeleteId = $item.id; if (confirm('Delete session?', 'This cannot be undone.', 'Delete')) window.__bramPaneAction('deleteSession', '/__sessions/delete', { query: { id: $item.id, provider: $item.provider } })" />
             <!-- session-groups: a loose session can join a group that has no
                  session on this agent yet, and takes the group's name. Each
                  entry carries this row's id (inside Items, $item is the
@@ -300,7 +385,7 @@
               </Items>
             </DropdownMenu>
             <Link
-              when="{!$item.pending}"
+              when="{!$item.pending &amp;&amp; !$item.unlisted}"
               width="*"
               onClick="expandedId = (expandedId === $item.id) ? null : $item.id"
               noIndicator>
@@ -313,9 +398,18 @@
               when="{$item.pending}"
               width="*"
               color="$textColor-secondary"
-              value="{'[requested] ' + ($item.title || '(untitled)') + ' — session not yet confirmed'}" />
-            <Text width="140px" fontSize="$fontSize-sm" value="{formatDateTime(new Date($item.mtime * 1000), 'yyyy-MM-dd HH:mm')}" />
-            <Text width="70px" fontSize="$fontSize-sm" value="{$item.pending ? 'Pending' : (Math.round($item.size / 1024) + ' KB')}" />
+              value="{window.__bramPendingSessionLabel($item)}" />
+            <!-- sessions-search-all-providers: a hit with no listed row: title and
+                 a note, no actions -->
+            <VStack when="{$item.unlisted}" width="*" gap="0">
+              <Text width="100%" value="{$item.title || '(untitled)'}" />
+              <Text fontSize="$fontSize-xs" color="$textColor-secondary" value="Not in this project's session list" />
+            </VStack>
+            <Text when="{searchReady}" fontSize="$fontSize-xs" color="$textColor-secondary" value="{window.__bramProviderLabel($item.provider)}" />
+            <Text when="{!$item.unlisted}" width="140px" fontSize="$fontSize-sm" value="{formatDateTime(new Date($item.mtime * 1000), 'yyyy-MM-dd HH:mm')}" />
+            <Text when="{!$item.unlisted}" width="70px" fontSize="$fontSize-sm" color="{window.__bramSessionTokensCellColor($item.context, contextThresholdSettings.value, $item.provider)}" value="{window.__bramSessionTokensCell($item.context)}" />
+            <Text when="{!$item.unlisted}" width="70px" fontSize="$fontSize-sm" value="{window.__bramSessionTokensCell($item.floor)}" />
+            <Text when="{!$item.unlisted}" width="70px" fontSize="$fontSize-sm" value="{window.__bramSessionSizeLabel($item)}" />
           </HStack>
           <!-- session-groups: the session's group (switching agents moves
                among its members), with Leave for when one has drifted. -->
@@ -337,7 +431,7 @@
               tooltip="{window.__bramSessionLeaveTooltip($item)}"
               onClick="window.__bramUnpairSession($item.provider, $item.id, toast)" />
           </HStack>
-          <VStack when="{expandedId === $item.id}" paddingBottom="$space-2">
+          <VStack when="{expandedId === $item.id &amp;&amp; !$item.unlisted}" paddingBottom="$space-2">
             <SessionDetail sessionId="{$item.id}" provider="{$item.provider}"
               height="600px" query="{searchQuery.trim()}" />
           </VStack>
@@ -369,8 +463,8 @@
         color="$textColor-secondary" fontSize="$fontSize-sm"
         value="Type at least 2 characters to search session transcripts." />
       <Text
-        when="{searchReady &amp;&amp; sessionsSearch.loaded &amp;&amp; sessionsFull.loaded &amp;&amp; !sessionsSearch.inProgress &amp;&amp; !sessionsFull.inProgress &amp;&amp; filteredSessions.length === 0}"
+        when="{searchReady &amp;&amp; sessionsSearch.loaded &amp;&amp; searchListsLoaded &amp;&amp; !sessionsSearch.inProgress &amp;&amp; !sessionsFull.inProgress &amp;&amp; filteredSessions.length === 0}"
         color="$textColor-secondary" fontSize="$fontSize-sm" value="No matching sessions." />
-    </VStack>
+   </PinnedHeader>
   </VStack>
 </Component>

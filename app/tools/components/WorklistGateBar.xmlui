@@ -1,4 +1,4 @@
-<Component name="WorklistGateBar" var.gateSent="{[]}" var.gateLockTick="{0}" var.gateLastSessionTick="{0}">
+<Component name="WorklistGateBar" var.gateSent="{[]}" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}">
   <!-- issue-278: the Worklist gate, in the Footer.
        The gate row cannot be pinned where it lived - `position: sticky` cannot
        escape its containing block, and `dock` needs a bounded parent height
@@ -8,8 +8,23 @@
        selection arrives by PushSource and the message text from the single
        Footer composer, which now serves both roles. -->
   <DataSource id="gateWorklist" url="/__worklist" transformResult="{(d) => window.__bramWorklistAccept(d)}" />
+  <ModalDialog id="gateOutsideDialog" title="{$param &amp;&amp; $param.title}">
+    <Markdown content="{($param &amp;&amp; $param.body) || ''}" />
+  </ModalDialog>
   <DataSource id="gateConfig" url="/__worklist-config" />
   <DataSource id="gateClaim" url="/__inflight" />
+  <!-- delegated-release-warns-while-subagent-runs: the subagent roster, so
+       Release can tell a running subagent from one whose stop never arrived.
+       Same request as the footer's chips, so one cached fetch.
+       https://www.xmlui.org/docs/howto/share-one-datasource-fetch-across-components -->
+  <DataSource id="gateAgents" url="/__agents" onError="() => null" />
+  <PushSource
+    id="gateAgentsEvt"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('subagents-changed')}" />
+  <ChangeListener
+    listenTo="{gateAgentsEvt.value &amp;&amp; gateAgentsEvt.value.tick}"
+    onDidChange="() => gateAgents.refetch()" />
   <!-- issue-404-serial-gate-bar-first-cut: the current branch, for
        Commit's hover ("where does this land"), refetched on the same host
        event the Commits tab uses. -->
@@ -43,16 +58,6 @@
   <ChangeListener
     listenTo="{gateClaimEvt.value &amp;&amp; gateClaimEvt.value.tick}"
     onDidChange="window.__bramRefetchOnLiveEvent(gateClaimEvt.value, gateClaim)" />
-  <!-- item-last-session-switch-there: the current session, for the "Last
-       worked on in" line. The footer's small list fetch, refetched on the
-       same event, so a switch updates the line without a board refetch. -->
-  <DataSource id="gateSessions" url="/__sessions/list" queryParams="{{ limit: 20 }}" />
-  <PushSource
-    id="gateSessionsChanged"
-    subscribe="{window.bramSubscribeTauriEvent('sessions-list-changed')}" />
-  <ChangeListener
-    listenTo="{gateSessionsChanged.value}"
-    onDidChange="() => gateSessions.refetch()" />
   <!-- instrument-w2-selection-handoff (observe only, TRIPWIRE): the receiving
        half. `render` is the actual gate on the button row below - buttons are
        ABSENT when it is false, as opposed to greyed, since they gate on
@@ -107,8 +112,30 @@
        beneath it. Supersedes next-move-button-inline-and-quiet's end-of-line
        placement, which left-aligned the button once the line wrapped.
        https://www.xmlui.org/docs/howto/center-content-on-the-page -->
+  <!-- issue-368-addressed-turn-context, rung 2: when the RUNNING turn is
+       addressed to an id in the selection (an approved:/iterate:/drop: turn
+       naming it, per the host's turn-context events), the commit-emitting
+       buttons are withheld outright rather than confirmed — the turn
+       literally names the item whose files it may still be editing, so
+       "edits may still be landing" is a fact, not a guess. Selections
+       outside the addressed set keep the coarse caution above. The context
+       clears on turn end (host detectors), so the row unlocks itself.
+       Declared above the start-consequence line, which also reads it. -->
+  <PushSource id="gateTurnCtx" subscribe="{window.bramSubscribeTurnContext()}" />
+  <!-- item-waiting-on-background-work: the agent's declared wait (POST
+       /__worklist/wait) holds the same line and the same Commit hold after
+       the turn has ended, until the agent comes back to the item. -->
+  <PushSource id="gateWait" subscribe="{window.bramSubscribeWorklistWait()}" />
+  <!-- The wait line turns "overdue" when its expected end passes, and the
+       hold lapses 30 minutes after that: both are clock facts, so this tick
+       re-evaluates them. Runs only while a wait is declared.
+       https://www.xmlui.org/docs/reference/components/Timer -->
+  <Timer
+    interval="30000"
+    enabled="{window.__bramWaitDeclared(gateWait.value)}"
+    onTick="gateWaitTick = gateWaitTick + 1" />
   <VStack
-    when="{window.__bramShowStartConsequence(gateWorklist.value, gateSel.value, gateClaim.value)}"
+    when="{window.__bramShowStartConsequence(gateWorklist.value, gateSel.value, gateClaim.value, gateTurnCtx.value)}"
     horizontalAlignment="center"
     gap="$space-1"
     paddingHorizontal="$space-2"
@@ -132,35 +159,14 @@
         onClick="window.__bramAskSequence(gateSel.value)" />
     </Theme>
   </VStack>
-  <!-- item-last-session-switch-there: a ticked item last worked on in
-       another session offers to switch there. lastSession is computed by the
-       host from the state-mirror ledger; the switch is the Sessions tab's,
-       and lands on the Transcript. -->
-  <HStack
-    when="{!!window.__bramGateLastSession(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateSessions.value, gateLastSessionTick)}"
-    horizontalAlignment="center"
-    verticalAlignment="center"
-    gap="$space-2"
-    paddingHorizontal="$space-8"
-    paddingTop="$space-1">
-    <Text value="{window.__bramGateLastSessionLine(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateSessions.value, gateLastSessionTick)}" />
-    <Button
-      label="Switch there"
-      size="xs"
-      variant="outlined"
-      icon="swap"
-      onClick="window.__bramGateSwitchToLastSession(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateSessions.value, toast)" />
-    <!-- gate-last-session-line-dismissable: × declines the offer for this
-         selection and session; same ghost × as the composer's. -->
-    <Button label="×" variant="ghost" size="xs"
-      tooltip="Dismiss: stay in this session"
-      onClick="gateLastSessionTick = window.__bramGateLastSessionDismissClick(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateSessions.value, gateLastSessionTick)" />
-  </HStack>
+  <!-- remove-last-session-switch-offer (Jon, 2026-11-25: "has not proven
+       useful, is confusing, yank for now"): the "Last worked on in another
+       session … Switch there" line was here; see git history. -->
   <!-- gate-remove-commit-share-radio: the commit-time "One commit / A commit
        each" radio is gone. For disjoint selections it changed nothing (the
        payload was identical, one worklist-commit, one commit), one approval
        can't yield N commits anyway (#272), and its only live effect was the
-       split-shared-files hunk separation #273 froze. Commit on N ticked items
+       by-hand hunk separation #273 froze. Commit on N ticked items
        makes one commit; __bramStartConsequence says so, and separate commits
        are the serial path: commit one at a time. -->
   <!-- `when` carries the full expression rather than a same-element var:
@@ -177,7 +183,7 @@
     onDidChange="window.__bramW2ResetStartMode()" />
   <!-- gate-withholds-futile-joint-commit-offer, commit side: Commit is still
        withheld when a still-begun same-click partner is unselected (the host
-       would refuse it, op=refuse-joint-interval), but the "Committable
+       would refuse it), but the "Committable
        together with … — select both." line that explained it is gone (Jon,
        2026-11-08: "we can lose this verbiage now"); What's my next move? and
        its plan answer what to tick. -->
@@ -244,7 +250,7 @@
       <HStack gap="$space-1" verticalAlignment="center">
         <Checkbox
           initialValue="{$item.close}"
-          onDidChange="(v) => window.__bramGateCloseToggle($item.itemId, $item.number, v, $item.closesIssues)" />
+          onDidChange="(v) => gateCloseTick = window.__bramGateCloseToggle($item.itemId, $item.number, v, $item.closesIssues)" />
         <Text
           value="{'closes #' + $item.number}"
           fontSize="$fontSize-sm"
@@ -256,7 +262,7 @@
         <TextBox
           width="14rem"
           placeholder="closing comment (optional)"
-          onDidChange="(v) => window.__bramGateCloseComment($item.itemId, $item.number, v, $item.closesIssues)" />
+          onDidChange="(v) => gateCloseTick = window.__bramGateCloseComment($item.itemId, $item.number, v, $item.closesIssues)" />
       </HStack>
     </Items>
   </HStack>
@@ -270,7 +276,7 @@
        disables a button; per the issue's own framing the guard makes the
        conflict visible and lets the user reconcile it, it never decides. -->
   <HStack
-    when="{(window.__bramGateCloseContradiction(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateClaim.value, gateText.value) || []).length > 0}"
+    when="{(window.__bramGateCloseContradiction(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateClaim.value, gateText.value, gateCloseTick) || []).length > 0}"
     horizontalAlignment="center"
     gap="$space-2"
     paddingHorizontal="$space-2"
@@ -278,7 +284,7 @@
     <Text
       fontSize="$fontSize-sm"
       color="$color-warn-700"
-      value="{window.__bramGateCloseContradictionMessage(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateClaim.value, gateText.value)}" />
+      value="{window.__bramGateCloseContradictionMessage(gateWorklist.value &amp;&amp; gateWorklist.value.items, gateSel.value, gateClaim.value, gateText.value, gateCloseTick)}" />
   </HStack>
   <!-- issue-368-commit-caution-while-agent-working: a commit-emitting click
        taken while the agent's turn is in flight is withheld once — this row
@@ -296,29 +302,28 @@
        caution for those kinds. The queued button is disabled; the row's
        Cancel is the only control. Stopping the turn delivers it sooner. -->
   <PushSource id="gateQueue" subscribe="{window.bramSubscribeGateQueue()}" />
-  <!-- issue-368-addressed-turn-context, rung 2: when the RUNNING turn is
-       addressed to an id in the selection (an approved:/iterate:/drop: turn
-       naming it, per the host's turn-context events), the commit-emitting
-       buttons are withheld outright rather than confirmed — the turn
-       literally names the item whose files it may still be editing, so
-       "edits may still be landing" is a fact, not a guess. Selections
-       outside the addressed set keep the coarse caution above. The context
-       clears on turn end (host detectors), so the row unlocks itself. -->
-  <PushSource id="gateTurnCtx" subscribe="{window.bramSubscribeTurnContext()}" />
-  <HStack
-    when="{!!window.__bramAddressedBlockMessage(gateSel.value, gateTurnCtx.value)}"
+  <!-- gate-bar-one-line-while-working: this is the only line while the turn
+       works (the start-consequence line steps aside). Plain color, since
+       there is no action to take but wait.
+       item-waiting-on-background-work (Jon, 2026-11-19: "use flush-left style
+       for the long message"): the same layout as the delegated line below,
+       a fit-content Text centred in the bar with its wrapped lines
+       left-aligned.
+       https://www.xmlui.org/docs/howto/know-when-to-use-fit-content -->
+  <VStack
+    when="{!!window.__bramAddressedBlockMessage(gateSel.value, gateTurnCtx.value, gateWait.value, gateWaitTick)}"
     horizontalAlignment="center"
-    gap="$space-2"
     paddingHorizontal="$space-2"
     paddingTop="$space-1">
     <Text
+      width="fit-content"
+      textAlign="left"
       fontSize="$fontSize-sm"
-      color="$color-warn-700"
-      value="{window.__bramAddressedBlockMessage(gateSel.value, gateTurnCtx.value)}" />
-  </HStack>
+      color="$textColor-secondary"
+      value="{window.__bramAddressedBlockMessage(gateSel.value, gateTurnCtx.value, gateWait.value, gateWaitTick)}" />
+  </VStack>
   <HStack
     when="{!!gateQueue.value}"
-    wrapContent="true"
     horizontalAlignment="center"
     verticalAlignment="center"
     gap="$space-2"
@@ -348,7 +353,7 @@
        https://www.xmlui.org/docs/howto/know-when-to-use-fit-content
        https://www.xmlui.org/docs/howto/center-content-on-the-page -->
   <VStack
-    when="{!!window.__bramDelegatedBlocker(gateClaim.value, gateSel.value)}"
+    when="{!!window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) || !!window.__bramSharedFilesBlocker(gateClaim.value, gateSel.value, gateWorklist.value.items)}"
     horizontalAlignment="center"
     gap="$space-1"
     paddingHorizontal="$space-2"
@@ -357,14 +362,41 @@
       width="fit-content"
       textAlign="left"
       fontSize="$fontSize-sm"
-      color="$color-warn-700"
-      value="{window.__bramDelegatedWhy(gateClaim.value, gateSel.value)}" />
+      color="$textColor-secondary"
+      value="{window.__bramGateDelegatedLine(gateClaim.value, gateSel.value, gateWorklist.value.items)}" />
+    <!-- delegated-release-warns-while-subagent-runs: while the roster says
+         the bound subagent is still running, Release asks first, inline (no
+         browser dialog). gateReleaseAsk holds the agent ids asked about.
+         https://www.xmlui.org/docs/howto/communicate-between-sibling-components -->
     <Button
+      when="{window.__bramDelegatedReleasable(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"
       size="xs"
       variant="outlined"
       label="Release"
-      tooltip="Release the subagent's hold, e.g. if it was cancelled and never reported stopping"
-      onClick="window.__bramDelegatedRelease(gateClaim.value, gateSel.value)" />
+      tooltip="Use when the subagent was cancelled or has finished but its stop never arrived. Releasing now means anything it still writes won't count toward this item."
+      onClick="gateReleaseAsk = window.__bramDelegatedReleaseClick(gateClaim.value, gateSel.value, gateAgents.value)" />
+    <VStack
+      when="{window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"
+      horizontalAlignment="center"
+      gap="$space-1">
+      <Text
+        width="fit-content"
+        textAlign="left"
+        fontSize="$fontSize-sm"
+        value="The subagent is still working. Releasing now means anything it still writes won't count toward this item." />
+      <HStack gap="$space-2">
+        <Button
+          size="xs"
+          variant="outlined"
+          label="Release anyway"
+          onClick="gateReleaseAsk = window.__bramDelegatedReleaseConfirmed(gateClaim.value, gateSel.value)" />
+        <Button
+          size="xs"
+          variant="outlined"
+          label="Keep waiting"
+          onClick="gateReleaseAsk = window.__bramDelegatedReleaseKept(gateSel.value)" />
+      </HStack>
+    </VStack>
   </VStack>
   <!-- locked-board-names-its-own-exit: the escape, stated where the dead
        buttons are. Deliberately NOT gated on a selection, unlike the button
@@ -529,8 +561,8 @@
       <Button
         label="{window.__bramGateQueuedLabel('start', window.__bramStartButtonLabel(gateWorklist.value.items, gateSel.value, gateClaim.value), gateQueue.value)}"
         size="sm"
-        enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) &amp;&amp; window.__bramSelectionAllNeedStart(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramGateQueuedAs(gateQueue.value, 'start')}"
-        onClick="window.__bramGateAct('start', gateWorklist.value.items, gateSel.value, 'together', gateClaim.value)" />
+        enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramSharedFilesBlocker(gateClaim.value, gateSel.value, gateWorklist.value.items) &amp;&amp; window.__bramSelectionAllNeedStart(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramGateQueuedAs(gateQueue.value, 'start')}"
+        onClick="window.__bramGateAct('start', gateWorklist.value.items, gateSel.value, gateClaim.value)" />
     </Tooltip>
     <!-- gate-one-way-to-continue-one-to-finish: dimmed whenever Commit can be
          lit. On a begun `proposed` item both send apply-and-commit, so the row
@@ -542,8 +574,8 @@
       <Button
         label="{window.__bramGateQueuedLabel('start-commit', window.__bramStartVerb(gateWorklist.value.items, gateSel.value, gateClaim.value) + ' &amp; commit', gateQueue.value)}"
         size="sm"
-        enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramSelectionAddressedBlocked(gateSel.value, gateTurnCtx.value) &amp;&amp; (gateSel.value || []).length === 1 &amp;&amp; window.__bramSelectionAllNeedStart(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramSelectionAllCommittable(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramGateQueuedAs(gateQueue.value, 'start-commit')}"
-        onClick="window.__bramGateAct('start-commit', gateWorklist.value.items, gateSel.value, 'together', gateClaim.value)" />
+        enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramSharedFilesBlocker(gateClaim.value, gateSel.value, gateWorklist.value.items) &amp;&amp; !window.__bramSelectionAddressedBlocked(gateSel.value, gateTurnCtx.value, gateWait.value, gateWaitTick) &amp;&amp; (gateSel.value || []).length === 1 &amp;&amp; window.__bramSelectionAllNeedStart(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramSelectionAllCommittable(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramGateQueuedAs(gateQueue.value, 'start-commit')}"
+        onClick="window.__bramGateAct('start-commit', gateWorklist.value.items, gateSel.value, gateClaim.value)" />
     </Tooltip>
     <Tooltip>
       <property name="tooltipTemplate">
@@ -552,9 +584,20 @@
       <Button
         label="{window.__bramGateQueuedLabel('commit', 'Commit', gateQueue.value)}"
         size="sm"
-        enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramSelectionAddressedBlocked(gateSel.value, gateTurnCtx.value) &amp;&amp; window.__bramSelectionAllCommittable(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramGateQueuedAs(gateQueue.value, 'commit')}"
-        onClick="window.__bramGateAct('commit', gateWorklist.value.items, gateSel.value, 'together', gateClaim.value)" />
+        enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramSelectionAddressedBlocked(gateSel.value, gateTurnCtx.value, gateWait.value, gateWaitTick) &amp;&amp; window.__bramSelectionAllCommittable(gateWorklist.value.items, gateSel.value, gateClaim.value) &amp;&amp; !window.__bramGateQueuedAs(gateQueue.value, 'commit')}"
+        onClick="window.__bramGateAct('commit', gateWorklist.value.items, gateSel.value, gateClaim.value)" />
     </Tooltip>
+    <!-- plain-words: shown only when the commit would include lines no item
+         wrote; replaces the take line's "including +u -v no item wrote".
+         Same {title, body} -> open() pattern as the files table's (i)
+         (https://www.xmlui.org/docs/reference/components/ModalDialog#open). -->
+    <Button
+      when="{!!window.__bramSelectionOutsideEdits(gateTake.value, gateSel.value, gateWorklist.value)}"
+      label="ⓘ"
+      variant="ghost"
+      size="xs"
+      tooltip="Also includes other edits"
+      onClick="gateOutsideDialog.open(window.__bramOutsideEditsExplain(gateTake.value, gateSel.value, gateWorklist.value))" />
     <!-- switch-to-transcript-on-action: Refine retired. It was never an
          authorization — the other gate buttons write auth records; Refine
          wrote none, it was conversation squatting among the signatures from
@@ -572,7 +615,7 @@
         label="Drop"
         size="sm"
         enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramDelegatedBlocker(gateClaim.value, gateSel.value)}"
-        onClick="window.__bramGateAct('drop', gateWorklist.value.items, gateSel.value, 'together', gateClaim.value)" />
+        onClick="window.__bramGateAct('drop', gateWorklist.value.items, gateSel.value, gateClaim.value)" />
     </Tooltip>
   </HStack>
 </Component>

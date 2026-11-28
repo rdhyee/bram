@@ -279,7 +279,7 @@
        Transcript.xmlui. Do not add a competing height/overflow boundary here.
        https://docs.xmlui.org/howto/pin-sticky-content-below-the-appheader -->
   <VStack padding="$space-4" gap="$space-3">
-    <StickySection stickTo="top" top="$height-AppHeader" backgroundColor="$backgroundColor">
+    <StickySection stickTo="top" backgroundColor="$backgroundColor">
       <!-- A fit-content column lets the query row establish the width; the date
            control beneath it follows that same width instead of stretching across
            the remainder of the page. Stack sizing:
@@ -294,10 +294,8 @@
              page was entered via a deep link (q in the URL). Worklist expansion
              state persists via the window-side UI-state store, so a plain
              navigate restores the item the user replayed from. -->
-        <Link when="{!!$queryParams.q}" noIndicator tooltip="Back to the Worklist, restoring the open item"
-          onClick="navigate('/worklist')">
-          <Text value="← Worklist" />
-        </Link>
+        <BackLink when="{!!$queryParams.q}" label="Worklist" to="/worklist"
+          tooltip="Back to the Worklist, restoring the open item" />
         <Heading level="h2">Search</Heading>
         <Theme paddingHorizontal-Button-xs="$space-0_5">
           <Button

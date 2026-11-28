@@ -30,6 +30,11 @@ Status: decided YYYY-MM-DD · revisit <when>
 
 ## Index
 
+- [2026-11-24 — The pane-idle flush is retired whole; nothing replaces it](2026-11-24-retire-pane-idle-flush.md)
+- [2026-11-23 — Session size on disk is information; live context is the cost, and the trigger for a fresh session](2026-11-23-session-size-is-data-context-is-the-trigger.md)
+- [2026-11-22 — Bram asks how you want to work when it wakes up somewhere new: workflow or freestyle](2026-11-22-workflow-or-freestyle-at-launch.md)
+- [2026-11-19 — One started item per file at a time; same-tree hunk separation is retired, not frozen](2026-11-19-one-started-item-per-file.md)
+- [2026-11-15 — After Setup, the pane tells each agent's user what they need to do, in Bram's words](2026-11-15-agent-reload-after-setup.md)
 - [2026-11-11 — Why commits take lines no item owned: a census, and what to fix first](2026-11-unowned-lines.md)
 - [2026-11-06 — The Transcript session-menu experiment is dropped; switching stays on the Sessions tab for now](2026-11-06-sessions-menu-experiment-dropped.md)
 - [2026-11-04 — Delegated work binds to the claim it was spawned under, and is released only on evidence](2026-11-04-delegated-work-binds-to-the-spawning-claim.md)

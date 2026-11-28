@@ -60,6 +60,7 @@ resources/settings.json
 resources/.bram-port
 resources/.bram-port.json
 resources/.bram-guard-target
+resources/bram-port.lock
 resources/.inflight-claim.json
 resources/.delegated-bindings.json
 resources/.subagent-starts.json
@@ -79,6 +80,7 @@ resources/.host-notes.json
 resources/.needs-you-dismissed.json
 resources/.worklist-direct-edit.json
 resources/.turn-context.json
+resources/.worklist-wait.json
 resources/.target-server-pid
 resources/.settings-note
 resources/.state-move

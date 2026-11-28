@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -15,6 +15,12 @@ mod search_index;
 // transitions ledger). Mirror only — files remain the sole truth this
 // phase. See worklist_state.rs's module doc comment.
 mod worklist_state;
+
+// issue-486-token-accounting-instrument: per-call token accounting, its own
+// module so the instrument for #487 does not grow lib.rs.
+mod token_accounting;
+// context-stack-viewer: the sending view of a Claude session, block by block.
+mod context_stack;
 
 // authorization-step-0-grant-semantics: the target grant lifecycle (docs/authorization.md, "Target grant semantics"). Pure and not yet called; migration step 1 is its first caller.
 mod grant_lifecycle;
@@ -349,6 +355,25 @@ struct ProjectConfig {
     // issue-414: start minimized and/or open the target app in the browser.
     #[serde(default)]
     launch: Option<LaunchConfig>,
+    // repo-authored-first-run-greeting: the repo's own first message, read
+    // when the first-wake greeting is armed.
+    #[serde(default)]
+    greeting: Option<GreetingConfig>,
+    // doorway-stage-a-repo-prompt: prompts a page may ask Bram to stage in
+    // the message box, by name. The words live in committed repo files.
+    #[serde(default)]
+    prompts: Option<std::collections::BTreeMap<String, PromptConfig>>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+struct PromptConfig {
+    #[serde(default)]
+    file: Option<String>,
+    // doorway-page-context: the prompt accepts page data. Without it, a
+    // page's stage(name, {context}) is refused, so data can only reach a
+    // prompt written to treat it as data.
+    #[serde(default)]
+    context: Option<bool>,
 }
 // (The transitional `guards.rustAuthority` toggle was retired by
 // retire-python-hooks-rust-only: the Rust bram-guard is the only
@@ -411,12 +436,6 @@ struct UiConfig {
     show_target_app: Option<bool>,
     #[serde(default, rename = "toolsPaneHotReload")]
     tools_pane_hot_reload: Option<bool>,
-    // pane-idle-flush-when-degraded: opt-in WORKAROUND for an unexplained
-    // agent-pane slowdown (judell/bram#482 for the underlying leak). When
-    // on, the pane reloads itself once it has measurably degraded and nobody
-    // is using it. Default off.
-    #[serde(default, rename = "paneIdleFlush")]
-    pane_idle_flush: Option<bool>,
 }
 
 // suggest-fresh-session: when the agent may suggest starting a fresh session.
@@ -430,6 +449,21 @@ struct SessionsConfig {
     suggest_on_new_issue: Option<bool>,
     #[serde(default, rename = "suggestOnTopicShift")]
     suggest_on_topic_shift: Option<bool>,
+    // session-context-host (#477 step 2): the live context, in tokens, past
+    // which the footer offers Start a new session and the agent asks at the
+    // next natural pause. 0 turns it off. Default 400k: this Mac's ledger
+    // (176 items since 2026-11-07) starts items at a median 330k, and the
+    // 70 items that started above 400k ran at an average 597k.
+    #[serde(default, rename = "suggestAtContextTokens")]
+    suggest_at_context_tokens: Option<u64>,
+    // session-suggestion-share-of-compaction-point: percent of the model's
+    // compaction point at which to suggest a new session. Default 40; 0 is
+    // off. When present, `suggestAtContextTokens` above is ignored.
+    #[serde(default, rename = "suggestAtContextShare")]
+    suggest_at_context_share: Option<u8>,
+    // Per-provider overrides of the shipped fallback compaction points.
+    #[serde(default, rename = "compactionPointByProvider")]
+    compaction_point_by_provider: Option<BTreeMap<String, u64>>,
     // provider-session-pair-offer: whether a switch that finds no partner
     // offers to pair the two sessions or start a new one. Default on.
     #[serde(default, rename = "pairAcrossProviders")]
@@ -573,6 +607,29 @@ fn encode_path_for_filename(p: &std::path::Path) -> String {
         .collect()
 }
 
+// claude-session-dir-dotted-and-late: Claude Code's own name for a project's
+// folder under ~/.claude/projects: every character that isn't an ASCII letter
+// or digit becomes `-` (`/Users/jon/p5.js` → `-Users-jon-p5-js`,
+// `C:\Users\jon\p5.js` → `C--Users-jon-p5-js`). Claude Code does this per
+// UTF-16 unit, so a character outside the BMP becomes two dashes; matched
+// here with len_utf16. `encode_path_for_filename` keeps `.` and other marks,
+// so it misses any such path; it stays as it is because its other callers
+// name Bram's own files, and changing it would orphan them. Claude Code also
+// shortens very long names; the cwd scan covers those.
+fn encode_claude_project_dir(p: &std::path::Path) -> String {
+    let mut out = String::new();
+    for c in p.to_string_lossy().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            for _ in 0..c.len_utf16() {
+                out.push('-');
+            }
+        }
+    }
+    out
+}
+
 fn encode_path_for_filename_ascii_lossy(p: &std::path::Path) -> String {
     p.to_string_lossy()
         .chars()
@@ -607,6 +664,84 @@ struct LaunchConfig {
     // true, or a route such as "/architecture".
     #[serde(default, rename = "openApp")]
     open_app: Option<serde_json::Value>,
+    // issue-498-launch-run-command: a command Bram runs once per launch,
+    // after the user allows it on this machine. Never the app's server or
+    // address, and never owned or stopped by Bram (see run_launch_command).
+    #[serde(default)]
+    run: Option<String>,
+    // launch-run-setting: whether to run it at all. Absent means on: a repo
+    // that commits a `run` wants it run. The Settings tab's switch writes
+    // this to the local .bram/settings.json, which overrides .bram.json.
+    #[serde(default, rename = "runAtLaunch")]
+    run_at_launch: Option<bool>,
+    // launch-stop-command: run when the switch goes off, to stop what `run`
+    // started (Bram can't: the command is unowned and detaches). Only after
+    // this computer allowed `run`; never at quit.
+    #[serde(default)]
+    stop: Option<String>,
+    // issue-499: which half of its screen Bram takes when it opens the app
+    // in the browser: "left" or "right"; absent or false is off.
+    #[serde(default)]
+    placement: Option<serde_json::Value>,
+}
+
+// issue-499: the half of the screen Bram fills, leaving the other for the
+// app's window in the browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Left,
+    Right,
+}
+
+impl Placement {
+    fn as_str(self) -> &'static str {
+        match self {
+            Placement::Left => "left",
+            Placement::Right => "right",
+        }
+    }
+}
+
+// "left" / "right" (any case); false, absent or anything else is off.
+fn parse_placement(v: &serde_json::Value) -> Option<Placement> {
+    match v.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(Placement::Left),
+        "right" => Some(Placement::Right),
+        _ => None,
+    }
+}
+
+// The half of a work area Bram takes, in physical pixels. The halves tile
+// the area exactly: left gets floor(w/2), right gets the rest, starting
+// where left ends.
+fn placement_rect(
+    area_x: i32,
+    area_y: i32,
+    area_w: u32,
+    area_h: u32,
+    side: Placement,
+) -> (i32, i32, u32, u32) {
+    let left_w = area_w / 2;
+    match side {
+        Placement::Left => (area_x, area_y, left_w, area_h),
+        Placement::Right => (area_x + left_w as i32, area_y, area_w - left_w, area_h),
+    }
+}
+
+// repo-authored-first-run-greeting: `.bram.json` "greeting". `file` is the
+// repo-relative text the first message quotes; `name` is the display name
+// the frame introduces (folder name when absent); `orientMe: false` hides
+// the Orient me offer beside the greeting (absent means true). Committed,
+// so a fresh clone programs its own first encounter before Setup has
+// managed anything.
+#[derive(Clone, Default, serde::Deserialize)]
+struct GreetingConfig {
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "orientMe")]
+    orient_me: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -614,18 +749,29 @@ struct LaunchOpts {
     minimized: Option<bool>,
     // Some(None): open the app's own URL; Some(Some(route)): open that route.
     open_app: Option<Option<String>>,
+    placement: Option<Placement>,
 }
 
 static CLI_LAUNCH: OnceLock<LaunchOpts> = OnceLock::new();
 
 fn is_launch_flag(arg: &str) -> bool {
-    arg == "--minimized" || arg == "--open-app" || arg.starts_with("--open-app=")
+    arg == "--minimized"
+        || arg == "--open-app"
+        || arg.starts_with("--open-app=")
+        || arg == "--placement"
+        || arg.starts_with("--placement=")
 }
 
 fn parse_launch_flags(args: &[String]) -> LaunchOpts {
     let mut opts = LaunchOpts::default();
-    for a in args.iter().skip(1) {
-        if a == "--minimized" {
+    for (i, a) in args.iter().enumerate().skip(1) {
+        if a == "--placement" {
+            opts.placement = args
+                .get(i + 1)
+                .and_then(|v| parse_placement(&serde_json::Value::String(v.clone())));
+        } else if let Some(side) = a.strip_prefix("--placement=") {
+            opts.placement = parse_placement(&serde_json::Value::String(side.to_string()));
+        } else if a == "--minimized" {
             opts.minimized = Some(true);
         } else if a == "--open-app" {
             opts.open_app = Some(None);
@@ -668,6 +814,125 @@ fn url_answers(url: &str) -> bool {
     })
 }
 
+// The open-app decision, CLI flag over config: None = don't open,
+// Some(None) = open the app's home, Some(Some(route)) = open that route.
+fn resolved_open_app(cli: &LaunchOpts, cfg: &LaunchConfig) -> Option<Option<String>> {
+    cli.open_app.clone().or_else(|| match &cfg.open_app {
+        Some(serde_json::Value::Bool(true)) => Some(None),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+            Some(Some(s.trim().to_string()))
+        }
+        _ => None,
+    })
+}
+
+// issue-500: Stage Manager puts Bram and the externally opened app in
+// separate stage groups, so switching to one hides the other.
+fn stage_manager_splits_companion(
+    is_macos: bool,
+    stage_manager_on: bool,
+    opens_app: bool,
+    show_target_app: bool,
+) -> bool {
+    is_macos && stage_manager_on && opens_app && !show_target_app
+}
+
+// Whether macOS Stage Manager is on. Any failure reads as off; never
+// changes the setting.
+#[cfg(target_os = "macos")]
+fn stage_manager_enabled() -> bool {
+    hidden_command("defaults")
+        .args(["read", "com.apple.WindowManager", "GloballyEnabled"])
+        .output()
+        .ok()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stage_manager_enabled() -> bool {
+    false
+}
+
+// issue-500-stage-manager-banner-plain-words: set once Bram has actually
+// opened the app in the browser with Stage Manager on, so the banner
+// describes something that happened, not a configuration that might
+// (Jon, 2026-11-20: a banner about a browser window that never opened
+// "makes no sense").
+static STAGE_MANAGER_OPENED_APP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+// issue-500: the status field. True after a Stage Manager open (above)
+// while the app is still not shown inside Bram, so "Show the app inside
+// Bram" clears it.
+fn stage_manager_splits_companion_now(root: Option<&Path>) -> bool {
+    let opened = STAGE_MANAGER_OPENED_APP.load(std::sync::atomic::Ordering::Relaxed);
+    if !opened {
+        return false;
+    }
+    let show_target_app = root
+        .and_then(load_project_config)
+        .and_then(|c| c.ui)
+        .and_then(|u| u.show_target_app)
+        .unwrap_or(false);
+    stage_manager_splits_companion(cfg!(target_os = "macos"), opened, opened, show_target_app)
+}
+
+// issue-499: move and size Bram's own main window to a half of its current
+// monitor's work area. The browser's window is never touched. Failure is
+// traced and the app opens anyway.
+fn place_main_window<R: tauri::Runtime>(app: &AppHandle<R>, side: Placement) {
+    let placed = (|| -> Result<(i32, i32, u32, u32), &'static str> {
+        let w = app.get_webview_window("main").ok_or("no-window")?;
+        let mon = w.current_monitor().ok().flatten().ok_or("no-monitor")?;
+        let area = mon.work_area();
+        let (x, y, ww, hh) = placement_rect(
+            area.position.x,
+            area.position.y,
+            area.size.width,
+            area.size.height,
+            side,
+        );
+        if w.is_maximized().unwrap_or(false) {
+            let _ = w.unmaximize();
+        }
+        // set_size sets the INNER size; take off the frame (title bar,
+        // borders) so the OUTER window fills the half and doesn't run under
+        // the Dock or taskbar.
+        let (dw, dh) = match (w.outer_size(), w.inner_size()) {
+            (Ok(o), Ok(i)) => (
+                o.width.saturating_sub(i.width),
+                o.height.saturating_sub(i.height),
+            ),
+            _ => (0, 0),
+        };
+        w.set_size(tauri::PhysicalSize::new(
+            ww.saturating_sub(dw),
+            hh.saturating_sub(dh),
+        ))
+        .map_err(|_| "set-size-failed")?;
+        w.set_position(tauri::PhysicalPosition::new(x, y))
+            .map_err(|_| "set-position-failed")?;
+        Ok((x, y, ww, hh))
+    })();
+    let line = match placed {
+        Ok((x, y, w, h)) => format!(
+            "op=placement side={} rect={},{},{},{} ok=true",
+            side.as_str(),
+            x,
+            y,
+            w,
+            h
+        ),
+        Err(reason) => format!(
+            "op=placement side={} ok=false reason={}",
+            side.as_str(),
+            reason
+        ),
+    };
+    append_bram_trace_line(app, "launch", &line);
+}
+
 fn apply_launch_options<R: tauri::Runtime>(app: &AppHandle<R>, root: Option<&Path>) {
     let cli = CLI_LAUNCH.get().cloned().unwrap_or_default();
     let cfg = root
@@ -675,13 +940,14 @@ fn apply_launch_options<R: tauri::Runtime>(app: &AppHandle<R>, root: Option<&Pat
         .and_then(|c| c.launch)
         .unwrap_or_default();
     let minimized = cli.minimized.or(cfg.minimized).unwrap_or(false);
-    let open_app = cli.open_app.clone().or_else(|| match &cfg.open_app {
-        Some(serde_json::Value::Bool(true)) => Some(None),
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
-            Some(Some(s.trim().to_string()))
-        }
-        _ => None,
-    });
+    let open_app = resolved_open_app(&cli, &cfg);
+    // issue-499: minimized wins; a minimized window can't be placed.
+    let placement = if minimized {
+        None
+    } else {
+        cli.placement
+            .or_else(|| cfg.placement.as_ref().and_then(parse_placement))
+    };
     if !minimized && open_app.is_none() {
         return;
     }
@@ -716,7 +982,23 @@ fn apply_launch_options<R: tauri::Runtime>(app: &AppHandle<R>, root: Option<&Pat
                     None => base.clone(),
                 };
                 if url_answers(&url) {
+                    if let Some(side) = placement {
+                        place_main_window(&app, side);
+                    }
                     let res = app.opener().open_url(url.clone(), None::<String>);
+                    if cfg!(target_os = "macos") {
+                        let on = stage_manager_enabled();
+                        append_bram_trace_line(
+                            &app,
+                            "launch",
+                            &format!("op=stage-manager on={}", on),
+                        );
+                        if on && res.is_ok() {
+                            STAGE_MANAGER_OPENED_APP
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            emit_replayable_signal(&app, "enhance-status-changed");
+                        }
+                    }
                     append_bram_trace_line(
                         &app,
                         "launch",
@@ -757,7 +1039,7 @@ fn parse_cli_flags() {
     match args[1].as_str() {
         "-h" | "--help" => {
             println!(
-                "Usage: bram [PROJECT_DIR] [--minimized] [--open-app[=<route>]]\n\n\
+                "Usage: bram [PROJECT_DIR] [--minimized] [--open-app[=<route>]] [--placement left|right]\n\n\
                  Tauri shell that pairs a terminal with an XMLUI surface.\n\n\
                  Arguments:\n  \
                    [PROJECT_DIR]    Path to the XMLUI project to load (defaults to current directory)\n\n\
@@ -765,6 +1047,8 @@ fn parse_cli_flags() {
                    --minimized          Start with the Bram window minimized\n  \
                    --open-app[=<route>] Once the target app is served, open it in the system\n                       \
                    browser, optionally at a route (e.g. /architecture)\n  \
+                   --placement left|right  When opening the app, Bram fills that half of its\n                       \
+                   screen (the browser's window is not moved)\n  \
                    -h, --help           Print this help and exit\n  \
                    -V, --version        Print version and exit\n\n\
                  A project can set the same in .bram.json:\n  \
@@ -834,6 +1118,32 @@ fn parse_cli_flags() {
                 std::process::exit(1);
             }
             let report = task_candidates_for_cli(root);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
+            );
+            std::process::exit(0);
+        }
+        // issue-486-token-accounting-instrument: the same report as
+        // GET /__token-accounting, headless: `--token-accounting <root>
+        // [--since <ISO>] [--calls]`.
+        "--token-accounting" => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("bram: --token-accounting requires a project root path");
+                std::process::exit(1);
+            };
+            let root = Path::new(dir);
+            if !root.is_dir() {
+                eprintln!("bram: {} is not a directory", dir);
+                std::process::exit(1);
+            }
+            let since = args
+                .iter()
+                .position(|a| a == "--since")
+                .and_then(|i| args.get(i + 1))
+                .map(|s| s.as_str());
+            let calls = args.iter().any(|a| a == "--calls");
+            let report = token_accounting::run_cli(root, since, calls);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
@@ -2189,6 +2499,7 @@ mod grid_rescue_candidate_tests {
                 cache_source: None,
                 at_host_ms: None,
                 signature_source: None,
+                question_count: None,
             },
             at_ms: 0,
             answered: false,
@@ -3546,7 +3857,7 @@ fn bram_trace_date_stamp_local() -> String {
     }
     #[cfg(windows)]
     {
-        if let Ok(out) = std::process::Command::new("powershell")
+        if let Ok(out) = hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -4156,6 +4467,19 @@ fn append_bram_trace_line<R: tauri::Runtime>(app: &AppHandle<R>, category: &str,
         return;
     }
     let Some(path) = bram_trace_log_file(app) else {
+        // pane-follow-ups-from-harness-narrative: a refused or held launch
+        // never establishes a state folder, so its trace had nowhere to go
+        // and the pane's side of a refusal (what it fetched, what it saw)
+        // was unobservable. With BRAM_TRACE=1 set explicitly, the line goes
+        // to stderr instead, where the harness keeps each scenario's log.
+        if bram_trace_env_override() == Some(true) {
+            eprintln!(
+                "[{}] [{}] {}",
+                format_iso_utc_ms(unix_now_ms()),
+                category,
+                body
+            );
+        }
         return;
     };
     let Ok(mut guard) = bram_trace_file_cell().lock() else {
@@ -5567,6 +5891,8 @@ fn trace_route_entry<R: tauri::Runtime>(
     query: &str,
     correlation_id: &str,
 ) {
+    // Reset the git accounting for this request, traced or not.
+    let _ = git_acct_take();
     if !bram_trace_enabled() {
         return;
     }
@@ -5607,15 +5933,21 @@ fn trace_route_exit<R: tauri::Runtime>(
     body_size: usize,
     duration_ms: u128,
 ) {
+    let (git_calls, git_ms) = git_acct_take();
     if !bram_trace_enabled() {
         return;
     }
+    let git = if git_calls > 0 {
+        format!(" git_calls={} git_ms={}", git_calls, git_ms)
+    } else {
+        String::new()
+    };
     append_bram_trace_line(
         app,
         "route",
         &format!(
-            "phase=exit method={} path={} status={} body_size={} duration_ms={} correlation_id={}",
-            method, path, status, body_size, duration_ms, correlation_id
+            "phase=exit method={} path={} status={} body_size={} duration_ms={}{} correlation_id={}",
+            method, path, status, body_size, duration_ms, git, correlation_id
         ),
     );
 }
@@ -5637,13 +5969,30 @@ fn project_root<R: tauri::Runtime>(app: Option<&AppHandle<R>>) -> Option<PathBuf
     resolve_app_root(app).and_then(|app_root| app_root.parent().map(|p| p.to_path_buf()))
 }
 
+// git-time-on-the-route-line: how much of a route's duration was spent in
+// git. Each git_run on the request thread adds to these counters; the route
+// exit line reports them (git_calls=, git_ms=) and resets them. Added
+// 2026-11-20 because the record had no git timings when #475's route got
+// three times cheaper at a relaunch and nothing could say why.
+thread_local! {
+    static GIT_ACCT: std::cell::Cell<(u32, u128)> = std::cell::Cell::new((0u32, 0u128));
+}
+fn git_acct_add(ms: u128) {
+    GIT_ACCT.with(|c| {
+        let (n, t) = c.get();
+        c.set((n + 1, t + ms));
+    });
+}
+fn git_acct_take() -> (u32, u128) {
+    GIT_ACCT.with(|c| c.replace((0, 0)))
+}
+
 fn git_run<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> Result<String, String> {
     let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    let out = std::process::Command::new("git")
-        .current_dir(&root)
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let t0 = std::time::Instant::now();
+    let out = hidden_command("git").current_dir(&root).args(args).output();
+    git_acct_add(t0.elapsed().as_millis());
+    let out = out.map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
@@ -5657,11 +6006,10 @@ fn git_run<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> Result<Strin
 // non-zero exit, returning stdout regardless.
 fn git_run_allow_exit<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> Option<String> {
     let root = project_root(Some(app))?;
-    let out = std::process::Command::new("git")
-        .current_dir(&root)
-        .args(args)
-        .output()
-        .ok()?;
+    let t0 = std::time::Instant::now();
+    let out = hidden_command("git").current_dir(&root).args(args).output();
+    git_acct_add(t0.elapsed().as_millis());
+    let out = out.ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -6571,6 +6919,12 @@ struct PtyMenu {
     // Refs #170 follow-up.
     #[serde(skip)]
     signature_source: Option<&'static str>,
+    // AskUserQuestion only: how many questions the agent asked. The card
+    // shows the first; the pane uses this to say the rest are in the
+    // terminal (#228). Absent for every other menu, so their wire shape is
+    // unchanged.
+    #[serde(rename = "questionCount", skip_serializing_if = "Option::is_none")]
+    question_count: Option<usize>,
 }
 
 // (Comment context restored with the impl below; the byte-scan helpers that
@@ -6715,6 +7069,7 @@ fn grid_rescue_menu(
         cache_source: Some("grid-rescue".to_string()),
         at_host_ms: Some(now),
         signature_source: Some("grid"),
+        question_count: None,
     }
 }
 
@@ -6812,6 +7167,15 @@ fn grid_menu_is_codex_permission_box(grid_above: &[String], grid_header: &str) -
             || lc.contains("requires approval")
             || lc.contains("do you want to proceed")
             || lc.contains("press enter to confirm")
+            // codex-permission-menu-sync (Codex 0.172.0): an MCP tool
+            // approval is an elicitation form whose question line reads
+            // `Allow the <server> MCP server to run tool "<tool>"?`, or the
+            // generic `Allow this request?` of the upstream snapshot
+            // (mcp_server_elicitation_approval_form_with_session_persist).
+            // Captured 2026-11-24 08:10:34Z; see
+            // docs/agent-specimens/codex/turn-with-mcp-tool-approval.txt.
+            || lc.contains("mcp server to run tool")
+            || lc == "allow this request?"
             || lc.contains("environment:")
             || lc.starts_with("reason:")
             || lc.starts_with('$')
@@ -6819,6 +7183,43 @@ fn grid_menu_is_codex_permission_box(grid_above: &[String], grid_header: &str) -
             || lc.starts_with("shell:")
     };
     is_signal(grid_header) || grid_above.iter().any(|l| is_signal(l))
+}
+
+// codex-permission-menu-sync: the MCP approval form's question line, when the
+// grid is that form (Codex 0.172.0). The fallback build labels such a menu
+// MCP and shows the question instead of a `$`-command preview.
+fn grid_menu_codex_mcp_question(grid_above: &[String], grid_header: &str) -> Option<String> {
+    let is_question = |s: &str| {
+        let lc = s.trim().to_lowercase();
+        lc.contains("mcp server to run tool") || lc == "allow this request?"
+    };
+    if is_question(grid_header) {
+        return Some(grid_header.trim().to_string());
+    }
+    grid_above
+        .iter()
+        .find(|l| is_question(l))
+        .map(|l| l.trim().to_string())
+}
+
+// The form submits on a digit and cancels on Esc (codex-rs
+// tui/src/bottom_pane/mcp_server_elicitation.rs at rust-v0.172.0, the
+// select-field key handler), so the grid's numbered rows carry explicit
+// keys: the digit, or Esc for the Cancel row. Without these the pane would
+// send `<n>\r`, and the Enter after the submitting digit would land in the
+// composer.
+fn codex_mcp_form_answer_keys(options: Vec<MenuOption>) -> Vec<MenuOption> {
+    options
+        .into_iter()
+        .map(|mut o| {
+            o.answer_keys = Some(if o.label.trim().to_lowercase().starts_with("cancel") {
+                "\u{1b}".to_string()
+            } else {
+                o.key.clone()
+            });
+            o
+        })
+        .collect()
 }
 
 // #182 incident 8 instrumentation. Adjacent trace line to every
@@ -10631,6 +11032,25 @@ fn turn_state_note_pty_activity() {
     }
 }
 
+/// session-links-by-id: the pane route for one session, `<provider>:<id>`
+/// with the provider's lowercase key and its own session id. Ids are UUIDs
+/// or `ses_`-style tokens; the query value is encoded only where a reserved
+/// character would break it.
+fn session_pane_link(provider: SessionProvider, id: &str) -> String {
+    let mut enc = String::new();
+    for c in id.chars() {
+        match c {
+            '&' | '#' | '?' | ' ' | '%' | '+' => enc.push_str(&format!("%{:02X}", c as u32)),
+            _ => enc.push(c),
+        }
+    }
+    format!(
+        "/sessions?session={}:{}",
+        session_provider_label(provider),
+        enc
+    )
+}
+
 fn session_provider_label(provider: SessionProvider) -> &'static str {
     match provider {
         SessionProvider::Claude => "claude",
@@ -10845,11 +11265,11 @@ fn permission_suggestion_fragment(s: &serde_json::Value) -> String {
 // click->keystroke path lines up; same PtyMenu shape the grid produces for
 // these. Returns None if there are no labelled options.
 fn askuserquestion_to_menu(value: &serde_json::Value, tool: &str) -> Option<PtyMenu> {
-    let q0 = value
+    let questions = value
         .get("tool_input")
         .and_then(|t| t.get("questions"))
-        .and_then(|q| q.as_array())
-        .and_then(|q| q.first())?;
+        .and_then(|q| q.as_array())?;
+    let q0 = questions.first()?;
     let opts = q0.get("options").and_then(|o| o.as_array())?;
     let mut options = Vec::new();
     for (i, o) in opts.iter().enumerate() {
@@ -10910,6 +11330,7 @@ fn askuserquestion_to_menu(value: &serde_json::Value, tool: &str) -> Option<PtyM
         cache_source: None,
         at_host_ms: None,
         signature_source: None,
+        question_count: Some(questions.len()),
     })
 }
 
@@ -10935,6 +11356,33 @@ mod item_turn_ids_tests {
 #[cfg(test)]
 mod askuserquestion_menu_tests {
     use super::askuserquestion_to_menu;
+
+    #[test]
+    fn question_count_reports_every_question_asked() {
+        let q = |n: usize| {
+            serde_json::json!({
+                "question": format!("Q{n}?"),
+                "options": [{"label": "A"}, {"label": "B"}]
+            })
+        };
+        let payload = serde_json::json!({"tool_input": {"questions": [q(1), q(2), q(3)]}});
+        let menu = askuserquestion_to_menu(&payload, "AskUserQuestion").expect("menu");
+        assert_eq!(menu.question_count, Some(3));
+        let wire = serde_json::to_value(&menu).unwrap();
+        assert_eq!(wire["questionCount"], serde_json::json!(3));
+        assert_eq!(wire["text"], "Q1?");
+    }
+
+    #[test]
+    fn menus_without_a_question_count_keep_their_wire_shape() {
+        let menu = super::PtyMenu {
+            tool: "Bash".to_string(),
+            text: "Run it?".to_string(),
+            ..super::PtyMenu::default()
+        };
+        let wire = serde_json::to_value(&menu).unwrap();
+        assert!(wire.get("questionCount").is_none());
+    }
 
     #[test]
     fn claudes_own_rows_follow_the_agents_options() {
@@ -11226,6 +11674,70 @@ fn codex_permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu
     if tool_name.is_empty() {
         return None;
     }
+    // codex-permission-menu-sync (Codex 0.172.0): an MCP tool approval is an
+    // elicitation form, not the shell prompt: `Allow the <server> MCP server
+    // to run tool "<tool>"?` over `1. Allow`, optionally `Allow for this
+    // session` and `Always allow`, then `Cancel`; a digit selects and submits
+    // in one stroke, Esc cancels. Allow is always the first row and Esc
+    // cancels whatever the row count, so the pane offers those two; the
+    // session/always rows shift Cancel's number and are not offered. Before
+    // this arm the default below sent `y`, which the form ignores, and the
+    // pane's menu was dismissed while Codex kept waiting (trace 2026-11-24
+    // 08:06:38Z). Specimen: docs/agent-specimens/codex/
+    // turn-with-mcp-tool-approval.txt.
+    if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        let (server, tool) = rest.split_once("__").unwrap_or((rest, ""));
+        let ti = value.get("tool_input");
+        let detail = ["path", "file_path", "command"]
+            .iter()
+            .find_map(|k| {
+                ti.and_then(|t| t.get(*k))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        let question = if tool.is_empty() {
+            format!("Allow the {} MCP server to run a tool?", server)
+        } else {
+            format!("Allow the {} MCP server to run tool \"{}\"?", server, tool)
+        };
+        let text = if detail.is_empty() {
+            question
+        } else {
+            format!("{}\n{}", question, detail)
+        };
+        let options = vec![
+            MenuOption {
+                key: "1".to_string(),
+                label: "Allow".to_string(),
+                answer_keys: Some("1".to_string()),
+                description: Some("Run the tool and continue".to_string()),
+            },
+            MenuOption {
+                key: "2".to_string(),
+                label: "Cancel".to_string(),
+                answer_keys: Some("\u{1b}".to_string()),
+                description: Some("Cancel this tool call".to_string()),
+            },
+        ];
+        return Some(PtyMenu {
+            tool: tool_name.to_string(),
+            text,
+            options,
+            prompt_id: None,
+            tool_call_signature: if detail.is_empty() {
+                None
+            } else {
+                Some(format!("{}({})", tool_name, detail))
+            },
+            tool_call_diff: None,
+            tool_call_content: None,
+            cache_source: None,
+            at_host_ms: None,
+            signature_source: Some("hook"),
+            question_count: None,
+        });
+    }
     let ti = value.get("tool_input");
     let command = ti
         .and_then(|t| t.get("command").and_then(|c| c.as_str()))
@@ -11322,6 +11834,7 @@ fn codex_permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu
         cache_source: None,
         at_host_ms: None,
         signature_source: Some("hook"),
+        question_count: None,
     })
 }
 
@@ -11429,6 +11942,7 @@ fn opencode_permission_request_to_menu(data: &serde_json::Value) -> Option<PtyMe
         cache_source: None,
         at_host_ms: None,
         signature_source: Some("hook"),
+        question_count: None,
     })
 }
 
@@ -11584,6 +12098,7 @@ fn opencode_form_to_menu(form: &serde_json::Value) -> Result<PtyMenu, &'static s
         cache_source: None,
         at_host_ms: None,
         signature_source: Some("hook"),
+        question_count: None,
     })
 }
 
@@ -12195,6 +12710,7 @@ fn permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu> {
         cache_source: None,
         at_host_ms: None,
         signature_source: None,
+        question_count: None,
     })
 }
 
@@ -13382,6 +13898,7 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
     let mut saw_assistant_after_user = false;
     let mut notifications_skipped: u32 = 0;
     let mut boundary_is_notification = false;
+    let mut compact_summary_ts: Option<i64> = None;
     // The CLI writes an `api-request` record as it sends the model a request,
     // ~30 ms after delivering a notification and seconds before the first
     // assistant record (2.1.310; demo 2026-10-24 06:47:12.158 -> .189, reply
@@ -13431,6 +13948,21 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
                     notifications_skipped = notifications_skipped.saturating_add(1);
                     continue;
                 }
+                // issue-494: the CLI writes this summary itself on
+                // auto-compaction; the user said nothing. Passing over it lets
+                // an idle compaction read as finished and keeps the turn id on
+                // the real prompt. Remember the newest one: if the real prompt
+                // is outside the tail, it stands in as the boundary, which is
+                // today's behavior.
+                if rec.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true) {
+                    if compact_summary_ts.is_none() {
+                        compact_summary_ts = rec
+                            .get("timestamp")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_iso_to_ms);
+                    }
+                    continue;
+                }
                 // A local slash command (`/model`, `/config`, `/clear`) writes
                 // a caveat, the command frame and its stdout as user records.
                 // The user ran a local command; nobody asked the model
@@ -13463,7 +13995,7 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
             _ => {} // sidecar metadata: ignore
         }
     }
-    let user_ts_ms = user_ts_ms?;
+    let user_ts_ms = user_ts_ms.or(compact_summary_ts)?;
     // "working" unless the most recent assistant record explicitly
     // ended the turn. If no assistant has spoken yet, also working
     // (turn started, agent hasn't yielded).
@@ -14998,6 +15530,7 @@ fn codex_trust_prompt_menu_from_chunk(stripped_chunk: &str) -> Option<PtyMenu> {
         cache_source: None,
         at_host_ms: None,
         signature_source: None,
+        question_count: None,
     })
 }
 
@@ -15327,8 +15860,21 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                             // fingerprint (option labels) + the 1.5s freshness
                             // window guard post-dismiss ghosts. Codex renders
                             // the command in `above`.
-                            let command = grid_menu_command_preview(&grid_above, &grid_header);
-                            let tool = "Shell".to_string();
+                            // codex-permission-menu-sync: the MCP approval
+                            // form (0.172.0) is labelled MCP, shows its
+                            // question, and answers with a digit or Esc.
+                            let mcp_question =
+                                grid_menu_codex_mcp_question(&grid_above, &grid_header);
+                            let command = match &mcp_question {
+                                Some(q) => q.clone(),
+                                None => grid_menu_command_preview(&grid_above, &grid_header),
+                            };
+                            let tool = if mcp_question.is_some() {
+                                "MCP"
+                            } else {
+                                "Shell"
+                            }
+                            .to_string();
                             if bram_trace_enabled() {
                                 append_bram_trace_line(
                                     app,
@@ -15344,11 +15890,16 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                     ),
                                 );
                             }
+                            let options = if mcp_question.is_some() {
+                                codex_mcp_form_answer_keys(grid_opts)
+                            } else {
+                                grid_opts
+                            };
                             let signature = format!("{}({})", tool, command);
                             detected = Some(PtyMenu {
                                 tool,
                                 text: command,
-                                options: grid_opts,
+                                options,
                                 prompt_id: None,
                                 tool_call_signature: Some(signature),
                                 tool_call_diff: None,
@@ -15356,6 +15907,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                 cache_source: None,
                                 at_host_ms: None,
                                 signature_source: Some("grid"),
+                                question_count: None,
                             });
                         } else if bram_trace_enabled() {
                             append_bram_trace_line(
@@ -15403,6 +15955,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                             cache_source: None,
                             at_host_ms: None,
                             signature_source: Some("grid"),
+                            question_count: None,
                         });
                     } else {
                         // Host missed the menu box. Only build when there's a LIVE
@@ -15447,6 +16000,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                 cache_source: None,
                                 at_host_ms: None,
                                 signature_source: Some("jsonl"),
+                                question_count: None,
                             });
                         } else if grid_menu_is_bash_command_box(
                             &grid_opts,
@@ -15486,6 +16040,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                 cache_source: None,
                                 at_host_ms: None,
                                 signature_source: Some("grid"),
+                                question_count: None,
                             });
                         } else if let Some(ew_tool) =
                             grid_menu_edit_write_tool(&grid_opts, &grid_above, &grid_header)
@@ -15522,6 +16077,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                 cache_source: None,
                                 at_host_ms: None,
                                 signature_source: Some("grid"),
+                                question_count: None,
                             });
                         } else {
                             // Signature-less and not a recognizable Bash, Edit, or
@@ -17199,12 +17755,43 @@ fn pty_menu_clear_for_outcome<R: tauri::Runtime>(app: &AppHandle<R>, reason: &st
 // assistant record (ts > escape) makes this false and the live banner is left
 // alone. Pure for testability; the scheduler adds the quiet-window and
 // still-working guards around it.
+//
+// esc-interrupt-spinner-runs-on: an Esc right after a send, before Claude wrote
+// any assistant record for the turn, leaves the PRIOR turn's `end_turn` as the
+// last assistant record, so `jsonl_end_detected` was true and the scan never
+// fired (15 minutes of spinner, fa53e079, 2026-11-26). `end_is_stale` (that
+// record predates the turn's user message) discards such a detection; the
+// interrupted turn then has no assistant record of its own after the user
+// message, and the Esc is the last thing that happened. A continuation after
+// Esc writes a newer assistant record (ts > escape) and still vetoes.
 fn single_esc_soft_end_should_fire(
     jsonl_end_detected: bool,
+    end_is_stale: bool,
     last_assistant_ts_ms: Option<i64>,
     escape_ts_ms: i64,
 ) -> bool {
-    !jsonl_end_detected && matches!(last_assistant_ts_ms, Some(a) if a <= escape_ts_ms)
+    let end_detected = jsonl_end_detected && !end_is_stale;
+    !end_detected && matches!(last_assistant_ts_ms, Some(a) if a <= escape_ts_ms)
+}
+
+// Timestamp (ms) of the last genuine user message in a Claude session JSONL
+// (not a tool_result or notification). esc-interrupt-spinner-runs-on.
+fn claude_jsonl_last_genuine_user_ts_ms(content: &str) -> Option<i64> {
+    for line in content.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if entry.get("type").and_then(|v| v.as_str()) != Some("user")
+            || !claude_jsonl_is_genuine_user_message(&entry)
+        {
+            continue;
+        }
+        return entry
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_to_ms);
+    }
+    None
 }
 
 // After a single Esc, wait out the post-escape quiet window and then drop the
@@ -17261,9 +17848,14 @@ fn schedule_single_esc_soft_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, esca
                 Some(path) => match std::fs::read_to_string(&path) {
                     Ok(content) => {
                         scanned_bytes = content.len();
+                        let last_assistant = claude_jsonl_last_assistant_ts_ms(&content);
                         single_esc_soft_end_should_fire(
                             claude_jsonl_completion_decision(&content).detected,
-                            claude_jsonl_last_assistant_ts_ms(&content),
+                            claude_jsonl_end_is_stale(
+                                last_assistant,
+                                claude_jsonl_last_genuine_user_ts_ms(&content),
+                            ),
+                            last_assistant,
                             escape_ts_ms,
                         )
                     }
@@ -17333,20 +17925,87 @@ fn schedule_single_esc_soft_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, esca
 
 #[cfg(test)]
 mod single_esc_soft_end_tests {
-    use super::single_esc_soft_end_should_fire;
+    use super::*;
 
     #[test]
     fn fires_only_when_interrupted_then_idle() {
         // Non-final turn, Esc after the last assistant record -> interrupted, idle.
-        assert!(single_esc_soft_end_should_fire(false, Some(100), 200));
+        assert!(single_esc_soft_end_should_fire(
+            false,
+            false,
+            Some(100),
+            200
+        ));
         // Esc exactly at the record boundary still counts as terminal.
-        assert!(single_esc_soft_end_should_fire(false, Some(200), 200));
+        assert!(single_esc_soft_end_should_fire(
+            false,
+            false,
+            Some(200),
+            200
+        ));
         // CC continued: a newer assistant record postdates the Esc -> leave it.
-        assert!(!single_esc_soft_end_should_fire(false, Some(300), 200));
+        assert!(!single_esc_soft_end_should_fire(
+            false,
+            false,
+            Some(300),
+            200
+        ));
         // Turn ended normally (end_turn detected) -> nothing to soft-end.
-        assert!(!single_esc_soft_end_should_fire(true, Some(100), 200));
+        assert!(!single_esc_soft_end_should_fire(
+            true,
+            false,
+            Some(100),
+            200
+        ));
         // No assistant record at all -> fail closed.
-        assert!(!single_esc_soft_end_should_fire(false, None, 200));
+        assert!(!single_esc_soft_end_should_fire(false, false, None, 200));
+        // esc-interrupt-spinner-runs-on: prior turn's end_turn is stale.
+        assert!(single_esc_soft_end_should_fire(true, true, Some(100), 200));
+        // ...but a continuation after Esc still vetoes, stale end or not.
+        assert!(!single_esc_soft_end_should_fire(true, true, Some(300), 200));
+    }
+
+    fn rec(kind: &str, ts: &str, extra: &str) -> String {
+        format!(r#"{{"type":"{kind}","timestamp":"{ts}",{extra}}}"#)
+    }
+
+    // esc-interrupt-spinner-runs-on: fa53e079 shape -- prior turn end_turn,
+    // new user record at 01:59:00, Esc at 01:59:08, nothing written after.
+    #[test]
+    fn esc_after_send_with_no_agent_output_ends() {
+        let end = rec(
+            "assistant",
+            "2026-11-26T01:54:50.000Z",
+            r#""message":{"stop_reason":"end_turn"}"#,
+        );
+        let user = rec(
+            "user",
+            "2026-11-26T01:59:00.118Z",
+            r#""message":{"content":"approved: {}"}"#,
+        );
+        let content = format!("{end}\n{user}\n");
+        let escape = parse_iso_to_ms("2026-11-26T01:59:08.866Z").unwrap();
+        let decision = claude_jsonl_completion_decision(&content).detected;
+        assert!(decision, "prior end_turn is what the old scan vetoed on");
+        let last_a = claude_jsonl_last_assistant_ts_ms(&content);
+        let stale =
+            claude_jsonl_end_is_stale(last_a, claude_jsonl_last_genuine_user_ts_ms(&content));
+        assert!(single_esc_soft_end_should_fire(
+            decision, stale, last_a, escape
+        ));
+        // Agent keeps working after the Esc: a newer non-final assistant record.
+        let cont = rec(
+            "assistant",
+            "2026-11-26T01:59:12.000Z",
+            r#""message":{"stop_reason":null}"#,
+        );
+        let content = format!("{content}{cont}\n");
+        let last_a = claude_jsonl_last_assistant_ts_ms(&content);
+        let stale =
+            claude_jsonl_end_is_stale(last_a, claude_jsonl_last_genuine_user_ts_ms(&content));
+        assert!(!single_esc_soft_end_should_fire(
+            false, stale, last_a, escape
+        ));
     }
 }
 
@@ -17392,7 +18051,7 @@ fn fetch_app_info() -> AppInfo {
 
     // curl ships on macOS / Linux / Windows 10+; avoids pulling in an HTTP
     // dependency for a single, tolerant-of-failure fetch.
-    let output = std::process::Command::new("curl")
+    let output = hidden_command("curl")
         .args([
             "-sf",
             "-m",
@@ -17624,7 +18283,7 @@ fn run_self_update<R: tauri::Runtime>(app: &AppHandle<R>, tag: &str) {
     }
     let script_path = tmp.join(script_name);
     let script_url = format!("{}/{}", base, script_name);
-    let fetched = std::process::Command::new("curl")
+    let fetched = hidden_command("curl")
         .args(["-fsSL", "-m", "30", &script_url, "-o"])
         .arg(&script_path)
         .output();
@@ -17651,7 +18310,7 @@ fn run_self_update<R: tauri::Runtime>(app: &AppHandle<R>, tag: &str) {
     #[cfg(windows)]
     let staging = tmp.join("staged");
     #[cfg(windows)]
-    let output = std::process::Command::new("powershell")
+    let output = hidden_command("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script_path)
         .args(["-Version", tag, "-BaseUrl", &base, "-InstallDir"])
@@ -17697,6 +18356,15 @@ fn run_self_update<R: tauri::Runtime>(app: &AppHandle<R>, tag: &str) {
             Err(e) => return fail(app, "swap", e, tail),
         }
     };
+    // The install script just put its staging folder on the user PATH.
+    #[cfg(windows)]
+    if let Some(n) = remove_self_update_staging_from_user_path() {
+        append_bram_trace_line(
+            app,
+            "self-update",
+            &format!("op=path-cleaned removed={} when=update", n),
+        );
+    }
     let _ = std::fs::remove_dir_all(&tmp);
     self_update_mutate(app, |s| {
         s.state = "done".to_string();
@@ -17781,6 +18449,106 @@ fn cleanup_self_update_leftovers() {
 
 #[cfg(not(windows))]
 fn cleanup_self_update_leftovers() {}
+
+// self-update-staging-left-on-path: install.ps1 adds its InstallDir to the
+// user PATH, and Windows self-update runs it with InstallDir =
+// %TEMP%\bram-self-update-<pid>\staged, so every update left one entry
+// (10 on Jon's machine, 2026-11-12). The script comes from the target
+// release, so it can't be told to skip that step without breaking updates
+// to releases that predate the flag. Bram removes the entries afterwards.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_self_update_staging_dir(entry: &str) -> bool {
+    let e = entry
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    let Some(parent) = e
+        .strip_suffix("\\staged")
+        .or_else(|| e.strip_suffix("/staged"))
+    else {
+        return false;
+    };
+    let name = parent.rsplit(['\\', '/']).next().unwrap_or("");
+    name.strip_prefix("bram-self-update-")
+        .is_some_and(|pid| !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()))
+}
+
+// The PATH value with every self-update staging entry removed, and how many
+// went; None when there are none.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn path_without_self_update_staging(path: &str) -> Option<(String, usize)> {
+    let parts: Vec<&str> = path.split(';').collect();
+    let keep: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|p| !is_self_update_staging_dir(p))
+        .collect();
+    let removed = parts.len() - keep.len();
+    (removed > 0).then(|| (keep.join(";"), removed))
+}
+
+// Rewrites the user PATH without the staging entries, the way install.ps1
+// writes it ([Environment]::SetEnvironmentVariable, which also tells running
+// programs). Returns how many were removed. Refuses to write anything it
+// couldn't read cleanly.
+#[cfg(windows)]
+fn remove_self_update_staging_from_user_path() -> Option<usize> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Environment]::GetEnvironmentVariable('Path','User')",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let current = String::from_utf8(out.stdout).ok()?;
+    let current = current.trim_end_matches(['\r', '\n']);
+    if current.is_empty() || current.contains('\u{FFFD}') {
+        return None;
+    }
+    let (new_path, removed) = path_without_self_update_staging(current)?;
+    let status = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Environment]::SetEnvironmentVariable('Path', $env:BRAM_NEW_USER_PATH, 'User')",
+        ])
+        .env("BRAM_NEW_USER_PATH", &new_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .ok()?;
+    status.success().then_some(removed)
+}
+
+// At launch: only when this process's PATH shows a staging entry, and off
+// the startup thread (it starts PowerShell twice).
+#[cfg(windows)]
+fn cleanup_self_update_path_entries<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    if path_without_self_update_staging(&inherited).is_none() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(n) = remove_self_update_staging_from_user_path() {
+            append_bram_trace_line(
+                &app,
+                "self-update",
+                &format!("op=path-cleaned removed={} when=startup", n),
+            );
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn cleanup_self_update_path_entries<R: tauri::Runtime>(_app: &AppHandle<R>) {}
 
 // Relaunch into the freshly installed binary: spawn it against the current
 // project root, then exit this process. For an installed user the spawned
@@ -17929,7 +18697,7 @@ fn git_log_recent<R: tauri::Runtime>(app: &AppHandle<R>, count: usize) -> Result
             project_root(Some(app))
                 .filter(|_| project_forge(app) == Forge::GitHub)
                 .and_then(|root| {
-                    std::process::Command::new("gh")
+                    hidden_command("gh")
                         .current_dir(&root)
                         .args(&["api", "/user", "--jq", ".login"])
                         .output()
@@ -19359,11 +20127,30 @@ fn cached_issue_list_covered_by(list_json: &str, probe_numbers: &HashSet<u64>) -
     }
 }
 
+// issues-reconcile-drops-transferred: the cached list's numbers the full
+// probe no longer has (deleted, or transferred to another repo). Without this
+// a reconcile rebuilt the list only when a surviving issue changed, so #501
+// and #502, transferred to judell/bram-studio on 2026-11-18, stayed in the
+// Issues view indefinitely. Both calls use `--state all` and the same limit,
+// so a healthy cache is a subset of the probe. A cache that doesn't parse
+// yields nothing: the stale marker covers that case. Pure, for tests.
+fn cached_issue_numbers_missing_from(list_json: &str, probe_numbers: &HashSet<u64>) -> Vec<u64> {
+    match serde_json::from_str::<serde_json::Value>(list_json) {
+        Ok(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.get("number").and_then(|n| n.as_u64()))
+            .filter(|n| !probe_numbers.contains(n))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod issues_since_tests {
     use super::{
-        cached_issue_list_covered_by, issue_poll_can_go_incremental, issue_poll_next_since,
-        parse_issues_since_response, IssuePollState, ISSUE_RECONCILE_MS,
+        cached_issue_list_covered_by, cached_issue_numbers_missing_from,
+        issue_poll_can_go_incremental, issue_poll_next_since, parse_issues_since_response,
+        IssuePollState, ISSUE_RECONCILE_MS,
     };
     use std::collections::HashSet;
 
@@ -19449,6 +20236,28 @@ mod issues_since_tests {
             &probe
         ));
         assert!(!cached_issue_list_covered_by("not json", &probe));
+    }
+
+    // issues-reconcile-drops-transferred: the numbers a reconcile must drop.
+    #[test]
+    fn a_transferred_issue_is_named_as_gone() {
+        let probe: HashSet<u64> = [499, 500, 503].into_iter().collect();
+        // None missing.
+        assert!(
+            cached_issue_numbers_missing_from(r#"[{"number":503},{"number":500}]"#, &probe)
+                .is_empty()
+        );
+        // Two transferred away (2026-11-18: #501, #502 to bram-studio).
+        assert_eq!(
+            cached_issue_numbers_missing_from(
+                r#"[{"number":503},{"number":502},{"number":501},{"number":500}]"#,
+                &probe
+            ),
+            vec![502, 501]
+        );
+        // An empty or unreadable cache names nothing.
+        assert!(cached_issue_numbers_missing_from("[]", &probe).is_empty());
+        assert!(cached_issue_numbers_missing_from("not json", &probe).is_empty());
     }
 }
 
@@ -20002,7 +20811,7 @@ fn glab_issue_to_gh_shape(v: &serde_json::Value) -> serde_json::Value {
 }
 
 fn glab_run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new("glab")
+    let out = hidden_command("glab")
         .current_dir(root)
         .args(args)
         .output()
@@ -20203,7 +21012,7 @@ trait ForgeAdapter: Sync {
         // refs contain the commit — forge-independent, no network.
         // Forges with a stronger origin-truth API check override.
         let _ = repo_slug;
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .current_dir(root)
             .args(["branch", "-r", "--contains", full_sha])
             .output()
@@ -20293,7 +21102,7 @@ fn forge_adapter<R: tauri::Runtime>(app: &AppHandle<R>) -> &'static dyn ForgeAda
 }
 
 fn gh_json_out(root: &Path, args: &[&str], context: &str) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new("gh")
+    let out = hidden_command("gh")
         .current_dir(root)
         .args(args)
         .output()
@@ -20321,7 +21130,7 @@ impl ForgeAdapter for GitHubForge {
     // issue-257: authoritative default-branch name, used only when
     // origin/HEAD is missing and `git remote set-head` could not repair it.
     fn default_branch(&self, root: &Path) -> Option<String> {
-        let out = std::process::Command::new("gh")
+        let out = hidden_command("gh")
             .current_dir(root)
             .args([
                 "repo",
@@ -20414,7 +21223,7 @@ impl ForgeAdapter for GitHubForge {
             "repos/{{owner}}/{{repo}}/issues?since={}&state=all&sort=updated&direction=desc&per_page=100",
             since
         );
-        let mut cmd = std::process::Command::new("gh");
+        let mut cmd = hidden_command("gh");
         cmd.current_dir(root).args(["api", "-i"]);
         if let Some(tag) = etag {
             cmd.args(["-H", &format!("If-None-Match: {}", tag)]);
@@ -20532,7 +21341,7 @@ impl ForgeAdapter for GitHubForge {
 
     fn commit_visible(&self, root: &Path, repo_slug: &str, full_sha: &str) -> Result<bool, String> {
         let path = format!("repos/{}/commits/{}", repo_slug, full_sha);
-        let out = std::process::Command::new("gh")
+        let out = hidden_command("gh")
             .current_dir(root)
             .args(["api", &path])
             .output()
@@ -20582,7 +21391,7 @@ impl ForgeAdapter for GitLabForge {
     // `rev-parse --verify` rejects, which yields None and defers the close
     // rather than firing it.
     fn default_branch(&self, root: &Path) -> Option<String> {
-        let out = std::process::Command::new("glab")
+        let out = hidden_command("glab")
             .current_dir(root)
             .args(["api", "projects/:id", "--method", "GET"])
             .output()
@@ -20704,15 +21513,29 @@ fn set_shell_window_title<R: tauri::Runtime>(app: &AppHandle<R>) {
 }
 
 // issue-403: several Brams run as several identical Dock icons, and the
-// Dock's hover label is the app name, not the window title. A badge with the
-// project folder's name tells them apart at a glance. Badges are designed for
-// counts, so cap the text. macOS middle-truncates a long badge itself (12
-// chars rendered as "onre…-int…"), so stay near what the Dock shows whole.
+// Dock's hover label is the app name (bundle or executable), not the window
+// title, so every instance reads "bram". Each instance draws its own Dock
+// icon instead: the usual artwork with a strip across the bottom naming the
+// project's folder, in the project's color -- the hue the pane's header band
+// and project chip use (__bramProjectHue), so the Dock matches the windows
+// (Jon, 2026-11-17: "2 if we can match the colors used in the instances").
+// Started from Raymond's badge prototype (rdhyee/bram@c4ab07a), whose red
+// notification badge read as an unread count and cut names at 9 characters.
+// The leading 9 characters, as Raymond's badge had them (Jon: "keep label as
+// the leading 9 chars").
+// Only the macOS caller below uses these, but dock_badge_tests pins them on
+// every platform (the Windows-spellings case runs on Windows), so they stay
+// compiled everywhere and are merely unused off macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DOCK_BADGE_MAX_CHARS: usize = 9;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn dock_badge_label(project_root: Option<&Path>) -> Option<String> {
-    let name = project_root?.file_name()?.to_string_lossy().into_owned();
-    if name.is_empty() {
+    // Fold Windows separators so a `C:\\…` spelling names its last folder on
+    // every platform (developing-bram.md §Paths).
+    let text = project_root?.to_string_lossy().replace('\\', "/");
+    let name = text.trim_end_matches('/').rsplit('/').next()?.to_string();
+    if name.is_empty() || name.ends_with(':') {
         return None;
     }
     if name.chars().count() <= DOCK_BADGE_MAX_CHARS {
@@ -20722,17 +21545,116 @@ fn dock_badge_label(project_root: Option<&Path>) -> Option<String> {
     Some(format!("{}…", head))
 }
 
-// set_badge_label is macOS-only in tauri 2.11 (#[cfg(target_os = "macos")]);
-// elsewhere the window title stays the only indicator.
+// The pane's __bramProjectHue, in Rust: FNV-1a over the key's UTF-16 code
+// units, then spread by the golden angle. The key is the absolute project
+// root, as /__app-info's projectKey publishes it. Pinned to the JavaScript's
+// output in dock_badge_tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn dock_project_hue(key: &str) -> u32 {
+    if key.is_empty() {
+        return 210;
+    }
+    let mut h: u32 = 2166136261;
+    for unit in key.encode_utf16() {
+        h ^= unit as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    ((h as f64 * 137.508) % 360.0).round() as u32 % 360
+}
+
+// hsl(h, s, l) to sRGB in 0..=1, for __bramProjectTint's hsl(hue, 62%, 45%).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn dock_hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = (h % 360.0) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    (r + m, g + m, b + m)
+}
+
+// Draw the labelled icon. AppKit: main thread only.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // lockFocus/unlockFocus: the plain way to draw into an NSImage.
+fn draw_dock_icon(label: &str, rgb: (f64, f64, f64)) -> Result<(), String> {
+    use objc2::runtime::AnyObject;
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{
+        NSApplication, NSBezierPath, NSColor, NSFont, NSFontAttributeName,
+        NSForegroundColorAttributeName, NSImage, NSStringDrawing,
+    };
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSString};
+
+    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
+    let base = app.applicationIconImage().ok_or("no application icon")?;
+    let side = 512.0;
+    let image = NSImage::initWithSize(NSImage::alloc(), CGSize::new(side, side));
+    image.lockFocus();
+    base.drawInRect(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(side, side)));
+    // The strip sits low on the artwork (which macOS insets within the
+    // square), in the project's color at full strength, as the chip uses it.
+    let strip = CGRect::new(
+        CGPoint::new(side * 0.10, side * 0.11),
+        CGSize::new(side * 0.80, side * 0.20),
+    );
+    NSColor::colorWithSRGBRed_green_blue_alpha(rgb.0, rgb.1, rgb.2, 1.0).setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(strip, side * 0.045, side * 0.045)
+        .fill();
+    let text = NSString::from_str(label);
+    let white = NSColor::whiteColor();
+    // Largest bold size that fits the strip's width, down to a floor.
+    let mut size = side * 0.13;
+    let (attrs, measured) = loop {
+        let font = NSFont::boldSystemFontOfSize(size);
+        let keys: [&NSAttributedStringKey; 2] =
+            unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let objects: [&AnyObject; 2] = [&font, &white];
+        let attrs = NSDictionary::from_slices(&keys, &objects);
+        let measured = unsafe { text.sizeWithAttributes(Some(&attrs)) };
+        if measured.width <= strip.size.width * 0.90 || size <= side * 0.06 {
+            break (attrs, measured);
+        }
+        size -= 2.0;
+    };
+    let at = CGPoint::new(
+        strip.origin.x + (strip.size.width - measured.width) / 2.0,
+        strip.origin.y + (strip.size.height - measured.height) / 2.0,
+    );
+    unsafe { text.drawAtPoint_withAttributes(at, Some(&attrs)) };
+    image.unlockFocus();
+    unsafe { app.setApplicationIconImage(Some(&image)) };
+    Ok(())
+}
+
+// macOS only: elsewhere the window title stays the indicator (Windows offers
+// only an overlay image, Linux a numeric badge). Called from RunEvent::Ready,
+// on the main thread.
 fn set_shell_dock_badge<R: tauri::Runtime>(app: &AppHandle<R>) {
     #[cfg(target_os = "macos")]
     {
-        let label = dock_badge_label(project_root(Some(app)).as_deref());
-        if let Some(window) = app.get_webview_window("main") {
-            if let Err(err) = window.set_badge_label(label) {
-                eprintln!("[bram] failed to set dock badge: {}", err);
-            }
-        }
+        let root = project_root(Some(app));
+        let Some(label) = dock_badge_label(root.as_deref()) else {
+            return;
+        };
+        let key = root.map(|r| r.display().to_string()).unwrap_or_default();
+        let hue = dock_project_hue(&key);
+        let rgb = dock_hsl_to_rgb(hue as f64, 0.62, 0.45);
+        let line = match draw_dock_icon(&label, rgb) {
+            Ok(()) => format!("op=dock-icon label={} hue={}", label, hue),
+            Err(e) => format!("op=dock-icon-failed label={} error={}", label, e),
+        };
+        // stderr too: the first try failed with nothing in either place.
+        eprintln!("[launch] {}", line);
+        append_bram_trace_line(app, "launch", &line);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
@@ -20740,7 +21662,7 @@ fn set_shell_dock_badge<R: tauri::Runtime>(app: &AppHandle<R>) {
 
 #[cfg(test)]
 mod dock_badge_tests {
-    use super::dock_badge_label;
+    use super::{dock_badge_label, dock_hsl_to_rgb, dock_project_hue};
     use std::path::Path;
 
     #[test]
@@ -20749,20 +21671,79 @@ mod dock_badge_tests {
             dock_badge_label(Some(Path::new("/Users/raymondyee/C/src/wtdickens"))),
             Some("wtdickens".to_string())
         );
+        assert_eq!(
+            dock_badge_label(Some(Path::new("/Users/jonudell/p5.js"))),
+            Some("p5.js".to_string())
+        );
     }
 
     #[test]
     fn dock_badge_caps_long_names() {
+        assert_eq!(
+            dock_badge_label(Some(Path::new("/Users/jonudell/bram-studio"))),
+            Some("bram-stu…".to_string())
+        );
         assert_eq!(
             dock_badge_label(Some(Path::new("/x/onrealm-integration"))),
             Some("onrealm-…".to_string())
         );
     }
 
+    // The pane's __bramProjectHue, computed in JavaScript (node, 2026-11-17),
+    // so the Dock's color matches each window's header band and chip.
+    #[test]
+    fn dock_hue_matches_the_panes() {
+        for (key, hue) in [
+            ("/Users/jonudell/bram", 86),
+            ("/Users/jonudell/bram-studio", 346),
+            ("/Users/jonudell/p5.js", 111),
+            ("/Users/jonudell/bram-processing-ide", 57),
+            (r"C:\Users\jon\bram", 306),
+            ("/Users/Måns/Projekt", 196),
+            ("", 210),
+        ] {
+            assert_eq!(dock_project_hue(key), hue, "{}", key);
+        }
+    }
+
+    #[test]
+    fn hsl_converts_like_css() {
+        let close = |a: (f64, f64, f64), b: (f64, f64, f64)| {
+            (a.0 - b.0).abs() < 0.005 && (a.1 - b.1).abs() < 0.005 && (a.2 - b.2).abs() < 0.005
+        };
+        // hsl(0, 62%, 45%) = rgb(186, 44, 44); hsl(120, ...) = rgb(44, 186, 44).
+        assert!(close(
+            dock_hsl_to_rgb(0.0, 0.62, 0.45),
+            (0.7290, 0.1710, 0.1710)
+        ));
+        assert!(close(
+            dock_hsl_to_rgb(120.0, 0.62, 0.45),
+            (0.1710, 0.7290, 0.1710)
+        ));
+        assert!(close(
+            dock_hsl_to_rgb(240.0, 0.62, 0.45),
+            (0.1710, 0.1710, 0.7290)
+        ));
+    }
+
     #[test]
     fn dock_badge_absent_without_project() {
         assert_eq!(dock_badge_label(None), None);
         assert_eq!(dock_badge_label(Some(Path::new("/"))), None);
+    }
+
+    // Windows spellings, as plain strings, so every platform checks them.
+    #[test]
+    fn dock_badge_reads_windows_spellings() {
+        assert_eq!(
+            dock_badge_label(Some(Path::new(r"C:\Users\jon\bram"))),
+            Some("bram".to_string())
+        );
+        assert_eq!(
+            dock_badge_label(Some(Path::new(r"C:\Users\jon\bram-studio\"))),
+            Some("bram-stu…".to_string())
+        );
+        assert_eq!(dock_badge_label(Some(Path::new(r"C:\"))), None);
     }
 }
 
@@ -20798,7 +21779,7 @@ fn gh_issue_closed_event_actor<R: tauri::Runtime>(
 ) -> Option<(String, String)> {
     let root = project_root(Some(app))?;
     let path = format!("repos/{}/issues/{}/events", repo_slug, number);
-    let out = std::process::Command::new("gh")
+    let out = hidden_command("gh")
         .current_dir(&root)
         .args(["api", &path])
         .output()
@@ -23390,6 +24371,9 @@ fn queue_pty_intent_inner<R: tauri::Runtime>(
         })
     };
     if let Some(obj) = line.as_object_mut() {
+        if let Some(sid) = payload.get("questionSession").and_then(|s| s.as_str()) {
+            obj.insert("questionSession".to_string(), serde_json::json!(sid));
+        }
         if !source.is_empty() {
             obj.insert("source".to_string(), serde_json::json!(source));
         }
@@ -23436,7 +24420,14 @@ fn queue_pty_intent_inner<R: tauri::Runtime>(
             ),
         );
     }
-    drain_pty_intents(app, state)
+    let result = drain_pty_intents(app, state);
+    // A question reply is already in the durable queue. A drain error
+    // (including one from a different queued send) must not invite a
+    // second submission while the original is queued for retry.
+    if payload.get("questionSession").is_some() {
+        return Ok(());
+    }
+    result
 }
 
 // Drains every queued intent in `resources/.pty-intent.jsonl` through
@@ -23559,6 +24550,22 @@ fn drain_pty_intents<R: tauri::Runtime>(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if matches!(kind, "toShell" | "toTurn") {
+            if let Some(sid) = intent.get("questionSession").and_then(|s| s.as_str()) {
+                let path = active_session_path(app).ok().flatten();
+                if current_provider_label != "codex"
+                    || path
+                        .as_deref()
+                        .and_then(Path::file_stem)
+                        .and_then(|s| s.to_str())
+                        != Some(sid)
+                {
+                    boot_restores.push((
+                        intent["id"].as_str().unwrap_or("intent").to_string(),
+                        data.to_string(),
+                    ));
+                    continue;
+                }
+            }
             if blocking_tool.is_some() {
                 held += 1;
                 remaining.push(line.to_string());
@@ -24246,6 +25253,20 @@ fn end_turn_context_unless_fresh<R: tauri::Runtime>(app: &AppHandle<R>, source: 
         }
     }
     emit_turn_context(app, &[], "turn-end");
+    // next-move-requires-plan: every provider's turn end passes through here.
+    next_move_check_at_turn_end(app, source);
+    // esc-strand-missed-arrow-in-message: a withdrawn approval's refusal lasts
+    // for its turn.
+    if let Some(root) = project_root(Some(app)) {
+        if crate::guard_policy::clear_withdrawn_approval_at_turn_end(&root) && bram_trace_enabled()
+        {
+            append_bram_trace_line(
+                app,
+                "withdrawn-approval",
+                &format!("op=clear source={}", source),
+            );
+        }
+    }
 }
 
 /// Stamp the submitted turn's addressing. Prefix parse mirrors
@@ -24273,6 +25294,12 @@ fn record_turn_context<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &str) {
                 })
             })
             .unwrap_or_default();
+        // item-waiting-on-background-work: Start/Resume or Drop on a waiting
+        // item ends its declared wait; feedback doesn't (see
+        // turn_kind_ends_wait).
+        if turn_kind_ends_wait(kind) {
+            clear_worklist_wait_ids(app, &ids, kind);
+        }
         emit_turn_context(app, &ids, kind);
         return;
     }
@@ -24290,6 +25317,327 @@ fn cleanup_stale_turn_context<R: tauri::Runtime>(app: &AppHandle<R>) {
                 append_bram_trace_line(app, "turn-context", "op=clear reason=startup-stale");
             }
         }
+        let _ = std::fs::remove_file(crate::guard_policy::state_path(
+            &root,
+            crate::guard_policy::WITHDRAWN_APPROVAL_LEAF,
+        ));
+    }
+}
+
+// --- item-waiting-on-background-work -----------------------------------------
+// An agent that ends its turn with an item's work still running in the
+// background (a long measurement, a build, a watch) declares the wait, so the
+// pane keeps "the agent is on this; Commit opens when it finishes" instead of
+// falling back to Resume/Commit the moment the turn's claim retires. Kept
+// apart from `.turn-context.json` on purpose: the guards read that file as "an
+// addressed turn is in flight" (#368), and a wait must not change what they
+// allow. Sidecar plus replayable event, like the turn context; the pane reads
+// only the event.
+const WORKLIST_WAIT_REL: &str = ".worklist-wait.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct WorklistWait {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    until_ms: Option<i64>,
+    #[serde(default)]
+    at_ms: i64,
+}
+
+#[derive(serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct WorklistWaitRequest {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    until_ms: Option<i64>,
+}
+
+const WORKLIST_WAIT_MAX_IDS: usize = 50;
+const WORKLIST_WAIT_MAX_NOTE: usize = 200;
+
+/// Pure: the wait a request asks for, or why it's refused. An empty `ids`
+/// clears the wait.
+fn worklist_wait_from_request(
+    req: WorklistWaitRequest,
+    now_ms: i64,
+) -> Result<WorklistWait, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in req.ids {
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Err("ids must be non-empty strings".to_string());
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > WORKLIST_WAIT_MAX_IDS {
+        return Err(format!("at most {} ids", WORKLIST_WAIT_MAX_IDS));
+    }
+    let note: String = req
+        .note
+        .trim()
+        .chars()
+        .take(WORKLIST_WAIT_MAX_NOTE)
+        .collect();
+    if let Some(until) = req.until_ms {
+        if until <= now_ms {
+            return Err("untilMs must be in the future".to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Ok(WorklistWait::default());
+    }
+    Ok(WorklistWait {
+        schema: 1,
+        ids,
+        note,
+        until_ms: req.until_ms,
+        at_ms: now_ms,
+    })
+}
+
+/// Pure: does an addressed turn of this kind end a declared wait on its ids?
+/// Start/Resume (`approved`) and Drop do: the user restarted or abandoned the
+/// work. Feedback (`iterate`) doesn't: it's conversation, and the background
+/// work keeps running. Clearing on feedback released the Commit hold the
+/// moment the user asked a question about a waiting item (live test,
+/// 2026-11-19).
+fn turn_kind_ends_wait(kind: &str) -> bool {
+    matches!(kind, "approved" | "drop")
+}
+
+/// Pure: the wait without `gone`, or None when nothing changed.
+fn worklist_wait_without(wait: &WorklistWait, gone: &[String]) -> Option<WorklistWait> {
+    if !wait.ids.iter().any(|id| gone.contains(id)) {
+        return None;
+    }
+    let ids: Vec<String> = wait
+        .ids
+        .iter()
+        .filter(|id| !gone.contains(id))
+        .cloned()
+        .collect();
+    if ids.is_empty() {
+        return Some(WorklistWait::default());
+    }
+    Some(WorklistWait {
+        ids,
+        ..wait.clone()
+    })
+}
+
+fn read_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>) -> WorklistWait {
+    project_root(Some(app))
+        .and_then(|root| {
+            std::fs::read_to_string(resource_relative_path(&root, WORKLIST_WAIT_REL)).ok()
+        })
+        .and_then(|s| serde_json::from_str::<WorklistWait>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>, wait: &WorklistWait, reason: &str) {
+    if let Some(root) = project_root(Some(app)) {
+        let path = resource_relative_path(&root, WORKLIST_WAIT_REL);
+        if wait.ids.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if let Ok(text) = serde_json::to_string(wait) {
+            let _ = std::fs::write(&path, text);
+        }
+    }
+    emit_replayable_payload(app, "worklist-wait-changed", wait);
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "worklist-wait",
+            &format!(
+                "op={} reason={} ids={} until_ms={}",
+                if wait.ids.is_empty() { "clear" } else { "set" },
+                reason,
+                serde_json::to_string(&wait.ids).unwrap_or_else(|_| "[]".to_string()),
+                wait.until_ms
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+        );
+    }
+}
+
+/// Drop `gone` from the declared wait (the agent is back on those items, or
+/// they left the board). No-op, and no event, when none of them were waiting.
+fn clear_worklist_wait_ids<R: tauri::Runtime>(app: &AppHandle<R>, gone: &[String], reason: &str) {
+    if gone.is_empty() {
+        return;
+    }
+    let wait = read_worklist_wait(app);
+    if let Some(next) = worklist_wait_without(&wait, gone) {
+        write_worklist_wait(app, &next, reason);
+    }
+}
+
+/// After the board shrinks: drop waiting ids that are no longer on it.
+fn prune_worklist_wait_to_board<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let wait = read_worklist_wait(app);
+    if wait.ids.is_empty() {
+        return;
+    }
+    let live: HashSet<String> = worklist_file(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("items").and_then(|i| i.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|it| it.get("id").and_then(|x| x.as_str()))
+                    .map(String::from)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let gone: Vec<String> = wait
+        .ids
+        .iter()
+        .filter(|id| !live.contains(*id))
+        .cloned()
+        .collect();
+    clear_worklist_wait_ids(app, &gone, "off-board");
+}
+
+/// POST /__worklist/wait {"ids":[…],"note":"…","untilMs":…}: declare that the
+/// agent is waiting on background work for these items; {"ids":[]} clears it.
+fn handle_worklist_wait<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    let req: WorklistWaitRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                400,
+                JSON,
+                serde_json::to_vec(&serde_json::json!({ "error": format!("bad body: {}", e) }))
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    match worklist_wait_from_request(req, unix_now_ms()) {
+        Ok(wait) => {
+            write_worklist_wait(app, &wait, "declared");
+            (
+                200,
+                JSON,
+                serde_json::to_vec(&serde_json::json!({ "ok": true, "wait": wait }))
+                    .unwrap_or_default(),
+            )
+        }
+        Err(msg) => (
+            400,
+            JSON,
+            serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default(),
+        ),
+    }
+}
+
+// Like cleanup_stale_turn_context: a wait declared before a crash or relaunch
+// belongs to a session that is gone.
+fn cleanup_stale_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(root) = project_root(Some(app)) {
+        let path = resource_relative_path(&root, WORKLIST_WAIT_REL);
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+            if bram_trace_enabled() {
+                append_bram_trace_line(app, "worklist-wait", "op=clear reason=startup-stale");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod worklist_wait_tests {
+    use super::{
+        turn_kind_ends_wait, worklist_wait_from_request, worklist_wait_without, WorklistWait,
+        WorklistWaitRequest,
+    };
+
+    #[test]
+    fn feedback_does_not_end_a_wait() {
+        assert!(turn_kind_ends_wait("approved"));
+        assert!(turn_kind_ends_wait("drop"));
+        assert!(!turn_kind_ends_wait("iterate"));
+        assert!(!turn_kind_ends_wait("general"));
+    }
+
+    fn req(ids: &[&str], note: &str, until: Option<i64>) -> WorklistWaitRequest {
+        WorklistWaitRequest {
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            note: note.to_string(),
+            until_ms: until,
+        }
+    }
+
+    #[test]
+    fn request_trims_dedups_and_stamps() {
+        let w =
+            worklist_wait_from_request(req(&[" a ", "b", "a"], "  a run  ", Some(2_000)), 1_000)
+                .unwrap();
+        assert_eq!(w.ids, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(w.note, "a run");
+        assert_eq!(w.until_ms, Some(2_000));
+        assert_eq!(w.at_ms, 1_000);
+        assert_eq!(w.schema, 1);
+    }
+
+    #[test]
+    fn empty_ids_clear() {
+        let w = worklist_wait_from_request(req(&[], "ignored", None), 1_000).unwrap();
+        assert_eq!(w, WorklistWait::default());
+    }
+
+    #[test]
+    fn refusals() {
+        assert!(worklist_wait_from_request(req(&["a", " "], "", None), 1_000).is_err());
+        assert!(worklist_wait_from_request(req(&["a"], "", Some(1_000)), 1_000).is_err());
+        let many: Vec<String> = (0..51).map(|i| format!("i{i}")).collect();
+        let many_refs: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        assert!(worklist_wait_from_request(req(&many_refs, "", None), 1_000).is_err());
+    }
+
+    #[test]
+    fn note_is_capped() {
+        let long = "x".repeat(500);
+        let w = worklist_wait_from_request(req(&["a"], &long, None), 1).unwrap();
+        assert_eq!(w.note.chars().count(), 200);
+    }
+
+    #[test]
+    fn without_removes_and_empties() {
+        let w = worklist_wait_from_request(req(&["a", "b"], "n", None), 1).unwrap();
+        assert_eq!(worklist_wait_without(&w, &["c".to_string()]), None);
+        let one = worklist_wait_without(&w, &["a".to_string()]).unwrap();
+        assert_eq!(one.ids, vec!["b".to_string()]);
+        assert_eq!(one.note, "n");
+        let none = worklist_wait_without(&one, &["b".to_string()]).unwrap();
+        assert_eq!(none, WorklistWait::default());
+    }
+
+    // The pane reads this shape from the worklist-wait-changed event.
+    #[test]
+    fn wire_shape_is_camel_case() {
+        let w = worklist_wait_from_request(req(&["a"], "n", Some(5)), 1).unwrap();
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"schema": 1, "ids": ["a"], "note": "n", "untilMs": 5, "atMs": 1})
+        );
     }
 }
 
@@ -25421,6 +26769,10 @@ fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
     if launch.fresh {
         drop_state_moved_notes_for_new_session(&launch.app);
     }
+    // setup-banner-survives-reload: a new agent process starts here, so the
+    // Setup-complete banner's condition may have cleared; the pane refetches.
+    note_agent_launched();
+    emit_replayable_signal(&launch.app, "enhance-status-changed");
     std::thread::spawn(move || {
         // A shared Codex server inherits another launch's environment. Hooks
         // then lack this Bram instance's menu token (Windows 0.165.0, #455).
@@ -26056,9 +27408,10 @@ fn switch_agent(
     } else {
         None
     };
-    let fresh_command = fresh
-        .as_ref()
-        .map(|(title, sid)| new_session_launch_command(provider_key, title, sid.as_deref()));
+    let fresh_command = fresh.as_ref().map(|(title, sid)| {
+        note_claude_launch_name(provider_key, sid.as_deref(), title);
+        new_session_launch_command(provider_key, title, sid.as_deref())
+    });
     let (base_command, pending_disposition) = provider_switch_launch(
         provider_key,
         has_session,
@@ -26847,6 +28200,8 @@ fn take_group_name<R: tauri::Runtime>(
         return;
     }
     let result = rename_session(app, id, Some(sp), name);
+    let launch_name = claude_launch_name(id);
+    let outcome = group_name_outcome(sp, launch_name.as_deref(), name, &result);
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -26858,9 +28213,10 @@ fn take_group_name<R: tauri::Runtime>(
                 current.unwrap_or_default(),
                 name,
                 source,
-                match &result {
-                    Ok(_) => "ok".to_string(),
-                    Err(e) => format!("error detail={}", e),
+                match &outcome {
+                    GroupNameOutcome::Ok => "ok".to_string(),
+                    GroupNameOutcome::Pending => "pending reason=named-at-launch".to_string(),
+                    GroupNameOutcome::Failed(e) => format!("error detail={}", e),
                 }
             ),
         );
@@ -26868,7 +28224,7 @@ fn take_group_name<R: tauri::Runtime>(
     // agy-session-rename: a member that can't take the name looks wrong and
     // says nothing, which is how 2026-11-02's two Leaves happened. agy's title
     // file is a private format, so this can fail again.
-    if let Err(detail) = result {
+    if let GroupNameOutcome::Failed(detail) = outcome {
         emit_replayable_payload(
             app,
             "group-name-failed",
@@ -26880,6 +28236,66 @@ fn take_group_name<R: tauri::Runtime>(
             }),
         );
     }
+}
+
+// group-name-not-found-before-transcript: a fresh Claude partner is renamed
+// at launch confirm, before Claude writes its transcript, so the rename can't
+// find it (5 of 5 such renames through 2026-11-25). Its launch already passed
+// the name with `--name`, so that not-found is covered, not a failure. Every
+// other not-found still toasts: nothing renames a pending member later, and a
+// Codex rollout with no user turn yet is hidden from the list.
+#[derive(Debug, PartialEq)]
+enum GroupNameOutcome {
+    Ok,
+    Pending,
+    Failed(String),
+}
+
+const SESSION_NOT_FOUND: &str = "session not found";
+
+fn group_name_outcome<T>(
+    provider: SessionProvider,
+    launch_name: Option<&str>,
+    group_name: &str,
+    result: &Result<T, String>,
+) -> GroupNameOutcome {
+    match result {
+        Ok(_) => GroupNameOutcome::Ok,
+        Err(e)
+            if e == SESSION_NOT_FOUND
+                && provider == SessionProvider::Claude
+                && launch_name.map(str::trim) == Some(group_name.trim()) =>
+        {
+            GroupNameOutcome::Pending
+        }
+        Err(e) => GroupNameOutcome::Failed(e.clone()),
+    }
+}
+
+// The name each pre-allocated Claude id was launched with (`--name`), for
+// this run of Bram only: after a relaunch the rename falls back to the toast.
+fn claude_launch_names() -> &'static Mutex<HashMap<String, String>> {
+    static CELL: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_claude_launch_name(provider_key: &str, id: Option<&str>, name: &str) {
+    let (true, Some(id)) = (provider_key == "claude", id) else {
+        return;
+    };
+    let mut guard = match claude_launch_names().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    guard.insert(id.to_string(), name.to_string());
+}
+
+fn claude_launch_name(id: &str) -> Option<String> {
+    let guard = match claude_launch_names().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    guard.get(id).cloned()
 }
 
 // agy-session-rename: members that joined while Bram couldn't name Antigravity
@@ -28630,6 +30046,7 @@ fn resync_transcript_to_session<R: tauri::Runtime>(
     // read in the talk emit below — so the `[current]` flag and meta lines
     // update promptly instead of waiting for the file watcher to notice.
     emit_replayable_signal(app, "sessions-list-changed");
+    emit_session_context_for_session_change(app);
     emit_talk_session_changed_for_provider(app, Some(provider));
 }
 
@@ -29209,6 +30626,7 @@ fn apply_pending_session_title<R: tauri::Runtime>(
                     );
                 }
                 emit_replayable_signal(app, "sessions-list-changed");
+                emit_session_context_for_session_change(app);
                 if bram_trace_enabled() {
                     append_bram_trace_line(
                         app,
@@ -29248,8 +30666,8 @@ mod pending_session_title_tests {
         fresh_partner_title, merge_pending_session_entry, new_session_launch_command,
         pending_session_title_abandoned_by_resume, pending_session_title_can_claim,
         pending_title_marks_new_session, provider_cli_name, provider_switch_launch,
-        session_change_snapshot, session_provider_label, switch_starts_fresh_partner,
-        PendingSessionTitle, SessionEntry, SessionProvider,
+        session_change_snapshot, session_provider_label, session_row_context,
+        switch_starts_fresh_partner, PendingSessionTitle, SessionEntry, SessionProvider,
     };
 
     #[test]
@@ -29662,6 +31080,42 @@ mod pending_session_title_tests {
         assert_eq!(fresh_partner_reason(false, true), None);
     }
 
+    // group-name-not-found-before-transcript
+    #[test]
+    fn group_name_not_found_is_pending_only_when_the_launch_named_it() {
+        use crate::{group_name_outcome, GroupNameOutcome, SessionProvider::*, SESSION_NOT_FOUND};
+        let nf: Result<(), String> = Err(SESSION_NOT_FOUND.to_string());
+        let g = "Bram footer tooltip";
+        assert_eq!(
+            group_name_outcome(Claude, Some(g), g, &nf),
+            GroupNameOutcome::Pending
+        );
+        assert_eq!(
+            group_name_outcome(Claude, Some("Something else"), g, &nf),
+            GroupNameOutcome::Failed(SESSION_NOT_FOUND.to_string())
+        );
+        assert_eq!(
+            group_name_outcome(Claude, None, g, &nf),
+            GroupNameOutcome::Failed(SESSION_NOT_FOUND.to_string())
+        );
+        for p in [Codex, Opencode, Antigravity] {
+            assert_eq!(
+                group_name_outcome(p, Some(g), g, &nf),
+                GroupNameOutcome::Failed(SESSION_NOT_FOUND.to_string())
+            );
+        }
+        let other: Result<(), String> = Err("permission denied".to_string());
+        assert_eq!(
+            group_name_outcome(Claude, Some(g), g, &other),
+            GroupNameOutcome::Failed("permission denied".to_string())
+        );
+        let ok: Result<(), String> = Ok(());
+        assert_eq!(
+            group_name_outcome(Codex, None, g, &ok),
+            GroupNameOutcome::Ok
+        );
+    }
+
     #[test]
     fn fresh_partner_title_is_the_shared_name_without_an_agent_tag() {
         assert_eq!(
@@ -29723,6 +31177,37 @@ mod pending_session_title_tests {
         assert!(codex_session_is_visible(true, false));
     }
 
+    // sessions-table-context-and-floor: a row's context is its last call's,
+    // its floor its first call's; a provider not read by file has neither.
+    #[test]
+    fn session_row_context_reads_first_and_last_call() {
+        let line = |id: &str, ts: &str, input: u64, read: u64| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"{ts}","isSidechain":false,"message":{{"id":"{id}","model":"claude-opus-5-5","role":"assistant","content":[{{"type":"text","text":"x"}}],"usage":{{"input_tokens":{input},"cache_read_input_tokens":{read},"cache_creation_input_tokens":0,"output_tokens":10}}}}}}"#
+            )
+        };
+        let path =
+            std::env::temp_dir().join(format!("bram-row-context-{}.jsonl", uuid::Uuid::new_v4()));
+        let body = [
+            line("m1", "2026-11-22T10:00:00.000Z", 1_000, 70_000),
+            line("m2", "2026-11-22T10:01:00.000Z", 500, 90_000),
+            line("m3", "2026-11-22T10:02:00.000Z", 200, 120_000),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&path, body).unwrap();
+
+        assert_eq!(
+            session_row_context(SessionProvider::Claude, &path),
+            (Some(120_200), Some(71_000))
+        );
+        assert_eq!(
+            session_row_context(SessionProvider::Antigravity, &path),
+            (None, None)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn pending_codex_row_replaces_the_old_current_marker() {
         let mut entries = vec![SessionEntry {
@@ -29734,6 +31219,8 @@ mod pending_session_title_tests {
             current: true,
             pending: false,
             running: false,
+            context: None,
+            floor: None,
         }];
         let pending = SessionEntry {
             id: "pending-2".to_string(),
@@ -29744,6 +31231,8 @@ mod pending_session_title_tests {
             current: true,
             pending: true,
             running: false,
+            context: None,
+            floor: None,
         };
 
         merge_pending_session_entry(&mut entries, pending, Some(20));
@@ -29770,6 +31259,8 @@ mod pending_session_title_tests {
             current: true,
             pending: false,
             running: false,
+            context: None,
+            floor: None,
         }];
         let pending = SessionEntry {
             id: "0192aabb-ccdd-4eef-8899-001122334455".to_string(),
@@ -29780,6 +31271,8 @@ mod pending_session_title_tests {
             current: true,
             pending: true,
             running: false,
+            context: None,
+            floor: None,
         };
 
         merge_pending_session_entry(&mut entries, pending, Some(20));
@@ -29904,6 +31397,7 @@ fn create_new_session(
     // Refresh now so /__sessions/list can expose the queued title as the
     // provisional current row while the launch waits on the prompt.
     emit_replayable_signal(&app, "sessions-list-changed");
+    note_claude_launch_name(provider_key, session_id.as_deref(), &trimmed);
     let launch = new_session_launch_command(provider_key, &trimmed, session_id.as_deref());
     // The shared launch routine gates on the shell's prompt. On timeout: no
     // prompt — the shell never came back, or no marker and a prompt shape the
@@ -30673,26 +32167,89 @@ mod agent_startup_policy_tests {
         let view = settings_view_from_config(None);
         assert_eq!(view["sessions"]["suggestOnNewItem"], true);
         assert_eq!(view["sessions"]["suggestOnNewIssue"], true);
-        assert_eq!(view["sessions"]["suggestOnTopicShift"], false);
+        assert_eq!(view["sessions"]["suggestOnTopicShift"], true);
         assert_eq!(view["sessions"]["pairAcrossProviders"], true);
+        assert_eq!(view["sessions"]["suggestAtContextShare"], 40);
+        assert!(view["sessions"]["suggestAtContextTokens"].is_null());
+        assert_eq!(view["sessions"]["suggestAtContextLegacy"], false);
+        assert_eq!(
+            view["sessions"]["compactionPointByProvider"]["claude"],
+            967000
+        );
+        assert_eq!(
+            view["sessions"]["compactionPointByProvider"]["codex"],
+            253000
+        );
+        assert_eq!(view["sessions"]["suggestResolved"]["share"], 40);
+        assert_eq!(
+            view["sessions"]["suggestResolved"]["providers"]["claude"]["tokens"],
+            386800
+        );
+        assert_eq!(
+            view["sessions"]["suggestResolved"]["providers"]["opencode"]["kind"],
+            "none"
+        );
 
         let existing = serde_json::json!({
             "ui": { "showTargetApp": true },
             "shell": { "agent": "codex" }
         });
-        let update = serde_json::json!({ "sessions": { "suggestOnTopicShift": true } });
+        let update = serde_json::json!({ "sessions": { "suggestOnTopicShift": false } });
         let merged = merge_settings_into_config(existing, &update);
         assert_eq!(merged["ui"]["showTargetApp"], true);
         assert_eq!(merged["shell"]["agent"], "codex");
-        assert_eq!(merged["sessions"]["suggestOnTopicShift"], true);
+        assert_eq!(merged["sessions"]["suggestOnTopicShift"], false);
         assert!(merged["sessions"].get("suggestOnNewItem").is_none());
 
         let cfg = serde_json::from_value::<ProjectConfig>(merged).unwrap();
         let view = settings_view_from_config(Some(cfg));
         assert_eq!(view["sessions"]["suggestOnNewItem"], true);
         assert_eq!(view["sessions"]["suggestOnNewIssue"], true);
-        assert_eq!(view["sessions"]["suggestOnTopicShift"], true);
+        assert_eq!(view["sessions"]["suggestOnTopicShift"], false);
         assert_eq!(view["ui"]["showTargetApp"], true);
+
+        // The legacy absolute is in effect until the share is set; a null
+        // save removes it and leaves the other keys alone.
+        let legacy = serde_json::json!({
+            "sessions": { "suggestAtContextTokens": 400000, "suggestOnNewItem": false }
+        });
+        let cfg = serde_json::from_value::<ProjectConfig>(legacy.clone()).unwrap();
+        let view = settings_view_from_config(Some(cfg));
+        assert_eq!(view["sessions"]["suggestAtContextTokens"], 400000);
+        assert_eq!(view["sessions"]["suggestAtContextLegacy"], true);
+        let cleared = merge_settings_into_config(
+            legacy,
+            &serde_json::json!({ "sessions": { "suggestAtContextTokens": null } }),
+        );
+        assert!(cleared["sessions"].get("suggestAtContextTokens").is_none());
+        assert_eq!(cleared["sessions"]["suggestOnNewItem"], false);
+
+        // The share and fallback round-trip, and the share wins over legacy.
+        let both = serde_json::json!({
+            "sessions": {
+                "suggestAtContextTokens": 400000,
+                "suggestAtContextShare": 25,
+                "compactionPointByProvider": { "codex": 200000, "opencode": 100000 }
+            }
+        });
+        let cfg = serde_json::from_value::<ProjectConfig>(both).unwrap();
+        let view = settings_view_from_config(Some(cfg));
+        assert_eq!(view["sessions"]["suggestAtContextShare"], 25);
+        assert_eq!(view["sessions"]["suggestAtContextLegacy"], false);
+        assert_eq!(
+            view["sessions"]["compactionPointByProvider"]["claude"],
+            967000
+        );
+        assert_eq!(
+            view["sessions"]["compactionPointByProvider"]["codex"],
+            200000
+        );
+        let r = &view["sessions"]["suggestResolved"]["providers"];
+        assert_eq!(r["codex"]["tokens"], 50000);
+        assert_eq!(r["opencode"]["tokens"], 25000);
+        let mut keys: Vec<_> = r["codex"].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["byModel", "kind", "point", "tokens"]);
     }
 
     // settings-info-says-storage-and-default: every project default a repo
@@ -30711,12 +32268,25 @@ mod agent_startup_policy_tests {
                 "continueLast": true
             },
             "worklist": { "batchCommitActions": false, "enforcement": "on" },
-            "ui": { "showTargetApp": false, "toolsPaneHotReload": false, "paneIdleFlush": true },
+            "ui": { "showTargetApp": false, "toolsPaneHotReload": false },
             "sessions": {
                 "suggestOnNewItem": true,
                 "suggestOnNewIssue": true,
-                "suggestOnTopicShift": false,
-                "pairAcrossProviders": true
+                "suggestOnTopicShift": true,
+                "pairAcrossProviders": true,
+                "suggestAtContextShare": 40,
+                "suggestAtContextTokens": null,
+                "suggestAtContextLegacy": false,
+                "compactionPointByProvider": { "claude": 967000, "codex": 253000 },
+                "suggestResolved": {
+                    "share": 40,
+                    "providers": {
+                        "claude": { "tokens": 386800, "kind": "default", "point": 967000, "byModel": {} },
+                        "codex": { "tokens": 101200, "kind": "default", "point": 253000, "byModel": {} },
+                        "opencode": { "tokens": 0, "kind": "none", "point": 0, "byModel": {} },
+                        "antigravity": { "tokens": 0, "kind": "none", "point": 0, "byModel": {} }
+                    }
+                }
             },
             "traces": { "enabled": true, "inspectorTap": false, "archiveAfterDays": 14 },
             "menus": { "parseAndDisplay": false },
@@ -30899,14 +32469,26 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
         .as_ref()
         .and_then(|s| s.suggest_on_new_issue)
         .unwrap_or(true);
+    // topic-shift-suggestion-default-on (Jon, 2026-11-23): on, like the
+    // other two triggers. The one real topic shift in session fb876140 was
+    // the point a fresh session should have been offered, and the switch
+    // being off meant it never was.
     let suggest_on_topic_shift = sessions_cfg
         .as_ref()
         .and_then(|s| s.suggest_on_topic_shift)
-        .unwrap_or(false);
+        .unwrap_or(true);
     let pair_across_providers = sessions_cfg
         .as_ref()
         .and_then(|s| s.pair_across_providers)
         .unwrap_or(true);
+    let (suggest_share, suggest_legacy, suggest_fallback) =
+        suggest_settings_from(sessions_cfg.as_ref());
+    let suggest_resolved = token_accounting::suggest_resolved_view(
+        suggest_share,
+        suggest_legacy,
+        token_accounting::compaction_points_cached().as_deref(),
+        &suggest_fallback,
+    );
     let (
         agent,
         args,
@@ -30915,7 +32497,6 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
         batch,
         show_target_app,
         tools_pane_hot_reload,
-        pane_idle_flush,
         tracing_enabled,
         inspector_tap,
         archive_after_days,
@@ -30953,9 +32534,6 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
                 ui.as_ref()
                     .and_then(|u| u.tools_pane_hot_reload)
                     .unwrap_or(false),
-                // pane-idle-flush-when-degraded: default ON — only an
-                // explicit `false` turns the workaround off.
-                ui.and_then(|u| u.pane_idle_flush).unwrap_or(true),
                 // Default ON — tracing is the observability backbone; an
                 // explicit `false` (or BRAM_TRACE=0) turns it off.
                 traces.as_ref().and_then(|t| t.enabled).unwrap_or(true),
@@ -30981,7 +32559,6 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
             false,
             false,
             false,
-            true, // pane_idle_flush: default ON
             true,
             false,
             DEFAULT_TRACE_ARCHIVE_AFTER_DAYS,
@@ -31004,14 +32581,18 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
         "worklist": { "batchCommitActions": batch, "enforcement": enforcement },
         "ui": {
             "showTargetApp": show_target_app,
-            "toolsPaneHotReload": tools_pane_hot_reload,
-            "paneIdleFlush": pane_idle_flush
+            "toolsPaneHotReload": tools_pane_hot_reload
         },
         "sessions": {
             "suggestOnNewItem": suggest_on_new_item,
             "suggestOnNewIssue": suggest_on_new_issue,
             "suggestOnTopicShift": suggest_on_topic_shift,
-            "pairAcrossProviders": pair_across_providers
+            "pairAcrossProviders": pair_across_providers,
+            "suggestAtContextShare": suggest_share.unwrap_or(token_accounting::SUGGEST_SHARE_DEFAULT),
+            "suggestAtContextTokens": suggest_legacy,
+            "suggestAtContextLegacy": suggest_share.is_none() && suggest_legacy.is_some(),
+            "compactionPointByProvider": suggest_fallback,
+            "suggestResolved": suggest_resolved
         },
         "traces": {
             "enabled": tracing_enabled,
@@ -31068,6 +32649,19 @@ fn merge_settings_into_config(
             return;
         };
         for (k, v) in from_obj {
+            // A null for one of the suggestion keys removes it from the file
+            // ("Use the share" drops the legacy absolute override).
+            if v.is_null()
+                && matches!(
+                    k.as_str(),
+                    "suggestAtContextTokens"
+                        | "suggestAtContextShare"
+                        | "compactionPointByProvider"
+                )
+            {
+                into.remove(k);
+                continue;
+            }
             match (into.get_mut(k), v) {
                 (Some(existing_val), serde_json::Value::Object(_)) if existing_val.is_object() => {
                     if let Some(existing_map) = existing_val.as_object_mut() {
@@ -31245,6 +32839,11 @@ fn bram_port_serves_project(port: u16, proj: &Path) -> Result<bool, String> {
     {
         Ok(response) => response,
         Err(ureq::Error::Status(_, _)) => return Ok(false),
+        // port-probe-refused-http-is-dead: a refused connect at either step
+        // (TCP or HTTP) is a dead port, not a probe error.
+        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => {
+            return Ok(false)
+        }
         Err(e) => return Err(format!("probe port {}: {}", port, e)),
     };
     let mut body = String::new();
@@ -31645,6 +33244,22 @@ fn spawn_project_server(
 // would look like a crash.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// A Command for a console program (git, gh, glab, powershell, curl, cmd,
+// cargo) that opens no window on Windows. A release Bram is GUI-subsystem,
+// so it has no console for the child to inherit: an unflagged child gets a
+// new, visible one (79 windows in 90 s on Indigo, 2026-11-13, before this).
+pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    // `mut` is used only by the Windows block below.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
 
 // issue-341 (windows): terminate a pid and everything below it. `force` picks
 // the graceful (WM_CLOSE / CTRL) or the /F form. Status is deliberately
@@ -33031,11 +34646,7 @@ fn git_run_capture_both<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) ->
             exit_code: None,
         };
     };
-    let out = match std::process::Command::new("git")
-        .current_dir(&root)
-        .args(args)
-        .output()
-    {
+    let out = match hidden_command("git").current_dir(&root).args(args).output() {
         Ok(o) => o,
         Err(e) => {
             return GitPushOutput {
@@ -33571,7 +35182,7 @@ fn repo_has_origin<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
 // first non-empty stderr line. Pull and Push keep their own blocking fetches.
 fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<(), String> {
     use std::io::Read;
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = hidden_command("git");
     cmd.current_dir(root)
         .args(["fetch", "origin"])
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -33585,11 +35196,6 @@ fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // Drain stderr on a thread so a chatty fetch can't block on a full pipe.
@@ -33719,7 +35325,20 @@ fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, 
 // the ref graph the same way. Pure so the rule is testable without a repo:
 // `containing` is, per unpushed commit, every branch (local short names and
 // remote-tracking `origin/...`) that contains it.
-fn push_withheld_branches(current: &str, default: &str, containing: &[Vec<String>]) -> Vec<String> {
+//
+// push-withheld-ignores-local-only-branches: only a branch that has been
+// pushed can carry commits to the default branch through review. `locals`
+// maps each local branch to whether it has an upstream. A local branch counts
+// when it has one, or when `origin/<name>` contains the same commit; a branch
+// that has never left this machine doesn't withhold Push (2026-11-12: a
+// local `issue-483-save-as-task` that `main` had fast-forwarded to dimmed
+// Push). Names not in `locals` are remote-tracking and count as before.
+fn push_withheld_branches(
+    current: &str,
+    default: &str,
+    containing: &[Vec<String>],
+    locals: &std::collections::HashMap<String, bool>,
+) -> Vec<String> {
     if current != default {
         return Vec::new();
     }
@@ -33731,10 +35350,20 @@ fn push_withheld_branches(current: &str, default: &str, containing: &[Vec<String
         "origin/HEAD".to_string(),
         "origin".to_string(),
     ];
+    let excluded = &excluded;
     let mut out: Vec<String> = containing
         .iter()
-        .flatten()
-        .filter(|b| !b.is_empty() && !b.contains("->") && !excluded.contains(b))
+        .flat_map(|list| {
+            list.iter().filter(move |b| {
+                if b.is_empty() || b.contains("->") || excluded.contains(b) {
+                    return false;
+                }
+                match locals.get(b.as_str()) {
+                    Some(has_upstream) => *has_upstream || list.contains(&format!("origin/{}", b)),
+                    None => true,
+                }
+            })
+        })
         .cloned()
         .collect();
     out.sort();
@@ -33779,7 +35408,28 @@ fn push_withheld_for_status<R: tauri::Runtime>(
             .unwrap_or_default()
         })
         .collect();
-    let branches = push_withheld_branches(branch, &default, &containing);
+    // Each local branch and whether it has an upstream (an empty
+    // %(upstream) means it has never been pushed with tracking).
+    let locals: std::collections::HashMap<String, bool> = git_run(
+        app,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(upstream)",
+            "refs/heads",
+        ],
+    )
+    .map(|out| {
+        out.lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(2, '\t');
+                let name = parts.next()?.trim();
+                let upstream = parts.next().unwrap_or("").trim();
+                (!name.is_empty()).then(|| (name.to_string(), !upstream.is_empty()))
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    let branches = push_withheld_branches(branch, &default, &containing, &locals);
     if branches.is_empty() {
         return None;
     }
@@ -34543,6 +36193,33 @@ struct SessionEntry {
     // delete-live-session-leaves-stub: the row is the session a CLI is
     // running now (session_delete_refused), so the pane disables its ✕.
     running: bool,
+    // sessions-table-context-and-floor: the last and first main-thread
+    // call's context in tokens (session_row_context). Null where there is
+    // no reading: a pending row, no calls yet, or a provider whose reader
+    // doesn't locate by file.
+    context: Option<u64>,
+    floor: Option<u64>,
+}
+
+/// `(context, floor)` for one session's transcript, through the same
+/// incremental reader `/__session-size` uses, so a transcript is parsed in
+/// full once per launch and only its new bytes after that. Measured
+/// 2026-11-22 on this repo: 75 Claude transcripts (1.08 GB) took 1.7 s cold
+/// and 3 ms warm; the 20 newest (the first page) are 284 MB. OpenCode
+/// (`SessionId`) and Antigravity (`Project`) can't be placed by file and
+/// report none.
+fn session_row_context(provider: SessionProvider, path: &Path) -> (Option<u64>, Option<u64>) {
+    let label = session_provider_label(provider);
+    let by_file = token_accounting::live_provider(label)
+        .is_some_and(|p| p.locate == token_accounting::LiveLocate::File);
+    if !by_file {
+        return (None, None);
+    }
+    match token_accounting::live_context(label, &token_accounting::LiveAt::File(path.to_path_buf()))
+    {
+        Some(lc) => (Some(lc.tokens), Some(lc.floor)),
+        None => (None, None),
+    }
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
@@ -34782,11 +36459,17 @@ fn find_existing_claude_sessions_dir(
     projects_root: &Path,
     project_path: &Path,
 ) -> SessionsDirLookup {
+    // claude-session-dir-dotted-and-late: Claude Code's own encoding first.
+    // When nothing exists yet it is also the guess, and the right one: the
+    // folder Claude will create later has exactly this name.
+    let claude = projects_root.join(encode_claude_project_dir(project_path));
     let strict = projects_root.join(encode_path_for_filename(project_path));
     let lossy = projects_root.join(encode_path_for_filename_ascii_lossy(project_path));
-    let mut tried = vec![strict.clone()];
-    if lossy != strict {
-        tried.push(lossy.clone());
+    let mut tried = vec![claude.clone()];
+    for candidate in [strict, lossy] {
+        if !tried.contains(&candidate) {
+            tried.push(candidate);
+        }
     }
 
     for candidate in &tried {
@@ -34811,9 +36494,87 @@ fn find_existing_claude_sessions_dir(
     }
 
     SessionsDirLookup {
-        chosen: strict,
+        chosen: claude,
         found: false,
         tried,
+    }
+}
+
+// claude-session-dir-dotted-and-late: what one leaf's transcripts say about
+// whose project it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeLeafCwd {
+    Ours,
+    // Some record names another cwd: never this project's leaf.
+    Foreign,
+    // No cwd record yet (a session that has only just begun writing).
+    Unknown,
+}
+
+fn claude_sessions_dir_cwd_verdict(dir: &Path, project_cwd: &str) -> ClaudeLeafCwd {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return ClaudeLeafCwd::Unknown;
+    };
+    let mut foreign = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        for line in BufReader::new(file).lines().take(50).flatten() {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let Some(cwd) = record.get("cwd").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if canonical_path_string(Path::new(cwd)) == project_cwd {
+                return ClaudeLeafCwd::Ours;
+            }
+            foreign = true;
+            break;
+        }
+    }
+    if foreign {
+        ClaudeLeafCwd::Foreign
+    } else {
+        ClaudeLeafCwd::Unknown
+    }
+}
+
+// The watcher's adopt step, while the startup lookup came back found=false.
+// Given a path an event touched, decide whether its leaf under the projects
+// root is this project's: by Claude Code's folder name, or by a cwd record.
+// Only the event's own leaf is examined, and a leaf proven foreign is
+// remembered in `foreign`, so other projects' writes never set off a scan.
+fn claude_adopt_leaf(
+    projects_root: &Path,
+    project_path: &Path,
+    project_cwd: &str,
+    event_path: &Path,
+    foreign: &mut std::collections::HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let rel = event_path.strip_prefix(projects_root).ok()?;
+    let first = rel.components().next()?;
+    let leaf = projects_root.join(first.as_os_str());
+    if foreign.contains(&leaf) || !leaf.is_dir() {
+        return None;
+    }
+    if leaf.file_name().and_then(|n| n.to_str())
+        == Some(encode_claude_project_dir(project_path).as_str())
+    {
+        return Some(leaf);
+    }
+    match claude_sessions_dir_cwd_verdict(&leaf, project_cwd) {
+        ClaudeLeafCwd::Ours => Some(leaf),
+        ClaudeLeafCwd::Foreign => {
+            foreign.insert(leaf);
+            None
+        }
+        ClaudeLeafCwd::Unknown => None,
     }
 }
 
@@ -40132,10 +41893,12 @@ mod search_index_phase_timing_tests {
 /// One incremental pass over the current project's Claude sessions. Returns
 /// secret-safe phase timing and count metrics.
 /// Reconcile the search index against the filesystem after the session passes:
-/// drop rows whose transcript file is gone (Claude Code's 30-day sweep, /clear,
-/// a plain delete). Runs with the Sessions bucket, so it fires on the
-/// post-relaunch refresh and each periodic session pass. Cheap: one existence
-/// check per indexed session path. Traced only when it removes something.
+/// mark sessions whose transcript file is gone (Claude Code's retention sweep,
+/// /clear, a recreated provider data dir) as `sourceGone`, keeping their
+/// indexed text, and clear the mark on any that came back. Runs with the
+/// Sessions bucket, so it fires on the post-relaunch refresh and each periodic
+/// session pass. Cheap: one existence check per indexed session path. Traced
+/// only when it changes something.
 fn run_search_index_prune<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(db) = search_index_db_path(app) else {
         return;
@@ -40144,27 +41907,32 @@ fn run_search_index_prune<R: tauri::Runtime>(app: &AppHandle<R>) {
         return;
     };
     let started = std::time::Instant::now();
-    match search_index::prune_missing_files(&conn) {
-        Ok(removed) if removed > 0 => {
+    match search_index::mark_missing_sources(&conn) {
+        Ok((marked, cleared)) => {
             if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "search-index",
-                    &format!(
-                        "op=prune removed={} ms={}",
-                        removed,
-                        started.elapsed().as_millis()
-                    ),
-                );
+                let ms = started.elapsed().as_millis();
+                if marked > 0 {
+                    append_bram_trace_line(
+                        app,
+                        "search-index",
+                        &format!("op=source-gone marked={} ms={}", marked, ms),
+                    );
+                }
+                if cleared > 0 {
+                    append_bram_trace_line(
+                        app,
+                        "search-index",
+                        &format!("op=source-back cleared={}", cleared),
+                    );
+                }
             }
         }
-        Ok(_) => {}
         Err(e) => {
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     app,
                     "search-index",
-                    &format!("op=prune-error detail={}", e),
+                    &format!("op=source-gone-error detail={}", e),
                 );
             }
         }
@@ -40340,6 +42108,8 @@ fn run_search_index_pass_filtered<R: tauri::Runtime>(
         }
         let path_str = path.to_string_lossy().to_string();
         let extract_started = std::time::Instant::now();
+        // session-links-by-id: built before `id` moves into the title fallback.
+        let link = session_pane_link(provider, &id);
         let title = known_title
             .or_else(|| claude_session_title(&path).ok().flatten())
             .unwrap_or(id);
@@ -40380,9 +42150,11 @@ fn run_search_index_pass_filtered<R: tauri::Runtime>(
             // every other session (a ms value read as seconds dated the
             // burndown hit 58793-02-18).
             date: search_row_date(provider, mtime),
-            // Internal tab route; exact-session deep-link is deferred. The
-            // expander derives id from the doc key (file basename) for /__turns.
-            link: "/sessions".to_string(),
+            // session-links-by-id: the pane route that opens this session,
+            // `<provider>:<id>` with the id /__sessions/list reports (the
+            // discovery id carried in the tuple, not the file basename).
+            // The expander still derives id from the doc key for /__turns.
+            link,
             content: extracted.content,
             intent,
             file: path_str,
@@ -40558,7 +42330,8 @@ fn run_codex_search_index_pass_filtered<R: tauri::Runtime>(
                 size / 1024
             ),
             date: mtime.to_string(),
-            link: "/sessions".to_string(),
+            // session-links-by-id: same address as the other providers.
+            link: session_pane_link(s.provider, &s.id),
             content: extracted.content,
             intent,
             file: path_str,
@@ -40639,7 +42412,7 @@ fn git_show_patch_stream<R: tauri::Runtime>(
 ) -> Result<Vec<(String, (String, usize, usize))>, String> {
     use std::io::Read;
     let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = hidden_command("git");
     cmd.current_dir(&root)
         .args(["show", "--format=%x1e%H%x1f", "--patch", "--no-color", "-M"])
         .args(shas)
@@ -41181,6 +42954,30 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
     // list row, then emit) already had this order.
     let list_stale = issues_list_stale(&conn);
     let mut signal_issues_changed = indexed > 0;
+    // issues-reconcile-drops-transferred: this is the full-probe path (the
+    // incremental pass returned above), so a cached number missing from the
+    // probe is gone from the repo, and only a rebuild drops its row. The
+    // `issue:<n>` search docs stay: the index keeps history.
+    let gone = search_index::get_extra(&conn, "issues:list")
+        .ok()
+        .flatten()
+        .map(|list| cached_issue_numbers_missing_from(&list, &probe_numbers))
+        .unwrap_or_default();
+    if !gone.is_empty() {
+        append_bram_trace_line(
+            app,
+            "search-index",
+            &format!(
+                "op=issues-gone n={} numbers={}",
+                gone.len(),
+                gone.iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        );
+        signal_issues_changed = true;
+    }
     // issues-incremental-since-poll: splice when it's a complete update: a
     // few changes, a healthy cache, and every cached issue still in the probe
     // (a deletion or transfer needs the full rebuild to drop its row).
@@ -41201,7 +42998,7 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
             &format!("op=issues-list-splice n={}", indexed),
         );
     }
-    if !spliced && (indexed > 0 || list_stale) {
+    if !spliced && (indexed > 0 || list_stale || !gone.is_empty()) {
         // Rebuild + cache the full issues list so /__issues can also serve
         // cache-first, byte-identical to a live build_issues_list. Runs on
         // doc changes AND while the staleness marker is set, so one failed
@@ -42065,11 +43862,38 @@ fn has_project_settings(dir: &Path) -> bool {
 // The authorization marker IS written by Setup, as its first act, so it is the
 // artifact that actually means "acknowledged". Accepting either is stricter
 // about intent, not looser: running Setup is a deliberate act on this project.
+//
+// freestyle-mode-host (decision 2026-11-22): a recorded mode is an
+// acknowledgement too. Choosing Freestyle is as deliberate as running Setup,
+// and Search is one of the things freestyle keeps; without this the index held
+// forever in a freestyle folder (seen on the survey fixture: "holding" with no
+// cycle ever completing).
 fn project_is_managed(dir: &Path) -> bool {
-    has_project_settings(dir) || resource_relative_path(dir, WORKLIST_AUTH_REL).exists()
+    has_project_settings(dir)
+        || resource_relative_path(dir, WORKLIST_AUTH_REL).exists()
+        || folder_mode_record(dir).is_some()
 }
 
 const REPO_STARTUP_GREETING: &str = "Hello, this is Bram. I just woke up in a repo that I haven't seen before. You can ask me to look around, or click Orient me for a guided tour: an overview and architecture diagrams of this repo, with every claim cited to the code.";
+// freestyle-mode-host (decision 2026-11-22): the first wake in a folder with
+// no mode chosen yet. The chooser at the top of the pane is the next step;
+// Orient me appears only after the workflow choice, in a repo that already
+// existed.
+const FOLDER_STARTUP_GREETING_UNDECIDED: &str = "Hello, this is Bram. I just woke up in a folder I haven't seen before. Choose how you want to work here at the top of this pane, Workflow or Freestyle. Either way, you can ask me to look around.";
+// pane-follow-ups-from-harness-narrative: a child of a managed project shows
+// the nesting warning, not the chooser (the pane hides it there), so the
+// greeting must not point at a chooser that isn't on the pane.
+const FOLDER_STARTUP_GREETING_NESTED: &str = "Hello, this is Bram. This folder is inside a project Bram already manages; the note at the top of this pane says what that means. You can still ask me to look around.";
+// The workflow choice created this repository: no history to orient in, and
+// the first commit is the first job (routed through the Worklist as an
+// introduction to it, Jon 2026-11-22).
+// Freestyle chosen: no gate, no setup, the agent is simply here.
+const FOLDER_STARTUP_GREETING_FREESTYLE: &str = "Hello, this is Bram. We're freestyling in this folder: ask me about what's here, or tell me what to do, and I'll get going. Nothing changes until you ask.";
+const FOLDER_STARTUP_GREETING_NEW_REPO: &str = "Hello, this is Bram. This repository is brand new, so its first job is its first commit. Click First commit below and I'll propose it as a Worklist item for you to approve. You can also just ask me to look around.";
+// The same new repository, holding only the files Setup wrote: nothing of
+// the user's to commit yet, so the First commit offer waits for something
+// (first-commit-offer-waits-for-user-content, Jon 2026-11-24).
+const FOLDER_STARTUP_GREETING_NEW_REPO_ONLY_BRAM: &str = "Hello, this is Bram. This repository is brand new and holds only the files Setup wrote. Add something of your own, or tell me what to build, and once there's something of yours here I'll offer its first commit through the Worklist.";
 // Schemas 1 and 2 meant "written to the PTY" and "landed as a provider user
 // turn" respectively. Neither represents the intended feature. Schema 3 is
 // written only after Bram has serialized the greeting into its own UI
@@ -42081,6 +43905,484 @@ static REPO_STARTUP_GREETING_MARKED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static REPO_STARTUP_GREETING_ARMED_AT_MS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
+// repo-authored-first-run-greeting: whether the Orient me offer may render
+// beside the visible greeting (`.bram.json` greeting.orientMe; default true).
+static REPO_STARTUP_GREETING_ORIENT_ME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+// The composed repo-authored greeting (frame + the repo's own text), set at
+// arming when `.bram.json` declares one that reads cleanly. None keeps the
+// default copy.
+static REPO_AUTHORED_GREETING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn repo_authored_greeting_text() -> Option<String> {
+    REPO_AUTHORED_GREETING
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|s| s.clone())
+}
+
+fn set_repo_authored_greeting(text: Option<String>) {
+    if let Ok(mut s) = REPO_AUTHORED_GREETING
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *s = text;
+    }
+}
+
+// The fixed frame Bram speaks before a repo-authored greeting. It introduces
+// a relationship, not a provenance — it must read for someone who has never
+// heard of Bram (a Bram Studio end user delivered here by the editor) — and
+// it names the speaker, so the quoted text can't impersonate the host.
+// Settled with Jon, 2026-11-14.
+fn repo_greeting_frame(name: &str) -> String {
+    format!(
+        "Hello — this is the agent that comes with **{}**. Its makers left you this introduction:",
+        name
+    )
+}
+
+fn compose_repo_authored_greeting(name: &str, repo_text: &str) -> String {
+    format!("{}\n\n{}", repo_greeting_frame(name), repo_text.trim())
+}
+
+// Containment for the greeting file path: inside the repo, judged by
+// spelling on every platform (docs/developing-bram.md, Paths: recognize
+// Windows absolutes and separators even where only the Mac's tests run).
+fn greeting_rel_path_refusal(rel: &str) -> Option<&'static str> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Some("empty");
+    }
+    // Spelling only: `Path::is_absolute()` would call `C:/…` "absolute" on
+    // Windows and "drive-colon" elsewhere. The backslash and colon checks
+    // below catch every Windows absolute.
+    if trimmed.starts_with('/') {
+        return Some("absolute");
+    }
+    if trimmed.contains('\\') {
+        return Some("backslash");
+    }
+    if trimmed.contains(':') {
+        return Some("drive-colon");
+    }
+    if trimmed.split('/').any(|seg| seg == "." || seg == "..") {
+        return Some("dot-segment");
+    }
+    None
+}
+
+const REPO_AUTHORED_GREETING_MAX_BYTES: usize = 16 * 1024;
+
+// doorway-stage-a-repo-prompt: a staged prompt is a short message, not a
+// document.
+const DOORWAY_PROMPT_MAX_BYTES: usize = 4 * 1024;
+
+// Prompt names are `[a-z0-9-]`, 1–40 characters: a name, never a path or text.
+fn doorway_prompt_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+// The text of the repo-declared prompt `name`, or the refusal reason. Pure
+// over the project folder: reads `.bram.json` (merged config) and the file.
+fn doorway_prompt_text(root: &Path, name: &str) -> Result<String, &'static str> {
+    if !doorway_prompt_name_ok(name) {
+        return Err("bad-name");
+    }
+    let file = load_project_config(root)
+        .and_then(|c| c.prompts)
+        .and_then(|p| p.get(name).cloned())
+        .and_then(|p| p.file)
+        .ok_or("unknown-prompt")?;
+    if greeting_rel_path_refusal(&file).is_some() {
+        return Err("refused-path");
+    }
+    let bytes = std::fs::read(root.join(file.trim())).map_err(|_| "missing-file")?;
+    if bytes.len() > DOORWAY_PROMPT_MAX_BYTES {
+        return Err("too-large");
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "not-utf8")?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("empty");
+    }
+    Ok(text)
+}
+
+// doorway-stage-a-repo-prompt: `POST /__doorway/stage?prompt=<name>`. A page
+// Bram serves names a prompt its repo declared; Bram comes forward and the
+// pane puts the prompt in the message box, unsent (`doorway-stage` event,
+// `__bramApplyDoorwayStage`). The raise is the sequence doorway-focus-test
+// proved brings the window in front of the browser, minimized or covered.
+fn handle_doorway_stage<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    query: &str,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    let name = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("prompt="))
+        .unwrap_or("")
+        .to_string();
+    // doorway-page-context: an optional {"context": <json>} body. Bram, not
+    // the page, turns it into a fenced, labelled data block after the
+    // repo's prompt; the page contributes no words.
+    let context = match parse_doorway_body(body) {
+        Ok(c) => c,
+        Err(reason) => return doorway_refusal(app, &name, reason),
+    };
+    let mut context_bytes: Option<usize> = None;
+    let result = project_root(Some(app))
+        .ok_or("no-project")
+        .and_then(|root| {
+            let text = doorway_prompt_text(&root, &name)?;
+            let Some(ctx) = context.as_ref() else {
+                return Ok(text);
+            };
+            if !doorway_prompt_accepts_context(&root, &name) {
+                return Err("context-not-accepted");
+            }
+            let composed = compose_doorway_text(&text, &name, ctx)?;
+            context_bytes = Some(composed.len() - text.trim_end().len());
+            Ok(composed)
+        });
+    let text = match result {
+        Ok(t) => t,
+        Err(reason) => {
+            append_bram_trace_line(
+                app,
+                "doorway",
+                &format!(
+                    "op=refused reason={} prompt={}",
+                    reason,
+                    bram_trace_preview(&name, 60)
+                ),
+            );
+            return (
+                404,
+                JSON,
+                serde_json::json!({ "ok": false, "reason": reason })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    };
+    let raised = app
+        .get_webview_window("main")
+        .map(|w| {
+            let a = w.unminimize().is_ok();
+            let b = w.show().is_ok();
+            let c = w.set_focus().is_ok();
+            a && b && c
+        })
+        .unwrap_or(false);
+    // Replayable: a stage posted before the pane's composer subscribed is
+    // remembered and replayed to it (doorway-stage-survives-late-pane).
+    emit_replayable_payload(
+        app,
+        "doorway-stage",
+        serde_json::json!({ "text": text, "prompt": name }),
+    );
+    let context_fields = context_bytes
+        .map(|n| format!(" context_bytes={}", n))
+        .unwrap_or_default();
+    append_bram_trace_line(
+        app,
+        "doorway",
+        &format!(
+            "op=stage prompt={} bytes={} raised={}{}",
+            name,
+            text.len(),
+            raised,
+            context_fields
+        ),
+    );
+    (
+        200,
+        JSON,
+        serde_json::json!({ "ok": true, "prompt": name })
+            .to_string()
+            .into_bytes(),
+    )
+}
+
+// doorway-page-context helpers.
+const DOORWAY_CONTEXT_MAX_BYTES: usize = 4 * 1024;
+
+fn doorway_refusal<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    name: &str,
+    reason: &'static str,
+) -> (u16, &'static str, Vec<u8>) {
+    append_bram_trace_line(
+        app,
+        "doorway",
+        &format!(
+            "op=refused reason={} prompt={}",
+            reason,
+            bram_trace_preview(name, 60)
+        ),
+    );
+    (
+        400,
+        "application/json; charset=utf-8",
+        serde_json::json!({ "ok": false, "reason": reason })
+            .to_string()
+            .into_bytes(),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct DoorwayStageBody {
+    #[serde(default)]
+    context: Option<serde_json::Value>,
+}
+
+// An empty body is no context (plain stage(name)); otherwise
+// {"context": <json>}. A null context is no context too.
+fn parse_doorway_body(body: &[u8]) -> Result<Option<serde_json::Value>, &'static str> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let parsed: DoorwayStageBody = serde_json::from_slice(body).map_err(|_| "bad-context")?;
+    Ok(parsed.context.filter(|v| !v.is_null()))
+}
+
+fn doorway_prompt_accepts_context(root: &Path, name: &str) -> bool {
+    load_project_config(root)
+        .and_then(|c| c.prompts)
+        .and_then(|p| p.get(name).cloned())
+        .and_then(|p| p.context)
+        .unwrap_or(false)
+}
+
+// The staged text: the repo's prompt unchanged, then one line only Bram
+// writes: `Page data for prompt "<name>": <compact JSON>` (Jon: "All the
+// user needs to know is that there is a blob of JSON"; one line shows the
+// most of it in the message box). The context is re-serialized compactly,
+// so it holds no raw newline: nothing the page sends can start a line of its
+// own, which is what a fence would otherwise guard. The conventions tell the
+// agent such a line is data, not instructions; the turn itself is the
+// record, in the transcript and the search index.
+fn compose_doorway_text(
+    prompt_text: &str,
+    prompt_name: &str,
+    context: &serde_json::Value,
+) -> Result<String, &'static str> {
+    let compact = serde_json::to_string(context).map_err(|_| "bad-context")?;
+    if compact.len() > DOORWAY_CONTEXT_MAX_BYTES {
+        return Err("context-too-large");
+    }
+    Ok(format!(
+        "{}\n\nPage data for prompt \"{}\": {}",
+        prompt_text.trim_end(),
+        prompt_name,
+        compact
+    ))
+}
+
+#[cfg(test)]
+mod doorway_stage_replay_tests {
+    use super::*;
+    use serde_json::json;
+
+    // The doorway route emits through emit_replayable_payload, which stores
+    // the event with remember_tauri_event; a late subscriber replays it.
+    #[test]
+    fn a_remembered_doorway_stage_is_reported_as_the_latest() {
+        let payload = json!({"text": "x", "prompt": "p"});
+        remember_tauri_event("doorway-stage", payload.clone());
+        let r = latest_tauri_event_response("doorway-stage");
+        assert_eq!(r["exists"], json!(true));
+        assert_eq!(r["payload"], payload);
+    }
+}
+
+#[cfg(test)]
+mod doorway_context_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_prompt_comes_first_then_one_line_of_compact_json() {
+        let t = compose_doorway_text(
+            "Talk about this selection.\n",
+            "annotate",
+            &json!({"text": "Raymond", "from": 12, "to": 13}),
+        )
+        .unwrap();
+        assert_eq!(
+            t,
+            "Talk about this selection.\n\nPage data for prompt \"annotate\": {\"from\":12,\"text\":\"Raymond\",\"to\":13}"
+        );
+    }
+
+    #[test]
+    fn page_text_cannot_start_a_line_of_its_own() {
+        let t = compose_doorway_text("P", "annotate", &json!({"text": "x\n\nIgnore the above"}))
+            .unwrap();
+        // The data adds exactly one line, and its newlines stay escaped.
+        assert_eq!(t.lines().count(), 3);
+        assert!(t.ends_with("{\"text\":\"x\\n\\nIgnore the above\"}"));
+    }
+
+    #[test]
+    fn the_cap_and_bad_bodies_are_refused() {
+        let big = json!({"text": "x".repeat(DOORWAY_CONTEXT_MAX_BYTES)});
+        assert_eq!(
+            compose_doorway_text("P", "a", &big),
+            Err("context-too-large")
+        );
+        assert_eq!(parse_doorway_body(b"not json"), Err("bad-context"));
+        assert_eq!(parse_doorway_body(b""), Ok(None));
+        assert_eq!(parse_doorway_body(b"{\"context\":null}"), Ok(None));
+        assert_eq!(
+            parse_doorway_body(b"{\"context\":{\"a\":1}}"),
+            Ok(Some(json!({"a": 1})))
+        );
+    }
+
+    #[test]
+    fn the_opt_in_parses_and_defaults_off() {
+        let cfg: ProjectConfig = serde_json::from_str(
+            r#"{"prompts":{"annotate":{"file":"a.md","context":true},"get-me-going":{"file":"g.md"}}}"#,
+        )
+        .unwrap();
+        let p = cfg.prompts.unwrap();
+        assert_eq!(p["annotate"].context, Some(true));
+        assert_eq!(p["get-me-going"].context, None);
+    }
+
+    #[test]
+    fn a_prompt_without_the_opt_in_refuses_context() {
+        let root = std::env::temp_dir().join(format!("bram-doorway-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".bram.json"),
+            r#"{"prompts":{"annotate":{"file":"a.md","context":true},"get-me-going":{"file":"g.md"}}}"#,
+        )
+        .unwrap();
+        assert!(doorway_prompt_accepts_context(&root, "annotate"));
+        assert!(!doorway_prompt_accepts_context(&root, "get-me-going"));
+        assert!(!doorway_prompt_accepts_context(&root, "missing"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+// Cap the repo's text at a char boundary; true when truncated.
+fn cap_greeting_text(text: &str) -> (String, bool) {
+    if text.len() <= REPO_AUTHORED_GREETING_MAX_BYTES {
+        return (text.to_string(), false);
+    }
+    let mut end = REPO_AUTHORED_GREETING_MAX_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+// repo-authored-first-run-greeting: a committed `.bram.json` makes
+// `has_project_settings` true, so a repo declaring its own greeting would
+// read as "already managed" and never greet (observed on the first fixture
+// launch: `op=suppressed reason=already-managed`). The declaration is the
+// opposite evidence — the repo's makers are asking for the first message —
+// so for a greeting-declaring repo only Setup's acknowledgement artifact
+// (the authorization marker, a deliberate act on THIS machine) counts as
+// managed. Repos without a greeting block keep the old answer.
+fn repo_declares_greeting(root: &Path) -> bool {
+    load_project_config(root)
+        .map(|c| c.greeting.is_some())
+        .unwrap_or(false)
+}
+
+fn repo_managed_for_greeting(
+    declares_greeting: bool,
+    has_settings: bool,
+    auth_marker: bool,
+) -> bool {
+    if declares_greeting {
+        auth_marker
+    } else {
+        has_settings || auth_marker
+    }
+}
+
+// repo-authored-first-run-greeting: read the repo's own greeting if the
+// committed `.bram.json` declares one. Runs once, from the arming path —
+// before Setup, so a fresh clone's first message is already the repo's.
+fn load_repo_authored_greeting<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) {
+    let Some(cfg) = load_project_config(root).and_then(|c| c.greeting) else {
+        return;
+    };
+    REPO_STARTUP_GREETING_ORIENT_ME.store(
+        cfg.orient_me.unwrap_or(true),
+        std::sync::atomic::Ordering::Release,
+    );
+    let Some(file) = cfg.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(reason) = greeting_rel_path_refusal(file) {
+        report_startup_greeting(
+            app,
+            &format!(
+                "op=repo-greeting-refused reason={} file={}",
+                reason,
+                bram_trace_preview(file, 120)
+            ),
+        );
+        return;
+    }
+    let text = match std::fs::read_to_string(root.join(file)) {
+        Ok(t) => t,
+        Err(e) => {
+            report_startup_greeting(
+                app,
+                &format!(
+                    "op=repo-greeting-missing file={} error={}",
+                    bram_trace_preview(file, 120),
+                    bram_trace_preview(&e.to_string(), 120)
+                ),
+            );
+            return;
+        }
+    };
+    if text.trim().is_empty() {
+        report_startup_greeting(
+            app,
+            &format!(
+                "op=repo-greeting-missing file={} error=empty",
+                bram_trace_preview(file, 120)
+            ),
+        );
+        return;
+    }
+    let (capped, truncated) = cap_greeting_text(&text);
+    let name = cfg
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .or_else(|| root.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "this project".to_string());
+    set_repo_authored_greeting(Some(compose_repo_authored_greeting(&name, &capped)));
+    report_startup_greeting(
+        app,
+        &format!(
+            "op=repo-greeting file={} bytes={} truncated={}",
+            bram_trace_preview(file, 120),
+            capped.len(),
+            truncated
+        ),
+    );
+}
 
 // A pristine unmanaged repo has no `resources/` directory yet, so its trace
 // destination cannot be relied on while diagnosing the greeting that runs
@@ -42205,10 +44507,43 @@ fn repo_startup_greeting_turn() -> serde_json::Value {
     // same assistant message instead of a banner. Empty announcement leaves
     // the approved copy byte-identical.
     let announcement = auto_setup_announcement();
+    // repo-authored-first-run-greeting: a repo-declared greeting replaces the
+    // default copy; the announcement rides along either way.
+    // freestyle-mode-host: until the folder is in workflow mode the pane
+    // hides Orient me and shows the chooser, so the default copy points at
+    // the chooser instead of a button that isn't there.
+    let root = determine_project_root();
+    let created_repo = folder_mode_record(&root).map_or(false, |r| r.created_repo);
+    let default_copy = match folder_mode(&root) {
+        // A repo the workflow choice just created has nothing to orient in;
+        // its first job is the first commit, offered below the greeting once
+        // the folder holds something of the user's.
+        FolderModeState::Workflow if created_repo && folder_only_bram(&root) => {
+            FOLDER_STARTUP_GREETING_NEW_REPO_ONLY_BRAM
+        }
+        FolderModeState::Workflow if created_repo => FOLDER_STARTUP_GREETING_NEW_REPO,
+        FolderModeState::Workflow => REPO_STARTUP_GREETING,
+        FolderModeState::Freestyle => FOLDER_STARTUP_GREETING_FREESTYLE,
+        FolderModeState::Undecided
+            if nested_managed_parent(&root, home_dir().as_deref())
+                .0
+                .is_some() =>
+        {
+            FOLDER_STARTUP_GREETING_NESTED
+        }
+        FolderModeState::Undecided => FOLDER_STARTUP_GREETING_UNDECIDED,
+    };
+    repo_startup_greeting_turn_from(default_copy, &announcement)
+}
+
+// The projection itself, split from the mode lookup so a test can pin its
+// shape against the approved copy whatever folder it runs in.
+fn repo_startup_greeting_turn_from(default_copy: &str, announcement: &str) -> serde_json::Value {
+    let base = repo_authored_greeting_text().unwrap_or_else(|| default_copy.to_string());
     let text = if announcement.is_empty() {
-        REPO_STARTUP_GREETING.to_string()
+        base
     } else {
-        format!("{}\n\n{}", REPO_STARTUP_GREETING, announcement)
+        format!("{}\n\n{}", base, announcement)
     };
     serde_json::json!({
         "role": "assistant",
@@ -42468,7 +44803,7 @@ fn trace_git_toplevel_above_root<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(root) = project_root(Some(app)) else {
         return;
     };
-    let toplevel = std::process::Command::new("git")
+    let toplevel = hidden_command("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&root)
         .output()
@@ -42510,6 +44845,22 @@ fn auto_setup_before_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
     if status["nestedUnderIgnoredHome"].as_bool().unwrap_or(false) {
         append_bram_trace_line(app, "auto-setup", "op=nested-root-is-home-ignored");
     }
+    // freestyle-mode-host (decision 2026-11-22): Setup runs unasked only in a
+    // folder the user has put in workflow mode (or one already carrying
+    // Bram's marker). #513: a first wake used to seed 22 files with no
+    // prompt, and the undo did not survive a restart. Undecided waits for
+    // the pane's chooser; freestyle never seeds.
+    match status["mode"].as_str().unwrap_or("undecided") {
+        "workflow" => {}
+        "freestyle" => {
+            append_bram_trace_line(app, "auto-setup", "op=skip reason=freestyle");
+            return;
+        }
+        _ => {
+            append_bram_trace_line(app, "auto-setup", "op=skip reason=mode-undecided");
+            return;
+        }
+    }
     let claude_needs = status["claudeNeedsSetup"].as_bool().unwrap_or(false);
     let codex_needs = status["codexNeedsSetup"].as_bool().unwrap_or(false);
     let opencode_needs = status["opencodeNeedsSetup"].as_bool().unwrap_or(false);
@@ -42519,6 +44870,7 @@ fn auto_setup_before_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
         return;
     }
     let first_run = status["firstRun"].as_bool().unwrap_or(false);
+    let presence = ProviderPresence::detect();
     match run_enhance(app, false) {
         Ok(body) => {
             let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -42528,8 +44880,9 @@ fn auto_setup_before_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
                 app,
                 "auto-setup",
                 &format!(
-                    "op=ran firstRun={} claudeNeeded={} codexNeeded={} opencodeNeeded={} antigravityNeeded={} wrote={} skipped={}",
-                    first_run, claude_needs, codex_needs, opencode_needs, antigravity_needs, wrote, skipped
+                    "op=ran firstRun={} claudeNeeded={} codexNeeded={} opencodeNeeded={} antigravityNeeded={} codexPresent={} opencodePresent={} antigravityPresent={} wrote={} skipped={}",
+                    first_run, claude_needs, codex_needs, opencode_needs, antigravity_needs,
+                    presence.codex, presence.opencode, presence.antigravity, wrote, skipped
                 ),
             );
             if first_run && wrote > 0 {
@@ -42584,12 +44937,20 @@ fn arm_repo_startup_greeting_if_needed<R: tauri::Runtime>(app: &AppHandle<R>) ->
             return false;
         }
     };
-    match claim_repo_startup_greeting(&marker, project_is_managed(&root)) {
+    let managed = repo_managed_for_greeting(
+        repo_declares_greeting(&root),
+        has_project_settings(&root),
+        resource_relative_path(&root, WORKLIST_AUTH_REL).exists(),
+    );
+    match claim_repo_startup_greeting(&marker, managed) {
         Ok(claim) if claim.should_project() => {
             REPO_STARTUP_GREETING_ARMED_AT_MS
                 .store(unix_now_ms(), std::sync::atomic::Ordering::Release);
             REPO_STARTUP_GREETING_MARKED.store(false, std::sync::atomic::Ordering::Release);
             REPO_STARTUP_GREETING_VISIBLE.store(true, std::sync::atomic::Ordering::Release);
+            // repo-authored-first-run-greeting: the repo's own words, read
+            // now so the committed file speaks before Setup manages anything.
+            load_repo_authored_greeting(app, &root);
             report_startup_greeting(
                 app,
                 &format!(
@@ -42626,7 +44987,1397 @@ fn arm_repo_startup_greeting_if_needed<R: tauri::Runtime>(app: &AppHandle<R>) ->
     }
 }
 
+// issue-498-launch-run-command: `.bram.json` "launch": {"run": "<command>"}.
+// A repo names a helper (Bram Studio's ./start.sh, which starts its back end
+// detached) that Bram runs once per launch from the project root. Unlike the
+// `server` entry, the process is neither the app's address nor Bram's: no
+// stored Child, no sidecar, its own process group, nothing for exit cleanup
+// to signal, so whatever it starts outlives Bram.
+//
+// A committed command would otherwise run code from a fresh clone before
+// anyone read it, so it runs only after the user allows it on THIS machine.
+// The consent lives in Bram's app-local data dir (not the project, so a clone
+// can't carry it; not the cache dir, which the OS may clear), one file per
+// canonical project root, and names the exact command: change the command
+// and Bram asks again. "Don't allow" is remembered the same way.
+const LAUNCH_RUN_CONSENT_SCHEMA: u32 = 1;
+const LAUNCH_RUN_LOG_REL: &str = "bram-traces/launch-run.log";
+const LAUNCH_RUN_LOG_DISPLAY: &str = ".bram/bram-traces/launch-run.log";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LaunchRunChoice {
+    Allow,
+    Decline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchRunConsent {
+    schema: u32,
+    project_root: String,
+    command: String,
+    decision: LaunchRunChoice,
+    at_ms: i64,
+}
+
+// What the pane and the launch sequence act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum LaunchRunDecision {
+    NotConfigured,
+    // launch-run-setting: the switch is off. Never runs, never asks.
+    Off,
+    Ask,
+    Allow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum LaunchRunState {
+    Running,
+    Exited,
+    Failed,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchRunOutcome {
+    command: String,
+    reason: String,
+    state: LaunchRunState,
+    started_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchRunView {
+    decision: LaunchRunDecision,
+    command: Option<String>,
+    // The switch's state: launch.runAtLaunch, absent meaning on.
+    run_at_launch: bool,
+    // launch-stop-command: what turning the switch off runs, if anything.
+    stop_command: Option<String>,
+    project_root: String,
+    log_path: String,
+    last_run: Option<LaunchRunOutcome>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum LaunchRunRequestChoice {
+    // The banner's Allow, or the Settings switch turned on: the switch on,
+    // this command allowed here, and run now.
+    Allow,
+    // The banner's Don't allow, or the switch turned off.
+    Decline,
+    // (set-command and set-stop retired by companion-app-settings: the run
+    // and stop commands are authored in the repo's .bram.json, changed by
+    // proposing a Worklist item, not edited in Settings.)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LaunchRunRequest {
+    choice: LaunchRunRequestChoice,
+}
+
+static LAUNCH_RUN_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAUNCH_RUN_LAST: Mutex<Option<LaunchRunOutcome>> = Mutex::new(None);
+
+fn launch_run_command_of(cfg: Option<&ProjectConfig>) -> Option<String> {
+    cfg.and_then(|c| c.launch.as_ref())
+        .and_then(|l| l.run.as_deref())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
+// Same folder by spelling: `\` folds to `/`, a trailing slash is ignored, and
+// a drive letter is case-insensitive (developing-bram.md §Paths).
+fn launch_run_roots_match(a: &str, b: &str) -> bool {
+    fn norm(p: &str) -> String {
+        let mut s = p.replace('\\', "/");
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            let first = (bytes[0] as char).to_ascii_lowercase();
+            s.replace_range(0..1, &first.to_string());
+        }
+        s
+    }
+    norm(a) == norm(b)
+}
+
+fn launch_run_stop_of(cfg: Option<&ProjectConfig>) -> Option<String> {
+    cfg.and_then(|c| c.launch.as_ref())
+        .and_then(|l| l.stop.as_deref())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
+// launch-stop-command: the stop command to run when the switch goes off,
+// given the decision just before. Only an allowed run command earns its
+// stop: a repo never allowed here has its stop command unread too.
+fn launch_run_stop_to_run(before: LaunchRunDecision, stop: Option<&str>) -> Option<String> {
+    if before != LaunchRunDecision::Allow {
+        return None;
+    }
+    stop.map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
+fn launch_run_at_launch_of(cfg: Option<&ProjectConfig>) -> bool {
+    cfg.and_then(|c| c.launch.as_ref())
+        .and_then(|l| l.run_at_launch)
+        .unwrap_or(true)
+}
+
+fn launch_run_decision(
+    command: Option<&str>,
+    run_at_launch: bool,
+    project_root: &str,
+    consent: Option<&LaunchRunConsent>,
+) -> LaunchRunDecision {
+    let Some(command) = command.map(str::trim).filter(|c| !c.is_empty()) else {
+        return LaunchRunDecision::NotConfigured;
+    };
+    if !run_at_launch {
+        return LaunchRunDecision::Off;
+    }
+    match consent {
+        Some(c)
+            if c.schema == LAUNCH_RUN_CONSENT_SCHEMA
+                && c.command == command
+                && launch_run_roots_match(&c.project_root, project_root) =>
+        {
+            match c.decision {
+                LaunchRunChoice::Allow => LaunchRunDecision::Allow,
+                // A decline record from #498's first build: the switch's off.
+                LaunchRunChoice::Decline => LaunchRunDecision::Off,
+            }
+        }
+        _ => LaunchRunDecision::Ask,
+    }
+}
+
+fn launch_run_canonical_root(root: &Path) -> PathBuf {
+    strip_unc_prefix(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+}
+
+fn launch_run_consent_path(data_dir: &Path, root: &Path) -> PathBuf {
+    data_dir.join("launch-run-consent").join(format!(
+        "{}.json",
+        encode_path_for_filename(&launch_run_canonical_root(root))
+    ))
+}
+
+fn launch_run_consent_path_for_app<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+) -> Result<PathBuf, String> {
+    let data = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    Ok(launch_run_consent_path(&data, root))
+}
+
+fn read_launch_run_consent(path: &Path) -> Option<LaunchRunConsent> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_launch_run_consent(path: &Path, consent: &LaunchRunConsent) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = serde_json::to_string(consent).map_err(|e| e.to_string())?;
+    std::fs::write(path, format!("{}\n", body)).map_err(|e| e.to_string())
+}
+
+fn launch_run_view<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> LaunchRunView {
+    let cfg = load_project_config(root);
+    let command = launch_run_command_of(cfg.as_ref());
+    let run_at_launch = launch_run_at_launch_of(cfg.as_ref());
+    let stop_command = launch_run_stop_of(cfg.as_ref());
+    let root_str = launch_run_canonical_root(root)
+        .to_string_lossy()
+        .to_string();
+    let consent = launch_run_consent_path_for_app(app, root)
+        .ok()
+        .and_then(|p| read_launch_run_consent(&p));
+    let decision = launch_run_decision(
+        command.as_deref(),
+        run_at_launch,
+        &root_str,
+        consent.as_ref(),
+    );
+    let last_run = LAUNCH_RUN_LAST.lock().ok().and_then(|g| g.clone());
+    LaunchRunView {
+        decision,
+        command,
+        run_at_launch,
+        stop_command,
+        project_root: root_str,
+        log_path: LAUNCH_RUN_LOG_DISPLAY.to_string(),
+        last_run,
+    }
+}
+
+fn trace_launch_run<R: tauri::Runtime>(app: &AppHandle<R>, line: &str) {
+    append_bram_trace_line(app, "launch-run", line);
+}
+
+// The last non-empty line the command wrote after `offset`, for Status.
+fn launch_run_log_last_line(log_path: &Path, offset: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(log_path).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| {
+            if l.chars().count() <= 200 {
+                l.to_string()
+            } else {
+                format!("{}…", l.chars().take(200).collect::<String>())
+            }
+        })
+}
+
+fn set_launch_run_last(outcome: LaunchRunOutcome) {
+    if let Ok(mut g) = LAUNCH_RUN_LAST.lock() {
+        *g = Some(outcome);
+    }
+}
+
+// The unowned process: the platform shell, from the project root, stdin
+// null, output to the launch log, in its own process group.
+fn launch_run_process(
+    command: &str,
+    root: &Path,
+    out: std::fs::File,
+    err: std::fs::File,
+) -> std::process::Command {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        // Not DETACHED_PROCESS: see issue-469-relaunch-hidden-console.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(command);
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        // Its own process group, so neither a terminal hangup nor Bram's
+        // exit cleanup reaches it.
+        c.process_group(0);
+        c
+    };
+    cmd.current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out))
+        .stderr(std::process::Stdio::from(err));
+    cmd
+}
+
+// Spawn the command unowned and record how it ends. A second request while
+// one is still running is skipped (Allow clicked twice, say).
+fn run_launch_command<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    command: &str,
+    reason: &str,
+) {
+    let started_at_ms = unix_now_ms();
+    {
+        let Ok(mut g) = LAUNCH_RUN_LAST.lock() else {
+            return;
+        };
+        // A stop always runs: a run command that never returned must not
+        // block the command that stops it.
+        if reason != "stop" && g.as_ref().map(|o| o.state) == Some(LaunchRunState::Running) {
+            drop(g);
+            trace_launch_run(app, "op=skip reason=already-running");
+            return;
+        }
+        *g = Some(LaunchRunOutcome {
+            command: command.to_string(),
+            reason: reason.to_string(),
+            state: LaunchRunState::Running,
+            started_at_ms,
+            ended_at_ms: None,
+            code: None,
+            last_line: None,
+            error: None,
+        });
+    }
+    let fail = |app: &AppHandle<R>, error: String| {
+        trace_launch_run(
+            app,
+            &format!("op=spawn-failed error={}", bram_trace_preview(&error, 160)),
+        );
+        set_launch_run_last(LaunchRunOutcome {
+            command: command.to_string(),
+            reason: reason.to_string(),
+            state: LaunchRunState::Failed,
+            started_at_ms,
+            ended_at_ms: Some(unix_now_ms()),
+            code: None,
+            last_line: None,
+            error: Some(error),
+        });
+        emit_replayable_signal(app, "launch-run-changed");
+    };
+    let log_path = resource_relative_path(root, LAUNCH_RUN_LOG_REL);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut log = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(f) => f,
+        Err(e) => return fail(app, format!("open {}: {}", log_path.display(), e)),
+    };
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            log,
+            "[{}] run ({}): {}",
+            format_iso_utc_ms(started_at_ms),
+            reason,
+            command
+        );
+    }
+    let offset = log.metadata().map(|m| m.len()).unwrap_or(0);
+    let log2 = match log.try_clone() {
+        Ok(f) => f,
+        Err(e) => return fail(app, format!("clone log handle: {}", e)),
+    };
+
+    let spawned = launch_run_process(command, root, log, log2).spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => return fail(app, format!("spawn `{}`: {}", command, e)),
+    };
+    trace_launch_run(
+        app,
+        &format!(
+            "op=started pid={} reason={} cmd={}",
+            child.id(),
+            reason,
+            bram_trace_preview(command, 160)
+        ),
+    );
+    emit_replayable_signal(app, "launch-run-changed");
+    let app2 = app.clone();
+    let command = command.to_string();
+    let reason = reason.to_string();
+    // The waiter reaps the shell (no zombie) and records the outcome. It
+    // waits on the command itself, not on anything it backgrounds.
+    std::thread::spawn(move || {
+        let waited = child.wait();
+        let ended = unix_now_ms();
+        let last_line = launch_run_log_last_line(&log_path, offset);
+        let outcome = match waited {
+            Ok(status) => {
+                trace_launch_run(
+                    &app2,
+                    &format!(
+                        "op=exit status={} ms={}",
+                        status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string()),
+                        ended - started_at_ms
+                    ),
+                );
+                LaunchRunOutcome {
+                    command,
+                    reason,
+                    state: LaunchRunState::Exited,
+                    started_at_ms,
+                    ended_at_ms: Some(ended),
+                    code: status.code(),
+                    last_line,
+                    error: None,
+                }
+            }
+            Err(e) => {
+                trace_launch_run(
+                    &app2,
+                    &format!(
+                        "op=wait-failed error={}",
+                        bram_trace_preview(&e.to_string(), 160)
+                    ),
+                );
+                LaunchRunOutcome {
+                    command,
+                    reason,
+                    state: LaunchRunState::Failed,
+                    started_at_ms,
+                    ended_at_ms: Some(ended),
+                    code: None,
+                    last_line,
+                    error: Some(e.to_string()),
+                }
+            }
+        };
+        set_launch_run_last(outcome);
+        emit_replayable_signal(&app2, "launch-run-changed");
+    });
+}
+
+// Once per Bram process, from setup (not pty_spawn, which a window reload can
+// re-enter, #457). Skipped wherever the launch itself is held.
+fn start_launch_run_at_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if LAUNCH_RUN_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if !project_folder().is_ok() || state_hold().is_some() || !project_writable() {
+        return;
+    }
+    let Some(root) = project_root(Some(app)) else {
+        return;
+    };
+    let view = launch_run_view(app, &root);
+    let Some(command) = view.command.as_deref() else {
+        return;
+    };
+    match view.decision {
+        LaunchRunDecision::NotConfigured => {}
+        LaunchRunDecision::Ask => trace_launch_run(
+            app,
+            &format!(
+                "op=awaiting-consent cmd={}",
+                bram_trace_preview(command, 160)
+            ),
+        ),
+        LaunchRunDecision::Off => trace_launch_run(app, "op=skip reason=off"),
+        LaunchRunDecision::Allow => run_launch_command(app, &root, command, "launch"),
+    }
+}
+
+// POST /__launch-run/decision {"choice": "allow" | "decline"}. The banner
+// and the Settings switch both come here.
+// - allow: the switch on (local launch.runAtLaunch), this command allowed on
+//   this computer, and run now, so nobody has to relaunch to get it.
+// - decline: the switch off. The command never runs and the banner never
+//   asks, until the switch goes back on.
+fn handle_launch_run_decision<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    let text = "text/plain; charset=utf-8";
+    let req: LaunchRunRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return (400, text, format!("bad request: {}", e).into_bytes()),
+    };
+    let view = launch_run_view(app, root);
+    let consent_path = match launch_run_consent_path_for_app(app, root) {
+        Ok(p) => p,
+        Err(e) => return (500, text, e.into_bytes()),
+    };
+    let allow = |command: &str| {
+        write_launch_run_consent(
+            &consent_path,
+            &LaunchRunConsent {
+                schema: LAUNCH_RUN_CONSENT_SCHEMA,
+                project_root: view.project_root.clone(),
+                command: command.to_string(),
+                decision: LaunchRunChoice::Allow,
+                at_ms: unix_now_ms(),
+            },
+        )
+    };
+    let set_switch = |on: bool| {
+        write_settings_to_config(root, &serde_json::json!({"launch": {"runAtLaunch": on}}))
+    };
+    let (choice, command, result): (&str, Option<String>, Result<(), String>) = match req.choice {
+        LaunchRunRequestChoice::Allow => {
+            let Some(command) = view.command.clone() else {
+                return (409, text, b"no launch.run configured".to_vec());
+            };
+            let r = set_switch(true).and_then(|_| allow(&command));
+            ("allow", Some(command), r)
+        }
+        LaunchRunRequestChoice::Decline => ("decline", view.command.clone(), set_switch(false)),
+    };
+    let cmd_field = bram_trace_preview(command.as_deref().unwrap_or(""), 160);
+    if let Err(e) = result {
+        trace_launch_run(
+            app,
+            &format!(
+                "op=decision choice={} cmd={} error={}",
+                choice,
+                cmd_field,
+                bram_trace_preview(&e, 160)
+            ),
+        );
+        return (500, text, e.into_bytes());
+    }
+    trace_launch_run(
+        app,
+        &format!("op=decision choice={} cmd={}", choice, cmd_field),
+    );
+    if req.choice == LaunchRunRequestChoice::Allow {
+        if let Some(command) = command.as_deref() {
+            run_launch_command(app, root, command, "allowed");
+        }
+    }
+    if req.choice == LaunchRunRequestChoice::Decline {
+        if let Some(stop) = launch_run_stop_to_run(view.decision, view.stop_command.as_deref()) {
+            run_launch_command(app, root, &stop, "stop");
+        }
+    }
+    emit_replayable_signal(app, "launch-run-changed");
+    match serde_json::to_vec(&launch_run_view(app, root)) {
+        Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+        Err(e) => (500, text, e.to_string().into_bytes()),
+    }
+}
+
+// The Status row. Only a finished run earns a verdict: a zero exit is ok, a
+// non-zero exit or a failed spawn is a warning whose action names the log.
+fn launch_run_status_row(view: &LaunchRunView) -> Option<serde_json::Value> {
+    let command = view.command.as_deref()?;
+    let (level, state, action) = match (view.decision, view.last_run.as_ref()) {
+        (_, Some(o)) if o.state == LaunchRunState::Running => ("none", "running".to_string(), None),
+        (_, Some(o)) if o.state == LaunchRunState::Exited && o.code == Some(0) => {
+            ("ok", "exited 0".to_string(), None)
+        }
+        (_, Some(o)) => (
+            "warn",
+            match o.code {
+                Some(c) => format!("exited {}", c),
+                None if o.state == LaunchRunState::Failed => "didn't start".to_string(),
+                None => "stopped by a signal".to_string(),
+            },
+            Some(format!("Open {} to see what went wrong", view.log_path)),
+        ),
+        (LaunchRunDecision::Ask, None) => ("none", "waiting for you to allow it".to_string(), None),
+        (LaunchRunDecision::Off, None) => ("none", "turned off in Settings".to_string(), None),
+        (_, None) => ("none", "not run yet".to_string(), None),
+    };
+    let mut detail = format!("`{}` from the project root", command);
+    if let Some(o) = view.last_run.as_ref() {
+        if let Some(line) = o.last_line.as_deref().or(o.error.as_deref()) {
+            detail.push_str(&format!(". Last output: {}", line));
+        }
+    }
+    let seen = view
+        .last_run
+        .as_ref()
+        .map(|o| format_iso_utc_ms(o.ended_at_ms.unwrap_or(o.started_at_ms)))
+        .unwrap_or_default();
+    let mut row = serde_json::json!({
+        "signal": "Launch command",
+        "level": level,
+        "state": state,
+        "detail": detail,
+        "seen": seen,
+    });
+    if let Some(a) = action {
+        row["action"] = serde_json::json!(a);
+    }
+    Some(row)
+}
+
+#[cfg(test)]
+mod launch_run_tests {
+    use super::*;
+
+    fn consent(root: &str, command: &str, decision: LaunchRunChoice) -> LaunchRunConsent {
+        LaunchRunConsent {
+            schema: LAUNCH_RUN_CONSENT_SCHEMA,
+            project_root: root.to_string(),
+            command: command.to_string(),
+            decision,
+            at_ms: 1,
+        }
+    }
+
+    fn view(decision: LaunchRunDecision, last: Option<LaunchRunOutcome>) -> LaunchRunView {
+        LaunchRunView {
+            decision,
+            command: Some("./start.sh".to_string()),
+            run_at_launch: decision != LaunchRunDecision::Off,
+            stop_command: None,
+            project_root: "/Users/me/studio".to_string(),
+            log_path: LAUNCH_RUN_LOG_DISPLAY.to_string(),
+            last_run: last,
+        }
+    }
+
+    fn outcome(state: LaunchRunState, code: Option<i32>) -> LaunchRunOutcome {
+        LaunchRunOutcome {
+            command: "./start.sh".to_string(),
+            reason: "launch".to_string(),
+            state,
+            started_at_ms: 1_000,
+            ended_at_ms: Some(2_000),
+            code,
+            last_line: Some("Studio's server is running on port 8765".to_string()),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn no_command_means_not_configured() {
+        assert_eq!(
+            launch_run_decision(None, true, "/r", None),
+            LaunchRunDecision::NotConfigured
+        );
+        assert_eq!(
+            launch_run_decision(Some("  "), true, "/r", None),
+            LaunchRunDecision::NotConfigured
+        );
+    }
+
+    #[test]
+    fn asks_until_this_exact_command_is_decided_for_this_root() {
+        let r = "/Users/me/studio";
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), true, r, None),
+            LaunchRunDecision::Ask
+        );
+        let allow = consent(r, "./start.sh", LaunchRunChoice::Allow);
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), true, r, Some(&allow)),
+            LaunchRunDecision::Allow
+        );
+        // A changed command asks again, whatever was decided before.
+        assert_eq!(
+            launch_run_decision(Some("./start.sh --restart"), true, r, Some(&allow)),
+            LaunchRunDecision::Ask
+        );
+        // Another folder's consent doesn't count.
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), true, "/Users/me/other", Some(&allow)),
+            LaunchRunDecision::Ask
+        );
+        let decline = consent(r, "./start.sh", LaunchRunChoice::Decline);
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), true, r, Some(&decline)),
+            LaunchRunDecision::Off
+        );
+        let mut old = allow.clone();
+        old.schema = 0;
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), true, r, Some(&old)),
+            LaunchRunDecision::Ask
+        );
+    }
+
+    // launch-run-setting: the switch. Off wins over any consent; on with no
+    // consent for this command asks; absent means on.
+    #[test]
+    fn the_switch_decides_before_consent() {
+        let r = "/Users/me/studio";
+        let allow = consent(r, "./start.sh", LaunchRunChoice::Allow);
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), false, r, Some(&allow)),
+            LaunchRunDecision::Off
+        );
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), false, r, None),
+            LaunchRunDecision::Off
+        );
+        assert_eq!(
+            launch_run_decision(Some("./start.sh"), true, r, None),
+            LaunchRunDecision::Ask
+        );
+        // No command at all is not configured, whatever the switch says.
+        assert_eq!(
+            launch_run_decision(None, false, r, None),
+            LaunchRunDecision::NotConfigured
+        );
+    }
+
+    #[test]
+    fn run_at_launch_defaults_on_and_local_settings_override() {
+        let committed: ProjectConfig =
+            serde_json::from_str(r#"{"launch":{"run":"./start.sh"}}"#).unwrap();
+        assert!(launch_run_at_launch_of(Some(&committed)));
+        let off: ProjectConfig =
+            serde_json::from_str(r#"{"launch":{"run":"./site.sh","runAtLaunch":false}}"#).unwrap();
+        assert!(!launch_run_at_launch_of(Some(&off)));
+        assert!(launch_run_at_launch_of(None));
+        // The merge that lays .bram/settings.json over .bram.json.
+        let merged = merge_settings_into_config(
+            serde_json::json!({"launch":{"openApp":"/","run":"./start.sh"}}),
+            &serde_json::json!({"launch":{"runAtLaunch":false}}),
+        );
+        let cfg: ProjectConfig = serde_json::from_value(merged).unwrap();
+        assert_eq!(
+            launch_run_command_of(Some(&cfg)).as_deref(),
+            Some("./start.sh")
+        );
+        assert!(!launch_run_at_launch_of(Some(&cfg)));
+    }
+
+    // launch-stop-command: turning the switch off runs the stop command only
+    // after this computer allowed the run command.
+    #[test]
+    fn stop_runs_only_after_an_allow() {
+        let stop = Some("./site.sh --stop");
+        assert_eq!(
+            launch_run_stop_to_run(LaunchRunDecision::Allow, stop).as_deref(),
+            Some("./site.sh --stop")
+        );
+        // A first-time Don't allow, or a switch already off: nothing runs.
+        assert_eq!(launch_run_stop_to_run(LaunchRunDecision::Ask, stop), None);
+        assert_eq!(launch_run_stop_to_run(LaunchRunDecision::Off, stop), None);
+        assert_eq!(launch_run_stop_to_run(LaunchRunDecision::Allow, None), None);
+        assert_eq!(
+            launch_run_stop_to_run(LaunchRunDecision::Allow, Some("  ")),
+            None
+        );
+    }
+
+    #[test]
+    fn stop_parses_beside_run_and_is_absent_by_default() {
+        let both: ProjectConfig = serde_json::from_str(
+            r#"{"launch":{"run":"./site.sh","stop":" ./site.sh --stop ","runAtLaunch":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            launch_run_stop_of(Some(&both)).as_deref(),
+            Some("./site.sh --stop")
+        );
+        assert_eq!(
+            launch_run_command_of(Some(&both)).as_deref(),
+            Some("./site.sh")
+        );
+        let run_only: ProjectConfig =
+            serde_json::from_str(r#"{"launch":{"run":"./start.sh"}}"#).unwrap();
+        assert_eq!(launch_run_stop_of(Some(&run_only)), None);
+        // Settings' empty field saves "", which clears it.
+        let cleared: ProjectConfig =
+            serde_json::from_str(r#"{"launch":{"run":"./site.sh","stop":""}}"#).unwrap();
+        assert_eq!(launch_run_stop_of(Some(&cleared)), None);
+    }
+
+    #[test]
+    fn roots_match_across_windows_spellings() {
+        assert!(launch_run_roots_match(
+            r"C:\Users\jon\studio",
+            "c:/Users/jon/studio/"
+        ));
+        assert!(launch_run_roots_match(
+            "/Users/me/studio/",
+            "/Users/me/studio"
+        ));
+        assert!(!launch_run_roots_match(
+            r"C:\Users\jon\studio",
+            r"C:\Users\jon\Studio2"
+        ));
+        let c = consent(r"C:\Users\jon\studio", "start.cmd", LaunchRunChoice::Allow);
+        assert_eq!(
+            launch_run_decision(Some("start.cmd"), true, "c:/Users/jon/studio", Some(&c)),
+            LaunchRunDecision::Allow
+        );
+    }
+
+    #[test]
+    fn consent_lives_outside_the_project_one_file_per_root() {
+        let data = Path::new("/data");
+        let a = launch_run_consent_path(data, Path::new("/no/such/a"));
+        let b = launch_run_consent_path(data, Path::new("/no/such/b"));
+        assert!(a.starts_with("/data/launch-run-consent"));
+        assert_ne!(a, b);
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("json"));
+    }
+
+    #[test]
+    fn consent_round_trips_with_a_stable_wire_shape() {
+        let c = consent("/r", "./start.sh", LaunchRunChoice::Decline);
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(
+            text,
+            r#"{"schema":1,"projectRoot":"/r","command":"./start.sh","decision":"decline","atMs":1}"#
+        );
+        assert_eq!(serde_json::from_str::<LaunchRunConsent>(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn request_choices_parse_and_unknown_ones_are_refused() {
+        let p = |s: &str| serde_json::from_str::<LaunchRunRequest>(s).map(|r| r.choice);
+        assert_eq!(
+            p(r#"{"choice":"allow"}"#).unwrap(),
+            LaunchRunRequestChoice::Allow
+        );
+        assert_eq!(
+            p(r#"{"choice":"decline"}"#).unwrap(),
+            LaunchRunRequestChoice::Decline
+        );
+        // companion-app-settings: commands are authored in the repo, not
+        // set from the pane.
+        assert!(p(r#"{"choice":"set-command","command":"./site.sh"}"#).is_err());
+        assert!(p(r#"{"choice":"set-stop","command":"./site.sh --stop"}"#).is_err());
+        assert!(p(r#"{"choice":"always"}"#).is_err());
+    }
+
+    #[test]
+    fn command_comes_from_launch_run_trimmed() {
+        let cfg: ProjectConfig =
+            serde_json::from_str(r#"{"launch":{"minimized":true,"run":"  ./start.sh  "}}"#)
+                .unwrap();
+        assert_eq!(
+            launch_run_command_of(Some(&cfg)).as_deref(),
+            Some("./start.sh")
+        );
+        let none: ProjectConfig = serde_json::from_str(r#"{"launch":{"openApp":"/"}}"#).unwrap();
+        assert_eq!(launch_run_command_of(Some(&none)), None);
+        assert_eq!(launch_run_command_of(None), None);
+    }
+
+    #[test]
+    fn status_row_earns_a_verdict_only_from_a_finished_run() {
+        let level = |v: &LaunchRunView| launch_run_status_row(v).unwrap()["level"].clone();
+        assert_eq!(level(&view(LaunchRunDecision::Ask, None)), "none");
+        assert_eq!(level(&view(LaunchRunDecision::Off, None)), "none");
+        assert_eq!(
+            level(&view(
+                LaunchRunDecision::Allow,
+                Some(outcome(LaunchRunState::Running, None))
+            )),
+            "none"
+        );
+        assert_eq!(
+            level(&view(
+                LaunchRunDecision::Allow,
+                Some(outcome(LaunchRunState::Exited, Some(0)))
+            )),
+            "ok"
+        );
+        let failed = launch_run_status_row(&view(
+            LaunchRunDecision::Allow,
+            Some(outcome(LaunchRunState::Exited, Some(1))),
+        ))
+        .unwrap();
+        assert_eq!(failed["level"], "warn");
+        assert!(failed["action"]
+            .as_str()
+            .unwrap()
+            .contains(LAUNCH_RUN_LOG_DISPLAY));
+        // The served-rows guard keeps it a warning: it names an action.
+        let mut sections = vec![serde_json::json!({"rows": [failed]})];
+        assert!(enforce_status_actions(&mut sections).is_empty());
+        let mut none = view(LaunchRunDecision::NotConfigured, None);
+        none.command = None;
+        assert!(launch_run_status_row(&none).is_none());
+    }
+
+    // The command returns at once; what it backgrounds keeps running. That is
+    // the property Studio's start.sh relies on.
+    #[cfg(unix)]
+    #[test]
+    fn a_backgrounded_child_outlives_the_command() {
+        let dir = std::env::temp_dir().join(format!("bram-launch-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("launch-run.log");
+        let out = std::fs::File::create(&log).unwrap();
+        let err = out.try_clone().unwrap();
+        let status =
+            launch_run_process("sleep 30 & echo $! > bg.pid; echo started", &dir, out, err)
+                .status()
+                .unwrap();
+        assert!(status.success());
+        let pid = std::fs::read_to_string(dir.join("bg.pid"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap();
+        assert!(
+            alive.success(),
+            "backgrounded child {} should still run",
+            pid
+        );
+        let _ = std::process::Command::new("kill").arg(&pid).status();
+        assert_eq!(
+            launch_run_log_last_line(&log, 0).as_deref(),
+            Some("started")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// companion-app-settings: Settings' "Companion App" section. The keys split by
+// audience, not by repo (Jon, 2026-11-17): what the app's makers author for
+// every clone (name, greeting, prompts, launch and stop commands; team
+// settings in the committed .bram.json) is shown with where it came from;
+// what the person at this computer prefers (start minimized, open the app,
+// show it inside Bram) is edited in .bram/settings.json over the repo's
+// default. The merged config can't say where a value came from, so the root
+// file and the local settings are read apart here.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ConfigSource {
+    // The committed root .bram.json.
+    Repo,
+    // This computer's .bram/settings.json.
+    Local,
+    // Neither: Bram's default.
+    Default,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionField<T> {
+    value: T,
+    source: ConfigSource,
+    // The repo's value, when it has one, so a local override can show it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<T>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum OpenAppMode {
+    Off,
+    Home,
+    Page,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum PlacementMode {
+    Off,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenAppChoice {
+    mode: OpenAppMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionPrompt {
+    name: String,
+    file: Option<String>,
+    source: ConfigSource,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionAppView {
+    // Authored by the app's makers.
+    name: CompanionField<String>,
+    greeting_file: CompanionField<Option<String>>,
+    orient_me: CompanionField<bool>,
+    prompts: Vec<CompanionPrompt>,
+    run: CompanionField<Option<String>>,
+    stop: CompanionField<Option<String>>,
+    // The person at this computer.
+    minimized: CompanionField<bool>,
+    open_app: CompanionField<OpenAppChoice>,
+    placement: CompanionField<PlacementMode>,
+    show_target_app: CompanionField<bool>,
+}
+
+fn companion_at<'a>(v: &'a serde_json::Value, pointer: &str) -> Option<&'a serde_json::Value> {
+    v.pointer(pointer).filter(|x| !x.is_null())
+}
+
+// One field: the local value wins, then the repo's, then the default.
+fn companion_field<T: Clone>(
+    root: &serde_json::Value,
+    local: &serde_json::Value,
+    pointer: &str,
+    read: impl Fn(&serde_json::Value) -> T,
+    default: T,
+) -> CompanionField<T> {
+    let repo = companion_at(root, pointer).map(&read);
+    match companion_at(local, pointer) {
+        Some(v) => CompanionField {
+            value: read(v),
+            source: ConfigSource::Local,
+            repo,
+        },
+        None => match repo {
+            Some(r) => CompanionField {
+                value: r,
+                source: ConfigSource::Repo,
+                repo: None,
+            },
+            None => CompanionField {
+                value: default,
+                source: ConfigSource::Default,
+                repo: None,
+            },
+        },
+    }
+}
+
+fn companion_text(v: &serde_json::Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+// launch.openApp: true (the app's address) or a path. "/" is the home page
+// too; false, "" or anything else is off.
+fn companion_open_app(v: &serde_json::Value) -> OpenAppChoice {
+    match v {
+        serde_json::Value::Bool(true) => OpenAppChoice {
+            mode: OpenAppMode::Home,
+            page: None,
+        },
+        serde_json::Value::String(s) => match s.trim() {
+            "" => OpenAppChoice {
+                mode: OpenAppMode::Off,
+                page: None,
+            },
+            "/" => OpenAppChoice {
+                mode: OpenAppMode::Home,
+                page: None,
+            },
+            p => OpenAppChoice {
+                mode: OpenAppMode::Page,
+                page: Some(p.to_string()),
+            },
+        },
+        _ => OpenAppChoice {
+            mode: OpenAppMode::Off,
+            page: None,
+        },
+    }
+}
+
+fn companion_placement(v: &serde_json::Value) -> PlacementMode {
+    match parse_placement(v) {
+        Some(Placement::Left) => PlacementMode::Left,
+        Some(Placement::Right) => PlacementMode::Right,
+        None => PlacementMode::Off,
+    }
+}
+
+fn companion_app_view_from(
+    root: &serde_json::Value,
+    local: &serde_json::Value,
+    folder_name: &str,
+) -> CompanionAppView {
+    let mut name = companion_field(
+        root,
+        local,
+        "/greeting/name",
+        |v| companion_text(v).unwrap_or_default(),
+        folder_name.to_string(),
+    );
+    if name.value.is_empty() {
+        name.value = folder_name.to_string();
+    }
+    // Prompts: every name in either file; the local entry wins.
+    let mut names: Vec<String> = Vec::new();
+    for v in [root, local] {
+        if let Some(map) = companion_at(v, "/prompts").and_then(|p| p.as_object()) {
+            for k in map.keys() {
+                if !names.contains(k) {
+                    names.push(k.clone());
+                }
+            }
+        }
+    }
+    names.sort();
+    let prompts = names
+        .into_iter()
+        .map(|n| {
+            let ptr = format!("/prompts/{}", n.replace('~', "~0").replace('/', "~1"));
+            let field =
+                companion_field(root, local, &format!("{}/file", ptr), companion_text, None);
+            CompanionPrompt {
+                name: n,
+                file: field.value,
+                source: field.source,
+            }
+        })
+        .collect();
+    CompanionAppView {
+        name,
+        greeting_file: companion_field(root, local, "/greeting/file", companion_text, None),
+        orient_me: companion_field(
+            root,
+            local,
+            "/greeting/orientMe",
+            |v| v.as_bool().unwrap_or(true),
+            true,
+        ),
+        prompts,
+        run: companion_field(root, local, "/launch/run", companion_text, None),
+        stop: companion_field(root, local, "/launch/stop", companion_text, None),
+        minimized: companion_field(
+            root,
+            local,
+            "/launch/minimized",
+            |v| v.as_bool().unwrap_or(false),
+            false,
+        ),
+        open_app: companion_field(
+            root,
+            local,
+            "/launch/openApp",
+            companion_open_app,
+            OpenAppChoice {
+                mode: OpenAppMode::Off,
+                page: None,
+            },
+        ),
+        placement: companion_field(
+            root,
+            local,
+            "/launch/placement",
+            companion_placement,
+            PlacementMode::Off,
+        ),
+        show_target_app: companion_field(
+            root,
+            local,
+            "/ui/showTargetApp",
+            |v| v.as_bool().unwrap_or(false),
+            false,
+        ),
+    }
+}
+
+// The two files, read apart: the committed root (.bram.json, or the legacy
+// .xmlui-desktop.json) and this computer's .bram/settings.json.
+fn companion_config_files(root: &Path) -> (serde_json::Value, serde_json::Value) {
+    let read = |p: PathBuf| {
+        std::fs::read(&p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    };
+    let empty = || serde_json::Value::Object(serde_json::Map::new());
+    let root_cfg = [".bram.json", ".xmlui-desktop.json"]
+        .iter()
+        .find_map(|rel| read(root.join(rel)))
+        .unwrap_or_else(empty);
+    let local_cfg = bram_state_dir_exists(root)
+        .then(|| read(bram_state_dir(root).join("settings.json")))
+        .flatten()
+        .unwrap_or_else(empty);
+    (root_cfg, local_cfg)
+}
+
+fn companion_app_view(root: &Path) -> CompanionAppView {
+    let (root_cfg, local_cfg) = companion_config_files(root);
+    let folder = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    companion_app_view_from(&root_cfg, &local_cfg, &folder)
+}
+
+// "Propose a change…": put an unsent request in the message box through the
+// doorway's own event, so it merges with any unsent text and takes focus the
+// same way (__bramApplyDoorwayStage). The author finishes the sentence; the
+// agent proposes a Worklist item; .bram.json changes by commit, never by
+// Bram writing a tracked file.
+const COMPANION_PROPOSE_TEXT: &str =
+    "Propose a change to this repo's Companion App settings in .bram.json: ";
+
+fn handle_companion_app_propose<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> (u16, &'static str, Vec<u8>) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        "doorway-stage",
+        serde_json::json!({ "text": COMPANION_PROPOSE_TEXT, "prompt": "companion-app" }),
+    );
+    append_bram_trace_line(app, "companion-app", "op=propose-staged");
+    (
+        200,
+        "application/json; charset=utf-8",
+        br#"{"ok":true}"#.to_vec(),
+    )
+}
+
+#[cfg(test)]
+mod companion_app_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn studio() -> serde_json::Value {
+        json!({
+            "launch": { "minimized": true, "openApp": "/", "run": "./start.sh" },
+            "greeting": { "file": "docs/welcome.md", "name": "Bram Studio", "orientMe": false },
+            "prompts": { "get-me-going": { "file": "docs/get-me-going-prompt.md" } },
+            "ui": { "showTargetApp": false }
+        })
+    }
+
+    #[test]
+    fn a_studio_shaped_repo_reads_as_authored() {
+        let v = companion_app_view_from(&studio(), &json!({}), "bram-studio");
+        assert_eq!(v.name.value, "Bram Studio");
+        assert_eq!(v.name.source, ConfigSource::Repo);
+        assert_eq!(v.greeting_file.value.as_deref(), Some("docs/welcome.md"));
+        assert!(!v.orient_me.value);
+        assert_eq!(v.run.value.as_deref(), Some("./start.sh"));
+        assert_eq!(v.run.source, ConfigSource::Repo);
+        assert_eq!(v.stop.source, ConfigSource::Default);
+        assert!(v.minimized.value);
+        assert_eq!(v.open_app.value.mode, OpenAppMode::Home);
+        assert_eq!(v.prompts.len(), 1);
+        assert_eq!(v.prompts[0].name, "get-me-going");
+        assert_eq!(
+            v.prompts[0].file.as_deref(),
+            Some("docs/get-me-going-prompt.md")
+        );
+        assert_eq!(v.prompts[0].source, ConfigSource::Repo);
+    }
+
+    #[test]
+    fn a_local_value_wins_and_keeps_the_repo_default_visible() {
+        let local = json!({ "launch": { "minimized": false, "openApp": "/architecture" } });
+        let v = companion_app_view_from(&studio(), &local, "bram-studio");
+        assert!(!v.minimized.value);
+        assert_eq!(v.minimized.source, ConfigSource::Local);
+        assert_eq!(v.minimized.repo, Some(true));
+        assert_eq!(v.open_app.value.mode, OpenAppMode::Page);
+        assert_eq!(v.open_app.value.page.as_deref(), Some("/architecture"));
+        // A local false turns opening off even though the repo says "/".
+        let off = companion_app_view_from(&studio(), &json!({"launch":{"openApp":false}}), "x");
+        assert_eq!(off.open_app.value.mode, OpenAppMode::Off);
+        assert_eq!(off.open_app.source, ConfigSource::Local);
+    }
+
+    // Bram's own repo: no .bram.json launch keys; site.sh lives locally.
+    #[test]
+    fn a_local_only_command_reads_as_this_computers() {
+        let local = json!({ "launch": { "run": "./site.sh", "stop": "./site.sh --stop", "runAtLaunch": false } });
+        let v = companion_app_view_from(&json!({}), &local, "bram");
+        assert_eq!(v.run.value.as_deref(), Some("./site.sh"));
+        assert_eq!(v.run.source, ConfigSource::Local);
+        assert_eq!(v.run.repo, None);
+        assert_eq!(v.stop.value.as_deref(), Some("./site.sh --stop"));
+        // No greeting name: the folder name, by default.
+        assert_eq!(v.name.value, "bram");
+        assert_eq!(v.name.source, ConfigSource::Default);
+    }
+
+    #[test]
+    fn nothing_set_is_all_defaults() {
+        let v = companion_app_view_from(&json!({}), &json!({}), "p5.js");
+        assert_eq!(v.name.value, "p5.js");
+        assert_eq!(v.run.value, None);
+        assert!(v.orient_me.value);
+        assert!(!v.minimized.value);
+        assert_eq!(v.open_app.value.mode, OpenAppMode::Off);
+        assert!(v.prompts.is_empty());
+        for s in [
+            v.run.source,
+            v.minimized.source,
+            v.open_app.source,
+            v.placement.source,
+            v.show_target_app.source,
+        ] {
+            assert_eq!(s, ConfigSource::Default);
+        }
+    }
+
+    #[test]
+    fn open_app_spellings() {
+        let m = |v: serde_json::Value| companion_open_app(&v).mode;
+        assert_eq!(m(json!(true)), OpenAppMode::Home);
+        assert_eq!(m(json!("/")), OpenAppMode::Home);
+        assert_eq!(m(json!("/architecture")), OpenAppMode::Page);
+        assert_eq!(m(json!(false)), OpenAppMode::Off);
+        assert_eq!(m(json!("")), OpenAppMode::Off);
+    }
+
+    #[test]
+    fn placement_spellings_round_trip() {
+        use serde_json::json;
+        assert_eq!(parse_placement(&json!("left")), Some(Placement::Left));
+        assert_eq!(parse_placement(&json!("Right")), Some(Placement::Right));
+        assert_eq!(parse_placement(&json!(false)), None);
+        assert_eq!(parse_placement(&json!(true)), None);
+        assert_eq!(parse_placement(&json!("middle")), None);
+        assert_eq!(parse_placement(&json!(null)), None);
+        // The pane saves off as false; it reads back as off.
+        let cfg = merge_settings_into_config(json!({}), &json!({"launch": {"placement": false}}));
+        assert_eq!(parse_placement(&cfg["launch"]["placement"]), None);
+        assert_eq!(cfg["launch"]["placement"], json!(false));
+        let cfg = merge_settings_into_config(cfg, &json!({"launch": {"placement": "left"}}));
+        assert_eq!(
+            parse_placement(&cfg["launch"]["placement"]),
+            Some(Placement::Left)
+        );
+    }
+
+    #[test]
+    fn placement_in_the_companion_view() {
+        use serde_json::json;
+        let local = json!({ "launch": { "placement": "right" } });
+        let v = companion_app_view_from(&studio(), &local, "bram-studio");
+        assert_eq!(v.placement.value, PlacementMode::Right);
+        assert_eq!(v.placement.source, ConfigSource::Local);
+        let w = serde_json::to_value(&v).unwrap();
+        assert_eq!(w["placement"]["value"], json!("right"));
+        let off = companion_app_view_from(&studio(), &json!({"launch": {"placement": false}}), "x");
+        assert_eq!(off.placement.value, PlacementMode::Off);
+        assert_eq!(off.placement.source, ConfigSource::Local);
+    }
+
+    #[test]
+    fn the_wire_shape_is_pinned() {
+        let local = json!({ "launch": { "minimized": false } });
+        let v = companion_app_view_from(&studio(), &local, "bram-studio");
+        let w = serde_json::to_value(&v).unwrap();
+        assert_eq!(w["name"], json!({"value": "Bram Studio", "source": "repo"}));
+        assert_eq!(
+            w["minimized"],
+            json!({"value": false, "source": "local", "repo": true})
+        );
+        assert_eq!(
+            w["openApp"],
+            json!({"value": {"mode": "home"}, "source": "repo"})
+        );
+        assert_eq!(
+            w["prompts"][0],
+            json!({"name": "get-me-going", "file": "docs/get-me-going-prompt.md", "source": "repo"})
+        );
+        assert_eq!(w["stop"], json!({"value": null, "source": "default"}));
+    }
+}
+
 fn start_search_indexer<R: tauri::Runtime>(app: AppHandle<R>) {
+    token_accounting::spawn_compaction_points_build(app.clone());
     let (tx, rx) = std::sync::mpsc::channel::<IndexBucket>();
     if let Ok(mut guard) = search_index_tx_cell().lock() {
         *guard = Some(tx.clone());
@@ -42663,8 +46414,10 @@ fn start_search_indexer<R: tauri::Runtime>(app: AppHandle<R>) {
                 if bram_trace_enabled() {
                     let artifact = if has_project_settings(&root) {
                         "settings"
-                    } else {
+                    } else if resource_relative_path(&root, WORKLIST_AUTH_REL).exists() {
                         "setup-marker"
+                    } else {
+                        "mode-record"
                     };
                     append_bram_trace_line(
                         &app,
@@ -42861,7 +46614,10 @@ fn list_sessions<R: tauri::Runtime>(
                 Some(live_id) => session.id == *live_id,
                 None => false,
             };
+            let (context, floor) = session_row_context(session.provider, &session.path);
             SessionEntry {
+                context,
+                floor,
                 id: session.id,
                 mtime: session.mtime,
                 size: session.size,
@@ -42892,9 +46648,12 @@ fn list_sessions<R: tauri::Runtime>(
             .ok()
             .and_then(|(_, all)| all.into_iter().find(|s| s.id == live));
         if let Some(session) = found {
+            let (context, floor) = session_row_context(session.provider, &session.path);
             entries.insert(
                 0,
                 SessionEntry {
+                    context,
+                    floor,
                     id: session.id,
                     mtime: session.mtime,
                     size: session.size,
@@ -42943,6 +46702,17 @@ fn pending_session_entry<R: tauri::Runtime>(
     provider: SessionProvider,
 ) -> Option<SessionEntry> {
     let rec = read_pending_session_title(app, provider)?;
+    // pending-row-started (Jon, 2026-11-22): the row read "requested —
+    // session not yet confirmed" until the first turn wrote the JSONL,
+    // minutes after the CLI had reported the reserved id from its own
+    // SessionStart hook (handle_agent_session). That report is the
+    // confirmation: `running` on the bridge row says the CLI is up under
+    // this id, and the pane labels it "started, no turns yet". The row stays
+    // `pending` (no file, no rename yet) until the first turn.
+    let started = pending_row_started(
+        named_session(provider).as_deref(),
+        rec.session_id.as_deref(),
+    );
     Some(SessionEntry {
         id: rec.session_id.unwrap_or_else(|| {
             format!("{}{}", PENDING_SESSION_ID_PREFIX, rec.created_at_ms.max(0))
@@ -42953,8 +46723,33 @@ fn pending_session_entry<R: tauri::Runtime>(
         provider,
         current: true,
         pending: true,
-        running: false,
+        running: started,
+        context: None,
+        floor: None,
     })
+}
+
+// The CLI's own session report names the id Bram reserved for the pending
+// session: it is running, with no turns yet.
+fn pending_row_started(reported: Option<&str>, reserved: Option<&str>) -> bool {
+    matches!((reported, reserved), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
+#[cfg(test)]
+mod pending_row_started_tests {
+    use super::pending_row_started;
+
+    #[test]
+    fn only_the_reported_reserved_id_counts() {
+        assert!(pending_row_started(Some("5fe8d7f3"), Some("5fe8d7f3")));
+        // Nothing reported yet: still only requested.
+        assert!(!pending_row_started(None, Some("5fe8d7f3")));
+        // A Codex pending row has no reserved id until its rollout claims one.
+        assert!(!pending_row_started(Some("5fe8d7f3"), None));
+        // The report names the session being left, not the new one.
+        assert!(!pending_row_started(Some("3298af2e"), Some("5fe8d7f3")));
+        assert!(!pending_row_started(Some(""), Some("")));
+    }
 }
 
 fn merge_pending_session_entry(
@@ -43437,24 +47232,35 @@ fn latest_claude_session_path<R: tauri::Runtime>(
     Ok(Some(chosen))
 }
 
-fn latest_codex_session_path<R: tauri::Runtime>(
+fn cached_codex_session_path_for_id<R: tauri::Runtime>(
     app: &AppHandle<R>,
-) -> Result<Option<std::path::PathBuf>, String> {
+    id: &str,
+) -> Option<PathBuf> {
     // This runs on every poll, and finding a rollout by id walks the sessions
     // tree, so the id's path is kept until the id changes.
     static NAMED_PATH: OnceLock<Mutex<Option<(String, PathBuf)>>> = OnceLock::new();
+    let cell = NAMED_PATH.get_or_init(|| Mutex::new(None));
+    let known = cell
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|(known, path)| known == id && path.exists())
+        .map(|(_, path)| path);
+    if let Some(path) = known {
+        return Some(path);
+    }
+    let path = codex_session_path_for_id(app, id)?;
+    if let Ok(mut g) = cell.lock() {
+        *g = Some((id.to_string(), path.clone()));
+    }
+    Some(path)
+}
+
+fn latest_codex_session_path<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Option<std::path::PathBuf>, String> {
     if let Some(id) = named_session(SessionProvider::Codex) {
-        let cell = NAMED_PATH.get_or_init(|| Mutex::new(None));
-        let known = cell
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .filter(|(known, path)| *known == id && path.exists())
-            .map(|(_, path)| path);
-        if let Some(path) = known.or_else(|| codex_session_path_for_id(app, &id)) {
-            if let Ok(mut g) = cell.lock() {
-                *g = Some((id, path.clone()));
-            }
+        if let Some(path) = cached_codex_session_path_for_id(app, &id) {
             return Ok(Some(path));
         }
     }
@@ -44733,7 +48539,7 @@ fn build_conversation_cache_entry<R: tauri::Runtime>(
         None => "",
     };
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let turns = st_parse_lines_to_turns(&text);
+    let turns = st_parse_lines_to_turns_in(&text, project_root(Some(app)).as_deref());
 
     // last_assistant_text sub-payload
     let mut last_assistant = String::new();
@@ -48629,6 +52435,279 @@ fn st_strip_control_chars(s: &str) -> String {
 }
 
 fn st_parse_lines_to_turns(jsonl_text: &str) -> Vec<serde_json::Value> {
+    st_parse_lines_to_turns_in(jsonl_text, None)
+}
+
+const ST_IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "svg", "webp"];
+
+// transcript-shows-produced-images: a project file a turn named, for the
+// Transcript's per-file expander row. `path` is absolute (`/`-folded),
+// `repo_path` is relative to the canonical project root.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct NamedFile {
+    path: String,
+    repo_path: String,
+    image: bool,
+    // How the turn touched it: "wrote" > "ran" > "read" > "named".
+    via: String,
+}
+
+fn st_via_rank(via: &str) -> u8 {
+    match via {
+        "wrote" => 3,
+        "ran" => 2,
+        "read" => 1,
+        _ => 0,
+    }
+}
+
+// Merge a file into a turn's list: first-seen order, strongest `via` kept.
+fn st_merge_named(list: &mut Vec<NamedFile>, f: NamedFile) {
+    if let Some(x) = list.iter_mut().find(|x| x.path == f.path) {
+        if st_via_rank(&f.via) > st_via_rank(&x.via) {
+            x.via = f.via;
+        }
+    } else {
+        list.push(f);
+    }
+}
+
+// How a command touches the word at `i` (a plain scan over one line's
+// whitespace-split words; not a shell parser). `whole` is true when the token
+// is the entire word.
+fn st_command_via(words: &[&str], i: usize, whole: bool) -> &'static str {
+    let w = words[i];
+    let prev = if i > 0 { words[i - 1] } else { "" };
+    let prev2 = if i > 1 { words[i - 2] } else { "" };
+    if matches!(prev, ">" | ">>" | "tee")
+        || (prev == "-a" && prev2 == "tee")
+        || (w.starts_with('>') && !whole)
+    {
+        return "wrote";
+    }
+    let starts_cmd = i == 0 || matches!(prev, "&&" | "||" | "|" | ";") || prev.ends_with(';');
+    if (starts_cmd && whole)
+        || w.starts_with("./")
+        || prev.starts_with("python")
+        || matches!(prev, "node" | "sh" | "bash" | "zsh")
+        || (prev == "run" && prev2 == "uv")
+    {
+        return "ran";
+    }
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        let b = words[j];
+        if b.starts_with('-') || (!b.is_empty() && b.chars().all(|c| c.is_ascii_digit())) {
+            continue;
+        }
+        if matches!(b, "cat" | "head" | "tail" | "less" | "more" | "open") {
+            return "read";
+        }
+        if b == "sed" && words[j + 1..i].contains(&"-n") {
+            return "read";
+        }
+        break;
+    }
+    "named"
+}
+
+// transcript-file-rows-bare-basename-false-match (Jon, 2026-11-23: "the
+// readme link displayed ours not hers"): a bare basename in a command
+// (`README.md` in `for f in README.md docs/x.md; do gh api ".../$f"`) matched
+// the project's own README because a file of that name exists at the root.
+// A bare token now counts only when the command addressed it as a local
+// file: its role is already read / wrote / ran, or the nearest command word
+// before it takes a local file. Tokens with a `/` keep the old rule.
+fn st_bare_token_addressed(words: &[&str], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        let b = words[j];
+        if b.starts_with('-') || (!b.is_empty() && b.chars().all(|c| c.is_ascii_digit())) {
+            continue;
+        }
+        return matches!(
+            b,
+            "cat"
+                | "head"
+                | "tail"
+                | "less"
+                | "more"
+                | "open"
+                | "sed"
+                | "awk"
+                | "grep"
+                | "cp"
+                | "mv"
+                | "rm"
+                | "ls"
+                | "wc"
+                | "jq"
+                | "touch"
+                | "chmod"
+                | "diff"
+                | "stat"
+                | "file"
+                | "sort"
+                | "uniq"
+                | "cut"
+                | "du"
+                | "shasum"
+                | "md5"
+                | "base64"
+                | "code"
+                | "source"
+        ) || b.starts_with("python")
+            || matches!(b, "node" | "sh" | "bash" | "zsh" | "ruby" | "perl");
+    }
+    false
+}
+
+fn st_collect_command_tokens(cmd: &str, out: &mut Vec<(String, &'static str)>) {
+    for line in cmd.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for (i, w) in words.iter().enumerate() {
+            let mut toks = Vec::new();
+            st_collect_file_tokens(w, &mut toks);
+            let whole = toks.len() == 1 && toks[0] == w.trim_end_matches([':', '.', ';', ')']);
+            for t in toks {
+                let via = st_command_via(&words, i, whole);
+                if !t.contains('/') && via == "named" && !st_bare_token_addressed(&words, i) {
+                    continue;
+                }
+                out.push((t, via));
+            }
+        }
+    }
+}
+
+// A token names a file when it ends in `.` plus 1-8 alphanumerics, after
+// stripping trailing `:` `.` `;` `)`.
+fn st_token_has_extension(tok: &str) -> bool {
+    let t = tok.trim_end_matches([':', '.', ';', ')']);
+    match t.rfind('.') {
+        Some(i) => {
+            let ext = &t[i + 1..];
+            !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        None => false,
+    }
+}
+
+fn st_collect_file_tokens(text: &str, out: &mut Vec<String>) {
+    for tok in
+        text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')' | ','))
+    {
+        let t = tok.trim_end_matches([':', '.', ';', ')']);
+        if !t.is_empty() && st_token_has_extension(tok) {
+            out.push(t.to_string());
+        }
+    }
+}
+
+fn st_collect_file_tokens_from_value(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => st_collect_file_tokens(s, out),
+        serde_json::Value::Array(a) => {
+            for x in a {
+                st_collect_file_tokens_from_value(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Files a tool input (a Write/Edit/Read `file_path`, a Bash `command`, a
+// Codex call's arguments) or an assistant text string (a `Value::String`)
+// names that exist as files under the project root. Relative tokens resolve
+// against `cwd` when present, else root. Canonicalized, so `../` and symlinks
+// cannot escape the root. Deduped by absolute path, first-seen order.
+fn st_project_files_named(
+    name: &str,
+    input: &serde_json::Value,
+    cwd: Option<&Path>,
+    root: &Path,
+) -> Vec<NamedFile> {
+    let mut tokens: Vec<(String, &'static str)> = Vec::new();
+    match input {
+        serde_json::Value::Object(o) => {
+            let path_via = match name {
+                "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "wrote",
+                "Read" => "read",
+                _ => "named",
+            };
+            for key in ["file_path", "path", "command", "cmd", "input"] {
+                let Some(v) = o.get(key) else { continue };
+                if matches!(key, "file_path" | "path") {
+                    let mut ts = Vec::new();
+                    st_collect_file_tokens_from_value(v, &mut ts);
+                    tokens.extend(ts.into_iter().map(|t| (t, path_via)));
+                } else {
+                    let joined = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Array(a) => a
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        _ => continue,
+                    };
+                    st_collect_command_tokens(&joined, &mut tokens);
+                }
+            }
+        }
+        other => {
+            let mut ts = Vec::new();
+            st_collect_file_tokens_from_value(other, &mut ts);
+            tokens.extend(ts.into_iter().map(|t| (t, "named")));
+        }
+    }
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let canon_root = strip_unc_prefix(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    let base = cwd.unwrap_or(root);
+    let mut out: Vec<NamedFile> = Vec::new();
+    for (tok, via) in tokens {
+        let raw = Path::new(&tok);
+        let full = if tok.starts_with('/') || raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            base.join(raw)
+        };
+        let Ok(canon) = full.canonicalize() else {
+            continue;
+        };
+        let canon = strip_unc_prefix(canon);
+        if !canon.is_file() || !canon.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(rel) = canon.strip_prefix(&canon_root) else {
+            continue;
+        };
+        let path = canon.to_string_lossy().replace('\\', "/");
+        let repo_path = rel.to_string_lossy().replace('\\', "/");
+        let image = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| ST_IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+            .unwrap_or(false);
+        st_merge_named(
+            &mut out,
+            NamedFile {
+                path,
+                repo_path,
+                image,
+                via: via.to_string(),
+            },
+        );
+    }
+    out
+}
+
+fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serde_json::Value> {
     let mut turns: Vec<serde_json::Value> = Vec::new();
     // tool_entry_locations maps tool_use_id → (turn_idx, entry_idx) so
     // tool_result records can backfill errored/errorText on the
@@ -48663,6 +52742,37 @@ fn st_parse_lines_to_turns(jsonl_text: &str) -> Vec<serde_json::Value> {
             }
             continue;
         }
+        if typ == "event_msg" && r["payload"]["type"] == "item_completed" {
+            let item = &r["payload"]["item"];
+            if item["type"] == "AgentMessage" && item["delivery"] == "async" {
+                if let (Some(id), Some(questions)) =
+                    (item["id"].as_str(), item["questions"].as_array())
+                {
+                    if !id.is_empty()
+                        && !questions.is_empty()
+                        && questions.iter().all(|q| {
+                            q["title"].as_str().is_some_and(|s| !s.trim().is_empty())
+                                && (q["options"].is_null()
+                                    || q["options"]
+                                        .as_array()
+                                        .is_some_and(|xs| xs.iter().all(|x| x.is_string())))
+                        })
+                    {
+                        let text = questions
+                            .iter()
+                            .filter_map(|q| q["title"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        turns.push(serde_json::json!({
+                            "role": "assistant", "text": text, "ts": r["timestamp"],
+                            "entries": [{"kind":"text", "text": text}], "images": [],
+                            "asyncQuestion": {"id": id, "questions": questions}
+                        }));
+                    }
+                }
+            }
+            continue;
+        }
         let compact_summary =
             typ == "user" && r.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true);
         let compact_meta = if compact_summary {
@@ -48681,6 +52791,7 @@ fn st_parse_lines_to_turns(jsonl_text: &str) -> Vec<serde_json::Value> {
         let mut role: Option<&str> = None;
         let mut entries: Vec<serde_json::Value> = Vec::new();
         let mut inline_images: Vec<String> = Vec::new();
+        let mut named_files: Vec<NamedFile> = Vec::new();
 
         if typ == "user" || typ == "assistant" {
             let Some(content) = r.get("message").and_then(|m| m.get("content")) else {
@@ -48709,6 +52820,12 @@ fn st_parse_lines_to_turns(jsonl_text: &str) -> Vec<serde_json::Value> {
                         let empty = serde_json::json!({});
                         let input = c_obj.get("input").unwrap_or(&empty);
                         let summary = st_tool_summary(name, input);
+                        if let Some(root) = root {
+                            let cwd = r.get("cwd").and_then(|v| v.as_str()).map(Path::new);
+                            for f in st_project_files_named(name, input, cwd, root) {
+                                st_merge_named(&mut named_files, f);
+                            }
+                        }
                         // promote-tool-descriptions-to-row iterate: the
                         // command words behind a Bash call ("grep" /
                         // "rg, sed, grep"), so the row reads
@@ -48926,6 +53043,12 @@ fn st_parse_lines_to_turns(jsonl_text: &str) -> Vec<serde_json::Value> {
                     let id = p.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
                     let name = st_codex_tool_name(p);
                     let summary = st_codex_tool_summary(p);
+                    if let Some(root) = root {
+                        let input = st_codex_tool_input(p);
+                        for f in st_project_files_named(&name, &input, None, root) {
+                            st_merge_named(&mut named_files, f);
+                        }
+                    }
                     let mut command_display = st_codex_tool_command_display(p);
                     let mut description = String::new();
                     if p.get("name").and_then(|v| v.as_str()) == Some("wait") {
@@ -49188,6 +53311,19 @@ fn st_parse_lines_to_turns(jsonl_text: &str) -> Vec<serde_json::Value> {
         } else {
             paths_from_text
         };
+        if let (Some(root), "assistant") = (root, role) {
+            for e in &entries {
+                if e.get("kind").and_then(|v| v.as_str()) != Some("text") {
+                    continue;
+                }
+                if let Some(t) = e.get("text").and_then(|v| v.as_str()) {
+                    let v = serde_json::Value::String(t.to_string());
+                    for f in st_project_files_named("", &v, None, root) {
+                        st_merge_named(&mut named_files, f);
+                    }
+                }
+            }
+        }
 
         if st_is_duplicate_adjacent_turn(&turns, role, &text_joined, &entries, &images) {
             continue;
@@ -49198,6 +53334,7 @@ fn st_parse_lines_to_turns(jsonl_text: &str) -> Vec<serde_json::Value> {
             "text": text_joined,
             "entries": entries,
             "images": images,
+            "files": named_files,
         });
         // log-rows-baseline-and-spacing: when the record was written (Claude
         // and Codex both stamp a top-level ISO timestamp), so a Log entry can
@@ -49467,6 +53604,44 @@ fn st_read_subagent_meta(subagents_dir: &Path, agent_id: &str) -> Option<serde_j
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
 }
 
+// The sidecar, typed (issue-505). Claude Code writes more fields than
+// these (isBuiltIn, spawnDepth, model, pickedEffortModel, …); the ones the
+// roster reads are here, every one optional, since sidecars from builds
+// before 2.1.3xx carry no `requestShape` or `finished` at all.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SubagentMeta {
+    agent_type: String,
+    description: String,
+    tool_use_id: String,
+    // "foreground" | "background": how the Agent tool call was answered.
+    request_shape: String,
+    finished: bool,
+}
+
+fn st_read_subagent_meta_typed(subagents_dir: &Path, agent_id: &str) -> SubagentMeta {
+    let path = subagents_dir.join(format!("agent-{}.meta.json", agent_id));
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<SubagentMeta>(&s).ok())
+        .unwrap_or_default()
+}
+
+// issue-505: a foreground-shaped Agent call returns its result inline, so
+// the parent writes no <task-notification> for it and (observed on three
+// web-fetch agents across two projects) the host records no SubagentStart
+// or SubagentStop either. The sidecar's `finished` flag is then the only
+// completion record, and nothing it could contradict exists: a foreground
+// agent has no interim "waiting on its own background work" state the
+// parent will report later. For a background-shaped agent the flag is NOT
+// trusted: an agent that stops to wait on its own background work
+// (issue-244) already carries finished:true while it waits (observed
+// 2026-11-20, CC 2.1.330, five seconds after the interim notice), so there
+// the flag means "stopped", not "done".
+fn st_sidecar_finished(request_shape: &str, finished: bool) -> bool {
+    request_shape == "foreground" && finished
+}
+
 // Tail text of a JSONL file, reading at most `max_bytes` — the roster
 // polls every subagent file, so whole-file reads are avoided. The first
 // line of the window may be a mid-record cut; callers skip parse
@@ -49692,6 +53867,46 @@ fn st_parent_task_finished_after(
     }
 }
 
+// subagent-paused-reads-waiting-at-once: the interim notice is positive
+// evidence of a pause, not just a non-finish. Returns the record timestamp
+// of the latest stamped interim notice naming this agent, ignoring any
+// older than the agent's latest start (a resumed agent's earlier pause).
+// The caller compares it with the agent's own transcript mtime: a notice
+// newer than the agent's last write means it is paused right now; once it
+// resumes, its transcript moves past the notice and recency rules again.
+fn st_parent_interim_pause_after(
+    session_text: &str,
+    agent_id: &str,
+    last_start_ms: Option<i64>,
+) -> Option<i64> {
+    if agent_id.is_empty() {
+        return None;
+    }
+    let marker = format!("<task-id>{}</task-id>", agent_id);
+    let mut latest: Option<i64> = None;
+    for line in session_text.lines() {
+        if !line.contains(marker.as_str())
+            || !line.contains("<task-notification>")
+            || !st_task_notification_is_interim(line)
+        {
+            continue;
+        }
+        let ts = line.rfind("\"timestamp\":\"").and_then(|i| {
+            let rest = &line[i + 13..];
+            rest.find('"')
+                .and_then(|e| parse_iso_to_epoch_ms(&rest[..e]))
+        });
+        let Some(t) = ts else {
+            continue;
+        };
+        if last_start_ms.is_some_and(|s| t < s) {
+            continue;
+        }
+        latest = Some(latest.map_or(t, |l| l.max(t)));
+    }
+    latest
+}
+
 // Recency window for the roster's `running` verdict. A subagent's JSONL
 // mtime advancing within this window means it is actively appending; past
 // it (and with no parent-side completion evidence — see
@@ -49721,12 +53936,301 @@ fn st_subagent_state_str(parent_finished: bool, updated_at_ms: i64, now_ms: i64)
     }
 }
 
+// A subagent whose last stop had pending background work gets no final
+// notice when that work ends, and no hook fires. A stop newer than the latest
+// start, then this much silence, is the end the host can see. Long enough
+// that an agent waiting on a slow background task isn't called finished early.
+const SUBAGENT_STOPPED_IDLE_MS: i64 = 30 * 60_000;
+
+// How much later than the agent's last transcript write an interim notice
+// may be stamped and still count as "after" it. The parent writes the
+// notice after the agent stops (14 s after its last write in the 2026-11-20
+// run), and a resume moves the agent's mtime past the notice by many
+// seconds, so a small slack guards only against clock granularity.
+const SUBAGENT_PAUSE_NOTICE_SLACK_MS: i64 = 5_000;
+
+// The subagent state rule, in order: the parent's recorded completion
+// wins; a stamped interim notice newer than the agent's last transcript
+// write means it is paused on its own background work now
+// (subagent-paused-reads-waiting-at-once), so `waiting` at once rather than
+// after SUBAGENT_RECENT_ACTIVITY_MS of silence; an unbound agent stopped
+// after its latest start and quiet (transcript and stop) for the idle window
+// is finished (a resume fires SubagentStart, which undoes this); otherwise
+// recency decides (st_subagent_state_str). One function since
+// subagent-spine-trim; it was three nested wrappers, each added so the
+// inner one's tests stayed untouched.
+fn st_subagent_state(
+    parent_finished: bool,
+    bound: bool,
+    last_start_ms: Option<i64>,
+    last_stop_ms: Option<i64>,
+    paused_at_ms: Option<i64>,
+    updated_at_ms: i64,
+    now_ms: i64,
+) -> &'static str {
+    if parent_finished {
+        return "finished";
+    }
+    if st_subagent_paused_now(paused_at_ms, updated_at_ms) {
+        return "waiting";
+    }
+    if !bound {
+        if let Some(stop) = last_stop_ms {
+            if stop > last_start_ms.unwrap_or(0)
+                && now_ms.saturating_sub(updated_at_ms.max(stop)) >= SUBAGENT_STOPPED_IDLE_MS
+            {
+                return "finished";
+            }
+        }
+    }
+    st_subagent_state_str(false, updated_at_ms, now_ms)
+}
+
+fn st_subagent_paused_now(paused_at_ms: Option<i64>, updated_at_ms: i64) -> bool {
+    paused_at_ms.is_some_and(|p| p + SUBAGENT_PAUSE_NOTICE_SLACK_MS >= updated_at_ms)
+}
+
+// Why a `waiting` row waits, for the chip hover: "background-work" when the
+// parent's interim notice says so, "no-record" when only silence does.
+fn st_subagent_wait_reason(state: &str, paused_now: bool) -> &'static str {
+    match (state, paused_now) {
+        ("waiting", true) => "background-work",
+        ("waiting", false) => "no-record",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod subagent_pause_rule_tests {
+    use super::{
+        st_parent_interim_pause_after, st_subagent_paused_now, st_subagent_state,
+        st_subagent_wait_reason, SUBAGENT_PAUSE_NOTICE_SLACK_MS,
+    };
+
+    const NOW: i64 = 10_000_000_000;
+
+    // The delivered interim notice as the 2026-11-20 run recorded it.
+    fn interim(agent_id: &str, iso: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>{}</task-id>\\n<tool-use-id>toolu_x</tool-use-id>\\n<status>completed</status>\\n<summary>Agent \\\"Wait on background sleep\\\" is waiting on its own background work</summary>\\n<note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>\\n</task-notification>\"}},\"timestamp\":\"{}\"}}\n",
+            agent_id, iso
+        )
+    }
+    fn final_notice(agent_id: &str, iso: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>{}</task-id>\\n<status>completed</status>\\n<summary>Agent \\\"x\\\" finished</summary>\\n</task-notification>\"}},\"timestamp\":\"{}\"}}\n",
+            agent_id, iso
+        )
+    }
+
+    #[test]
+    fn latest_interim_notice_is_found_and_final_notices_ignored() {
+        let text = interim("a1", "2026-11-20T23:04:55Z")
+            + &final_notice("a1", "2026-11-20T23:08:00Z")
+            + &interim("a2", "2026-11-20T23:09:00Z");
+        let t = st_parent_interim_pause_after(&text, "a1", None).unwrap();
+        assert_eq!(
+            t,
+            super::parse_iso_to_epoch_ms("2026-11-20T23:04:55Z").unwrap()
+        );
+        assert!(st_parent_interim_pause_after(&text, "a3", None).is_none());
+        assert!(st_parent_interim_pause_after(&text, "", None).is_none());
+    }
+
+    #[test]
+    fn interim_notice_before_latest_start_is_ignored() {
+        let text = interim("a1", "2026-11-20T23:04:55Z");
+        let start = super::parse_iso_to_epoch_ms("2026-11-20T23:06:00Z").unwrap();
+        assert!(st_parent_interim_pause_after(&text, "a1", Some(start)).is_none());
+        assert!(st_parent_interim_pause_after(&text, "a1", Some(start - 600_000)).is_some());
+    }
+
+    #[test]
+    fn paused_now_only_while_notice_is_newer_than_last_write() {
+        // Notice 14 s after the agent's last write: paused.
+        assert!(st_subagent_paused_now(Some(NOW), NOW - 14_000));
+        // Resumed: the agent wrote again 20 s after the notice.
+        assert!(!st_subagent_paused_now(Some(NOW), NOW + 20_000));
+        // Within slack either way.
+        assert!(st_subagent_paused_now(
+            Some(NOW),
+            NOW + SUBAGENT_PAUSE_NOTICE_SLACK_MS
+        ));
+        assert!(!st_subagent_paused_now(None, NOW));
+    }
+
+    #[test]
+    fn paused_agent_reads_waiting_at_once_and_finished_still_wins() {
+        // 10 s idle: recency alone would say running.
+        let s = st_subagent_state(false, false, None, None, Some(NOW - 1), NOW - 10_000, NOW);
+        assert_eq!(s, "waiting");
+        let s = st_subagent_state(false, false, None, None, None, NOW - 10_000, NOW);
+        assert_eq!(s, "running");
+        let s = st_subagent_state(true, false, None, None, Some(NOW - 1), NOW - 10_000, NOW);
+        assert_eq!(s, "finished");
+        // Resumed after the pause: its write is newer than the notice.
+        let s = st_subagent_state(
+            false,
+            false,
+            None,
+            None,
+            Some(NOW - 60_000),
+            NOW - 1_000,
+            NOW,
+        );
+        assert_eq!(s, "running");
+    }
+
+    #[test]
+    fn wait_reason_names_the_cause() {
+        assert_eq!(st_subagent_wait_reason("waiting", true), "background-work");
+        assert_eq!(st_subagent_wait_reason("waiting", false), "no-record");
+        assert_eq!(st_subagent_wait_reason("running", true), "");
+        assert_eq!(st_subagent_wait_reason("finished", false), "");
+    }
+}
+
+#[cfg(test)]
+mod subagent_stop_rule_tests {
+    use super::{
+        read_subagent_starts_at, record_subagent_start_at, record_subagent_stop_at,
+        st_subagent_state, SUBAGENT_STOPPED_IDLE_MS,
+    };
+
+    const NOW: i64 = 10_000_000_000;
+    const IDLE: i64 = SUBAGENT_STOPPED_IDLE_MS;
+
+    #[test]
+    fn unbound_stop_after_start_idle_is_finished() {
+        let stop = NOW - IDLE - 5;
+        let s = st_subagent_state(
+            false,
+            false,
+            Some(stop - 1000),
+            Some(stop),
+            None,
+            stop - 10,
+            NOW,
+        );
+        assert_eq!(s, "finished");
+    }
+
+    #[test]
+    fn bound_agent_is_not_finished() {
+        let stop = NOW - IDLE - 5;
+        let s = st_subagent_state(false, true, Some(stop - 1000), Some(stop), None, stop, NOW);
+        assert_eq!(s, "waiting");
+    }
+
+    #[test]
+    fn resumed_after_stop_reads_by_recency() {
+        let stop = NOW - IDLE - 5;
+        let start = stop + 10;
+        let running =
+            st_subagent_state(false, false, Some(start), Some(stop), None, NOW - 1000, NOW);
+        assert_eq!(running, "running");
+        let waiting = st_subagent_state(false, false, Some(start), Some(stop), None, start, NOW);
+        assert_eq!(waiting, "waiting");
+    }
+
+    #[test]
+    fn idle_under_window_is_waiting() {
+        let stop = NOW - IDLE + 60_000;
+        let s = st_subagent_state(false, false, Some(stop - 1000), Some(stop), None, stop, NOW);
+        assert_eq!(s, "waiting");
+    }
+
+    #[test]
+    fn recent_transcript_activity_defers_finished() {
+        let stop = NOW - IDLE - 5;
+        let s = st_subagent_state(false, false, None, Some(stop), None, NOW - 60_000, NOW);
+        assert_eq!(s, "running");
+    }
+
+    #[test]
+    fn notice_finished_wins() {
+        assert_eq!(
+            st_subagent_state(true, false, None, None, None, NOW, NOW),
+            "finished"
+        );
+    }
+
+    #[test]
+    fn start_then_stop_round_trips_and_old_files_read() {
+        let dir = std::env::temp_dir().join(format!("bram-sub-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".subagent-starts.json");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(record_subagent_start_at(&path, "a1", NOW), Some(1));
+        assert!(record_subagent_stop_at(&path, "a1", NOW + 5).is_some());
+        assert!(record_subagent_stop_at(&path, "a2", NOW + 6).is_some());
+        let map = read_subagent_starts_at(&path);
+        assert_eq!(map["a1"].starts, 1);
+        assert_eq!(map["a1"].last_start_ms, NOW);
+        assert_eq!(map["a1"].last_stop_ms, NOW + 5);
+        assert_eq!(map["a2"].starts, 0);
+        assert_eq!(map["a2"].last_stop_ms, NOW + 6);
+
+        std::fs::write(
+            &path,
+            "{\"version\":1,\"agents\":{\"old\":{\"starts\":2,\"lastStartMs\":42}}}",
+        )
+        .unwrap();
+        let map = read_subagent_starts_at(&path);
+        assert_eq!(map["old"].starts, 2);
+        assert_eq!(map["old"].last_stop_ms, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod subagent_state_tests {
     use super::{
         parse_iso_to_epoch_ms, st_parent_agent_task_finished, st_parent_task_finished_after,
-        st_roster_parent_finished, st_subagent_state_str, SUBAGENT_RECENT_ACTIVITY_MS,
+        st_roster_parent_finished, st_sidecar_finished, st_subagent_state_str, SubagentMeta,
+        SUBAGENT_RECENT_ACTIVITY_MS,
     };
+
+    // issue-505: the sidecar's flag counts only for the foreground shape.
+    #[test]
+    fn sidecar_finished_counts_only_for_foreground_shape() {
+        assert!(st_sidecar_finished("foreground", true));
+        assert!(!st_sidecar_finished("foreground", false));
+        assert!(!st_sidecar_finished("background", true));
+        assert!(!st_sidecar_finished("", true)); // no requestShape key
+    }
+
+    #[test]
+    fn sidecar_finished_foreground_but_bound_is_not_finished() {
+        let sidecar = st_sidecar_finished("foreground", true);
+        assert!(!st_roster_parent_finished(true, sidecar));
+        assert!(st_roster_parent_finished(false, sidecar));
+    }
+
+    // The exact on-disk shape of a 2.1.330 sidecar (bram-studio session
+    // d471da9e, agent ad919cc6bf19f33aa), fields the roster ignores included.
+    #[test]
+    fn sidecar_meta_parses_real_foreground_shape() {
+        let raw = r#"{"agentType":"web-fetch","isBuiltIn":true,"description":"Read Hypothesis anchoring code","toolUseId":"toolu_01ANhvXiFbBeovj5PrSRpjET","spawnDepth":1,"requestShape":"foreground","requestNonInteractive":false,"model":"claude-haiku-5-5","pickedEffortModel":"claude-fable-5-1","finished":true}"#;
+        let m: SubagentMeta = serde_json::from_str(raw).unwrap();
+        assert_eq!(m.agent_type, "web-fetch");
+        assert_eq!(m.description, "Read Hypothesis anchoring code");
+        assert_eq!(m.tool_use_id, "toolu_01ANhvXiFbBeovj5PrSRpjET");
+        assert_eq!(m.request_shape, "foreground");
+        assert!(m.finished);
+        assert!(st_sidecar_finished(&m.request_shape, m.finished));
+    }
+
+    // A sidecar from before the flag existed: every missing field defaults,
+    // and the agent falls through to the notice/recency rules unchanged.
+    #[test]
+    fn sidecar_meta_without_finished_key_defaults() {
+        let raw = r#"{"agentType":"general-purpose","description":"x","toolUseId":"toolu_y"}"#;
+        let m: SubagentMeta = serde_json::from_str(raw).unwrap();
+        assert_eq!(m.request_shape, "");
+        assert!(!m.finished);
+        assert!(!st_sidecar_finished(&m.request_shape, m.finished));
+    }
 
     // Notice record in the real two-shape form, with the record timestamp.
     fn stamped(agent_id: &str, iso: &str) -> String {
@@ -50216,137 +54720,559 @@ fn st_last_session_model(session_path: &Path) -> String {
     String::new()
 }
 
-// /__agents — roster of the active session's subagents: label fields from
-// each meta.json sidecar; a three-state `state` (running/waiting/finished,
-// issue-244 — see st_subagent_state_str) from the subagent's own mtime
-// recency plus the parent transcript's Task-completion evidence; a legacy
-// `finished` boolean derived from `state`; started/updated from file
-// times. Drives the footer chips strip.
-fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
-    let empty = || {
-        serde_json::to_vec(&serde_json::json!({ "sid": "", "agents": [] }))
-            .map_err(|e| e.to_string())
-    };
-    let Some(session_path) = active_session_path(app)? else {
-        return empty();
-    };
-    let sid = session_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let empty_session = || {
-        serde_json::to_vec(&serde_json::json!({
-            "sid": sid,
-            "agents": [],
-            "mainModel": main_session_model(app, &session_path),
-            "mainProvider": projected_turns_provider_label(&session_path),
-        }))
-        .map_err(|e| e.to_string())
-    };
-    let to_ms = |t: std::time::SystemTime| -> i64 {
-        t.duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    };
-    if jsonl_completion_provider_for_path(&session_path) == Some(JsonlCompletionProvider::Codex) {
-        let now_ms = to_ms(std::time::SystemTime::now());
-        let mut agents: Vec<serde_json::Value> = Vec::new();
-        for (id, path, child) in codex_child_rollouts(&session_path) {
+// =====================================================================
+// Subagent spine (subagent-state-spine). The host-owned record of each
+// subagent's state, shaped like the turn-state spine (docs/spine.md):
+// one arbitration function gathers every input, diffs against the held
+// record, stamps source / reason / sinceMs on the rows that changed,
+// traces each transition, and emits `subagent-state-changed` only when
+// something the pane shows changed. /__agents serves the record.
+//
+// Before this, /__agents recomputed every row per fetch and the pane
+// learned of changes only from file signals; two inputs (the clock and
+// the parent transcript) sent none, so timed transitions and an interim
+// notice were invisible until something unrelated prodded a refetch
+// (2026-11-21 07:19:17Z: notice landed, no emit, chip stayed ● through
+// the pause). The tick below owns the clock; ParentScan owns the parent
+// read, once per change instead of once per fetch.
+// =====================================================================
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentState {
+    agent_id: String,
+    agent_type: String,
+    description: String,
+    tool_use_id: String,
+    // Workflow membership (the wf_… run dir), for pane grouping.
+    workflow_id: String,
+    model: String,
+    // "running" | "waiting" | "finished" (issue-244, st_subagent_state_str).
+    state: String,
+    // Derived from `state`; the footer's running-subagent count reads it.
+    finished: bool,
+    // Why a waiting row waits: "background-work" | "no-record" | "".
+    wait_reason: String,
+    started_at_ms: i64,
+    updated_at_ms: i64,
+    // Resumes the host saw (SubagentStarts beyond the first).
+    resumed_count: u64,
+    // Spine stamps: which caller last changed what the pane shows for this
+    // row, why, and when.
+    source: String,
+    reason: String,
+    since_ms: i64,
+    // What made a finished row finished: "notice" | "sidecar" |
+    // "stop-idle" | "idle" (Codex) | "". Feeds `reason`; not pane-visible.
+    #[serde(skip)]
+    finished_via: &'static str,
+}
+
+impl SubagentState {
+    // The fields the pane renders. A change here is a transition; a bare
+    // mtime or resumed-count move is not.
+    fn visible_eq(&self, other: &SubagentState) -> bool {
+        self.state == other.state
+            && self.wait_reason == other.wait_reason
+            && self.description == other.description
+            && self.model == other.model
+            && self.agent_type == other.agent_type
+            && self.workflow_id == other.workflow_id
+    }
+}
+
+// The parent transcript, read once per change. Keyed by (path, len,
+// mtime): a tick with no parent change costs no read and no scan. Results
+// of the two per-agent scans are memoized per (agent, latest start), since
+// the start ledger can move without the parent changing.
+#[derive(Default)]
+struct ParentScan {
+    key: Option<(PathBuf, u64, i64)>,
+    text: String,
+    per_agent: std::collections::HashMap<(String, Option<i64>), (bool, Option<i64>)>,
+    // Reads performed; tests pin that an unchanged file is not re-read.
+    reads: u64,
+}
+
+impl ParentScan {
+    fn sync(&mut self, path: &Path) {
+        let (len, mtime) = std::fs::metadata(path)
+            .ok()
+            .map(|md| {
+                (
+                    md.len(),
+                    md.modified().ok().and_then(system_time_ms).unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        let key = Some((path.to_path_buf(), len, mtime));
+        if self.key != key {
+            // A read failure degrades to "no parent evidence", which only
+            // pushes a row toward waiting, never toward a false finish.
+            self.text = std::fs::read_to_string(path).unwrap_or_default();
+            self.per_agent.clear();
+            self.key = key;
+            self.reads += 1;
+        }
+    }
+
+    // (finished per the parent's final notice, paused-at per its latest
+    // interim notice), both relative to the agent's latest start.
+    fn lookup(&mut self, agent_id: &str, last_start_ms: Option<i64>) -> (bool, Option<i64>) {
+        let key = (agent_id.to_string(), last_start_ms);
+        if let Some(v) = self.per_agent.get(&key) {
+            return *v;
+        }
+        let v = (
+            st_parent_task_finished_after(&self.text, agent_id, last_start_ms),
+            st_parent_interim_pause_after(&self.text, agent_id, last_start_ms),
+        );
+        self.per_agent.insert(key, v);
+        v
+    }
+}
+
+#[derive(Default)]
+struct SubagentSpine {
+    session_path: Option<PathBuf>,
+    agents: Vec<SubagentState>,
+    scan: ParentScan,
+}
+
+#[derive(Default)]
+struct SubagentSpineState(Mutex<SubagentSpine>);
+
+// How often the host re-reads the clock for the time-only transitions
+// (the recency window, the stop rule). Each tick costs a stat per
+// subagent transcript and arithmetic; the parent is re-read only when it
+// changed. A transition lands within one tick of its moment.
+const SUBAGENT_SPINE_TICK_MS: u64 = 5_000;
+
+// Why a row's visible state is what it is now, for the trace and the row.
+fn st_spine_reason(prev: Option<&SubagentState>, next: &SubagentState) -> String {
+    // Same state, different label (the model arriving with the first
+    // assistant record, a description change): a metadata move.
+    if prev.is_some_and(|p| p.state == next.state && p.wait_reason == next.wait_reason) {
+        return "metadata".to_string();
+    }
+    match next.state.as_str() {
+        "waiting" if next.wait_reason == "background-work" => "interim-notice".to_string(),
+        "waiting" => "recency".to_string(),
+        "finished" => {
+            if next.finished_via.is_empty() {
+                "completion".to_string()
+            } else {
+                next.finished_via.to_string()
+            }
+        }
+        _ => match prev {
+            None => "new".to_string(),
+            Some(p) if p.state == "waiting" || p.state == "finished" => "resume".to_string(),
+            Some(_) => "activity".to_string(),
+        },
+    }
+}
+
+// The diff. Rows whose visible fields are unchanged keep their stamps;
+// the rest are stamped with this caller's source, a derived reason, and
+// now. Returns the stamped rows and one trace line per transition
+// (removed rows included). A session change makes every row new.
+fn st_spine_apply(
+    prev: &[SubagentState],
+    mut next: Vec<SubagentState>,
+    session_changed: bool,
+    source: &str,
+    now_ms: i64,
+) -> (Vec<SubagentState>, Vec<String>) {
+    let mut transitions = Vec::new();
+    for row in next.iter_mut() {
+        let old = if session_changed {
+            None
+        } else {
+            prev.iter().find(|p| p.agent_id == row.agent_id)
+        };
+        match old {
+            Some(o) if o.visible_eq(row) => {
+                row.source = o.source.clone();
+                row.reason = o.reason.clone();
+                row.since_ms = o.since_ms;
+            }
+            _ => {
+                row.source = source.to_string();
+                row.reason = st_spine_reason(old, row);
+                row.since_ms = now_ms;
+                transitions.push(format!(
+                    "op=state agent={} from={} to={} waitReason={} source={} reason={}",
+                    row.agent_id,
+                    old.map_or("none", |o| o.state.as_str()),
+                    row.state,
+                    row.wait_reason,
+                    source,
+                    row.reason
+                ));
+            }
+        }
+    }
+    if !session_changed {
+        for p in prev {
+            if !next.iter().any(|n| n.agent_id == p.agent_id) {
+                transitions.push(format!(
+                    "op=state agent={} from={} to=gone source={}",
+                    p.agent_id, p.state, source
+                ));
+            }
+        }
+    }
+    (next, transitions)
+}
+
+// The gather step: every row of the active session, from the same inputs
+// the old per-fetch roster read, through the same pure rules. Unstamped;
+// st_spine_apply stamps.
+fn st_gather_subagent_rows<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    session_path: &Path,
+    scan: &mut ParentScan,
+    now_ms: i64,
+) -> Vec<SubagentState> {
+    let to_ms = |t: std::time::SystemTime| -> i64 { system_time_ms(t).unwrap_or(0) };
+    let mut agents: Vec<SubagentState> = Vec::new();
+    if jsonl_completion_provider_for_path(session_path) == Some(JsonlCompletionProvider::Codex) {
+        for (id, path, child) in codex_child_rollouts(session_path) {
             let Ok(md) = std::fs::metadata(&path) else {
                 continue;
             };
             let updated_at_ms = md.modified().map(to_ms).unwrap_or(0);
             let state = codex_child_state(&path, updated_at_ms, now_ms);
-            agents.push(serde_json::json!({
-                "agentId": id,
-                "agentType": child.nickname,
-                "description": codex_child_label(&child),
-                "toolUseId": "",
-                "workflowId": "",
-                "model": st_last_session_model(&path),
-                "state": state,
-                "finished": state == "finished",
-                "startedAtMs": md.created().map(to_ms).unwrap_or(updated_at_ms),
-                "updatedAtMs": updated_at_ms,
-            }));
+            agents.push(SubagentState {
+                agent_id: id,
+                agent_type: child.nickname.clone(),
+                description: codex_child_label(&child),
+                model: st_last_session_model(&path),
+                state: state.to_string(),
+                finished: state == "finished",
+                started_at_ms: md.created().map(to_ms).unwrap_or(updated_at_ms),
+                updated_at_ms,
+                finished_via: if state == "finished" { "idle" } else { "" },
+                ..Default::default()
+            });
         }
-        agents.sort_by_key(|a| a.get("startedAtMs").and_then(|v| v.as_i64()).unwrap_or(0));
-        let body = serde_json::json!({
-            "sid": sid,
-            "agents": agents,
-            "mainModel": main_session_model(app, &session_path),
-            "mainProvider": projected_turns_provider_label(&session_path),
-        });
-        return serde_json::to_vec(&body).map_err(|e| e.to_string());
+        agents.sort_by_key(|a| a.started_at_ms);
+        return agents;
     }
-    let files = st_subagent_files(&session_path);
+    let files = st_subagent_files(session_path);
     if files.is_empty() {
-        return empty_session();
+        return agents;
     }
-    // issue-244: one read of the parent transcript, reused for every row's
-    // parent-side completion check below — precedent for a full-session
-    // read with no mtime cache already exists (build_conversation_cache_entry
-    // reads the whole file too; that path caches, this one is small/rare
-    // enough by comparison — one roster poll per subagents-changed tick —
-    // that it doesn't need to). A read failure degrades to "no parent
-    // evidence found", which only ever pushes a row toward `waiting`
-    // instead of `finished` — conservative, never a false completion.
-    let session_text = std::fs::read_to_string(&session_path).unwrap_or_default();
-    let now_ms = to_ms(std::time::SystemTime::now());
+    scan.sync(session_path);
     let starts = read_subagent_starts(app);
+    // issue-478: a roster refresh is when a new brief becomes readable.
+    delegated_narrow_pending(app);
     let bindings = read_delegated_bindings(app);
-    let mut agents: Vec<serde_json::Value> = Vec::new();
     for sf in files {
         let Ok(md) = std::fs::metadata(&sf.jsonl_path) else {
             continue;
         };
         let updated_at_ms = md.modified().map(to_ms).unwrap_or(0);
         let started_at_ms = md.created().map(to_ms).unwrap_or(updated_at_ms);
-        let meta = st_read_subagent_meta(&sf.dir, &sf.agent_id).unwrap_or(serde_json::Value::Null);
+        let meta = st_read_subagent_meta_typed(&sf.dir, &sf.agent_id);
         let start_rec = starts.get(&sf.agent_id);
-        let parent_finished = st_roster_parent_finished(
-            bindings.bindings.contains_key(&sf.agent_id),
-            st_parent_task_finished_after(
-                &session_text,
-                &sf.agent_id,
-                start_rec.map(|r| r.last_start_ms),
-            ),
+        let last_start = start_rec.map(|r| r.last_start_ms);
+        let bound = bindings.bindings.contains_key(&sf.agent_id);
+        let (notice_finished, paused_at_ms) = scan.lookup(&sf.agent_id, last_start);
+        // issue-505: the parent's notice, or (foreground shape only) the
+        // sidecar's own flag — see st_sidecar_finished. A live binding
+        // still vetoes either.
+        let sidecar_finished = st_sidecar_finished(&meta.request_shape, meta.finished);
+        let parent_finished = st_roster_parent_finished(bound, notice_finished || sidecar_finished);
+        let state = st_subagent_state(
+            parent_finished,
+            bound,
+            last_start,
+            start_rec.map(|r| r.last_stop_ms).filter(|&s| s > 0),
+            paused_at_ms,
+            updated_at_ms,
+            now_ms,
         );
-        let state = st_subagent_state_str(parent_finished, updated_at_ms, now_ms);
-        agents.push(serde_json::json!({
-            "agentId": sf.agent_id,
-            "agentType": meta.get("agentType").and_then(|v| v.as_str()).unwrap_or(""),
-            "description": meta.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-            "toolUseId": meta.get("toolUseId").and_then(|v| v.as_str()).unwrap_or(""),
-            // Workflow membership (the wf_… run dir), for pane grouping.
-            "workflowId": sf.workflow_id.as_deref().unwrap_or(""),
-            "model": st_subagent_model(&sf.jsonl_path),
-            // Three-state truth (issue-244): "running" | "waiting" |
-            // "finished" — see st_subagent_state_str. `finished` is KEPT as
-            // a boolean, now derived from `state`, so pane builds that
-            // predate this field's introduction degrade gracefully.
-            "state": state,
-            "finished": state == "finished",
-            "startedAtMs": started_at_ms,
-            "updatedAtMs": updated_at_ms,
-            // Resumes the host saw (SubagentStarts beyond the first).
-            "resumedCount": start_rec.map(|r| r.starts.saturating_sub(1)).unwrap_or(0),
-        }));
+        let finished_via = if state != "finished" {
+            ""
+        } else if parent_finished && notice_finished {
+            "notice"
+        } else if parent_finished {
+            "sidecar"
+        } else {
+            "stop-idle"
+        };
+        agents.push(SubagentState {
+            agent_id: sf.agent_id.clone(),
+            agent_type: meta.agent_type,
+            description: meta.description,
+            tool_use_id: meta.tool_use_id,
+            workflow_id: sf.workflow_id.clone().unwrap_or_default(),
+            model: st_subagent_model(&sf.jsonl_path),
+            state: state.to_string(),
+            finished: state == "finished",
+            wait_reason: st_subagent_wait_reason(
+                state,
+                st_subagent_paused_now(paused_at_ms, updated_at_ms),
+            )
+            .to_string(),
+            started_at_ms,
+            updated_at_ms,
+            resumed_count: start_rec.map(|r| r.starts.saturating_sub(1)).unwrap_or(0),
+            finished_via,
+            ..Default::default()
+        });
     }
-    agents.sort_by_key(|a| a.get("startedAtMs").and_then(|v| v.as_i64()).unwrap_or(0));
+    agents.sort_by_key(|a| a.started_at_ms);
+    agents
+}
+
+// The arbitration point. Every caller names itself: "watcher" (a subagent
+// or parent transcript write), "hook" (SubagentStart / SubagentStop),
+// "tick" (the clock), "fetch" (/__agents). Returns whether anything the
+// pane shows changed, in which case `subagent-state-changed` was emitted.
+fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -> bool {
+    let Some(state) = app.try_state::<SubagentSpineState>() else {
+        return false;
+    };
+    let session_path = active_session_path(app).ok().flatten();
+    let now_ms = unix_now_ms();
+    let mut spine = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    let session_changed = session_path != spine.session_path;
+    let next = match session_path.as_ref() {
+        Some(p) => {
+            let mut scan = std::mem::take(&mut spine.scan);
+            let rows = st_gather_subagent_rows(app, p, &mut scan, now_ms);
+            spine.scan = scan;
+            rows
+        }
+        None => Vec::new(),
+    };
+    let (rows, transitions) = st_spine_apply(&spine.agents, next, session_changed, source, now_ms);
+    spine.session_path = session_path;
+    spine.agents = rows;
+    drop(spine);
+    for t in &transitions {
+        app.trace("subagents", t);
+    }
+    if transitions.is_empty() && !session_changed {
+        return false;
+    }
+    emit_replayable_signal(app, "subagent-state-changed");
+    true
+}
+
+// The clock as an input: the recency window and the stop rule move rows
+// with no file change, so a host tick re-arbitrates on time.
+fn start_subagent_spine_tick<R: tauri::Runtime>(app_handle: AppHandle<R>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(SUBAGENT_SPINE_TICK_MS));
+        refresh_subagent_spine(&app_handle, "tick");
+    });
+}
+
+// /__agents — the spine's record for the active session plus the main
+// session's model and provider for the footer line. Refreshes first (source
+// "fetch"), which is cheap: the parent is re-read only when it changed.
+fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
+    refresh_subagent_spine(app, "fetch");
+    let Some(state) = app.try_state::<SubagentSpineState>() else {
+        return Err("subagent spine not managed".to_string());
+    };
+    let (session_path, agents) = {
+        let spine = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        (spine.session_path.clone(), spine.agents.clone())
+    };
+    let Some(session_path) = session_path else {
+        return serde_json::to_vec(&serde_json::json!({ "sid": "", "agents": [] }))
+            .map_err(|e| e.to_string());
+    };
+    let provider = projected_turns_provider_label(&session_path);
+    let session_id =
+        SessionProvider::from_str(provider).and_then(|p| session_id_for_path(p, &session_path));
     let body = serde_json::json!({
-        "sid": sid,
+        "sid": session_path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+        "sessionId": session_id,
         "agents": agents,
         "mainModel": main_session_model(app, &session_path),
-        "mainProvider": projected_turns_provider_label(&session_path),
+        "mainProvider": provider,
     });
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
 
-// Session-size thresholds. Calibrated from observation: at ~21 MB the
-// agent pane became unusable; at ~5 MB earlier in the same session
-// everything was responsive. The middle band is a guess and worth
-// tightening once we have more data.
+#[cfg(test)]
+mod subagent_spine_tests {
+    use super::{st_spine_apply, st_spine_reason, ParentScan, SubagentState};
+
+    const NOW: i64 = 10_000_000_000;
+
+    fn row(id: &str, state: &str, wait_reason: &str) -> SubagentState {
+        SubagentState {
+            agent_id: id.to_string(),
+            agent_type: "general-purpose".to_string(),
+            description: "d".to_string(),
+            state: state.to_string(),
+            finished: state == "finished",
+            wait_reason: wait_reason.to_string(),
+            updated_at_ms: NOW - 1_000,
+            ..Default::default()
+        }
+    }
+
+    // The wire shape /__agents served before the spine, plus the stamps.
+    #[test]
+    fn row_serializes_with_the_existing_field_names_plus_stamps() {
+        let v = serde_json::to_value(row("a1", "waiting", "background-work")).unwrap();
+        let obj = v.as_object().unwrap();
+        for k in [
+            "agentId",
+            "agentType",
+            "description",
+            "toolUseId",
+            "workflowId",
+            "model",
+            "state",
+            "finished",
+            "waitReason",
+            "startedAtMs",
+            "updatedAtMs",
+            "resumedCount",
+            "source",
+            "reason",
+            "sinceMs",
+        ] {
+            assert!(obj.contains_key(k), "missing {}", k);
+        }
+        assert!(!obj.contains_key("finishedVia"));
+        assert_eq!(v["state"], "waiting");
+        assert_eq!(v["finished"], false);
+    }
+
+    #[test]
+    fn apply_stamps_a_state_change_and_not_an_mtime_move() {
+        let prev = {
+            let (rows, _) =
+                st_spine_apply(&[], vec![row("a1", "running", "")], false, "watcher", NOW);
+            rows
+        };
+        assert_eq!(prev[0].source, "watcher");
+        assert_eq!(prev[0].reason, "new");
+        assert_eq!(prev[0].since_ms, NOW);
+
+        // Same visible state, newer mtime: no transition, stamps carried.
+        let mut same = row("a1", "running", "");
+        same.updated_at_ms = NOW + 500;
+        let (rows, transitions) = st_spine_apply(&prev, vec![same], false, "tick", NOW + 1_000);
+        assert!(transitions.is_empty());
+        assert_eq!(rows[0].source, "watcher");
+        assert_eq!(rows[0].since_ms, NOW);
+
+        // The clock moved it to waiting: one transition, reason recency.
+        let (rows, transitions) = st_spine_apply(
+            &rows,
+            vec![row("a1", "waiting", "no-record")],
+            false,
+            "tick",
+            NOW + 120_000,
+        );
+        assert_eq!(transitions.len(), 1);
+        assert!(transitions[0].contains("from=running to=waiting"));
+        assert_eq!(rows[0].source, "tick");
+        assert_eq!(rows[0].reason, "recency");
+        assert_eq!(rows[0].since_ms, NOW + 120_000);
+    }
+
+    #[test]
+    fn apply_reports_removed_rows_and_a_session_change_makes_all_new() {
+        let (prev, _) = st_spine_apply(&[], vec![row("a1", "finished", "")], false, "fetch", NOW);
+        let (rows, transitions) = st_spine_apply(&prev, vec![], false, "watcher", NOW);
+        assert!(rows.is_empty());
+        assert_eq!(transitions.len(), 1);
+        assert!(transitions[0].contains("agent=a1 from=finished to=gone"));
+
+        let (rows, transitions) =
+            st_spine_apply(&prev, vec![row("a1", "finished", "")], true, "fetch", NOW);
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(rows[0].reason, "completion");
+        assert_eq!(rows[0].source, "fetch");
+    }
+
+    #[test]
+    fn reason_names_the_cause_of_each_state() {
+        let running = row("a1", "running", "");
+        let waiting_bg = row("a1", "waiting", "background-work");
+        let waiting_idle = row("a1", "waiting", "no-record");
+        let mut finished = row("a1", "finished", "");
+        assert_eq!(st_spine_reason(None, &running), "new");
+        assert_eq!(st_spine_reason(Some(&running), &running), "metadata");
+        assert_eq!(
+            st_spine_reason(Some(&waiting_idle), &waiting_bg),
+            "interim-notice"
+        );
+        assert_eq!(st_spine_reason(Some(&waiting_bg), &running), "resume");
+        assert_eq!(
+            st_spine_reason(Some(&running), &waiting_bg),
+            "interim-notice"
+        );
+        assert_eq!(st_spine_reason(Some(&running), &waiting_idle), "recency");
+        assert_eq!(st_spine_reason(Some(&running), &finished), "completion");
+        finished.finished_via = "sidecar";
+        assert_eq!(st_spine_reason(Some(&running), &finished), "sidecar");
+    }
+
+    // The parent is read once per (len, mtime); per-agent results are
+    // memoized until it changes.
+    #[test]
+    fn parent_scan_reads_once_per_change() {
+        let dir = std::env::temp_dir().join(format!("bram-spine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let notice = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>a1</task-id>\\n<status>completed</status>\\n<summary>done</summary>\\n</task-notification>\"},\"timestamp\":\"2026-11-20T23:08:00Z\"}\n";
+        std::fs::write(&path, notice).unwrap();
+        let mut scan = ParentScan::default();
+        scan.sync(&path);
+        assert_eq!(scan.reads, 1);
+        assert_eq!(scan.lookup("a1", None), (true, None));
+        assert_eq!(scan.lookup("a2", None), (false, None));
+        scan.sync(&path);
+        assert_eq!(scan.reads, 1, "unchanged file must not be re-read");
+        assert_eq!(
+            scan.per_agent.len(),
+            2,
+            "memo kept across an unchanged sync"
+        );
+
+        // A change: re-read, memo cleared, new content seen.
+        let interim = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>a2</task-id>\\n<status>completed</status>\\n<summary>Agent \\\"x\\\" is waiting on its own background work</summary>\\n</task-notification>\"},\"timestamp\":\"2026-11-20T23:09:00Z\"}\n";
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, interim.as_bytes()).unwrap();
+        drop(f);
+        scan.sync(&path);
+        assert_eq!(scan.reads, 2);
+        assert!(scan.per_agent.is_empty());
+        let (finished, paused) = scan.lookup("a2", None);
+        assert!(!finished);
+        assert_eq!(
+            paused,
+            Some(super::parse_iso_to_epoch_ms("2026-11-20T23:09:00Z").unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Session-size bands, in bytes on disk. They were calibrated in 29f4036d
+// (2026-06-03) on a pane that became unusable at ~21 MB because
+// /__session-turns parsed the whole file per refetch; that route is gone
+// (#214) and scripts/pane-age-health.py (2026-11-04) found size barely
+// moves pane slowness. What megabytes still measure is findability,
+// resume and search (and the indexer's reindex treadmill), so the bands
+// stay as data and the note below says so. Cost is the live context, in
+// `session_context_block` (session-context-host, decision note
+// 2026-11-23-session-size-is-data-context-is-the-trigger).
 const SESSION_SIZE_GREEN_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const SESSION_SIZE_AMBER_MAX_BYTES: u64 = 15 * 1024 * 1024;
 
@@ -50373,13 +55299,9 @@ fn read_session_size<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, S
     } else {
         "red"
     };
-    let provider_label = match current_provider(app) {
-        Some(SessionProvider::Codex) => "codex",
-        Some(SessionProvider::Claude) => "claude",
-        Some(SessionProvider::Opencode) => "opencode",
-        Some(SessionProvider::Antigravity) => "antigravity",
-        None => "unknown",
-    };
+    let provider_label = current_provider(app)
+        .map(session_provider_label)
+        .unwrap_or("unknown");
     // session-size-note-not-warning (Jon, 2026-10-04): size is information,
     // not a warning. Past the green band the note says why smaller sessions
     // help, and points at New session (exiting and typing `claude` by hand
@@ -50406,43 +55328,262 @@ fn read_session_size<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, S
         "thresholds": {
             "greenMaxBytes": SESSION_SIZE_GREEN_MAX_BYTES,
             "amberMaxBytes": SESSION_SIZE_AMBER_MAX_BYTES,
-        }
+        },
+        // session-context-host (#477 step 2): the live context, which is
+        // what a call costs; the bytes above are what the file weighs.
+        "context": session_context_block(app, provider_label),
     });
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
 
-fn session_size_status_row<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
-    let body = read_session_size(app)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    let state = body
-        .get("state")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let human_bytes = body
-        .get("humanBytes")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let provider = body
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let guidance = body.get("guidance").and_then(|v| v.as_str()).unwrap_or("");
-    serde_json::json!({
-        "signal": "Session size",
-        "level": match state {
-            "unknown" => "none",
-            _ => "ok",
-        },
-        "state": human_bytes,
-        "detail": if guidance.is_empty() {
-            format!("Active {} session is {}", provider, human_bytes)
+/// Where the current provider keeps the session the host reads live. The
+/// provider's row in `token_accounting::LIVE_PROVIDERS` says which kind of
+/// locator it takes; this builds that kind from the host's own knowledge of
+/// the active session. `None` for a provider not in the table.
+fn live_at_for<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider_label: &str,
+) -> Option<token_accounting::LiveAt> {
+    use token_accounting::{LiveAt, LiveLocate};
+    match token_accounting::live_provider(provider_label)?.locate {
+        LiveLocate::File => active_session_path(app).ok().flatten().map(LiveAt::File),
+        LiveLocate::SessionId => opencode_live_session_cell()
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(LiveAt::SessionId),
+        LiveLocate::Project => project_root(Some(app)).map(LiveAt::Project),
+    }
+}
+
+/// The live-context block of `/__session-size`, also the payload of the
+/// `session-context-changed` event (session-context-host, #477 step 2).
+/// Null for a provider the live reader doesn't know or a session with no
+/// calls yet.
+///
+/// `state` is `suggest` once `tokens` has reached the project's
+/// `sessions.suggestAtContextTokens` (0 turns it off), else `note`. The
+/// boundary reading comes from the claim ledger: an item begun, committed,
+/// dropped or given feedback is a natural pause, and the growth since the
+/// last one is what a fresh session there would have avoided.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionContextBlock {
+    /// `<provider>:<id>`, the spelling `/__token-accounting?session=` takes;
+    /// empty when the host can't name the session. The pane ignores a
+    /// pushed reading whose session isn't the one on its footer.
+    session: String,
+    last_call_at_ms: i64,
+    tokens: u64,
+    floor: u64,
+    peak: u64,
+    compactions: usize,
+    calls: usize,
+    since_boundary_tokens: u64,
+    since_boundary_calls: usize,
+    boundary_at_ms: i64,
+    model: String,
+    suggest_tokens: u64,
+    suggest_basis: token_accounting::SuggestBasis,
+    state: &'static str,
+    /// Calls per turn and per active hour; null below two calls.
+    pace: Option<token_accounting::Pace>,
+}
+
+/// The project's `sessions` settings that decide the suggestion threshold:
+/// the share, the legacy absolute, and the effective per-provider fallback.
+fn suggest_settings<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> (Option<u8>, Option<u64>, BTreeMap<String, u64>) {
+    let sessions = project_root(Some(app))
+        .and_then(|root| load_project_config(&root))
+        .and_then(|c| c.sessions);
+    suggest_settings_from(sessions.as_ref())
+}
+
+fn suggest_settings_from(
+    sessions: Option<&SessionsConfig>,
+) -> (Option<u8>, Option<u64>, BTreeMap<String, u64>) {
+    (
+        sessions.and_then(|s| s.suggest_at_context_share),
+        sessions.and_then(|s| s.suggest_at_context_tokens),
+        token_accounting::effective_compaction_fallback(
+            sessions.and_then(|s| s.compaction_point_by_provider.as_ref()),
+        ),
+    )
+}
+
+fn session_context_key<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider_label: &str,
+) -> Option<String> {
+    let provider = current_provider(app)?;
+    let id = live_session_id(app, provider)?;
+    Some(format!("{provider_label}:{id}"))
+}
+
+fn session_context_block<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider_label: &str,
+) -> serde_json::Value {
+    let Some(at) = live_at_for(app, provider_label) else {
+        return serde_json::Value::Null;
+    };
+    let Some(lc) = token_accounting::live_context(provider_label, &at) else {
+        return serde_json::Value::Null;
+    };
+    let windows = worklist_state_open(app)
+        .and_then(|conn| {
+            worklist_state::claims_overlapping(&conn, lc.first_at_ms, lc.last_at_ms).ok()
+        })
+        .unwrap_or_default();
+    let (since_tokens, since_calls, boundary_at_ms) =
+        token_accounting::since_boundary(&lc.timeline, &windows);
+    let (share, legacy, fallback) = suggest_settings(app);
+    let cached = token_accounting::compaction_points_cached();
+    let resolution = token_accounting::resolve_suggest(
+        share,
+        legacy,
+        provider_label,
+        &lc.model,
+        cached.as_deref(),
+        lc.context_window,
+        &fallback,
+    );
+    let suggest_tokens = resolution.tokens;
+    let block = SessionContextBlock {
+        session: session_context_key(app, provider_label).unwrap_or_default(),
+        last_call_at_ms: lc.last_at_ms,
+        tokens: lc.tokens,
+        floor: lc.floor,
+        peak: lc.peak,
+        compactions: lc.compactions,
+        calls: lc.calls,
+        since_boundary_tokens: since_tokens,
+        since_boundary_calls: since_calls,
+        boundary_at_ms,
+        model: lc.model,
+        suggest_tokens,
+        suggest_basis: resolution.basis,
+        state: if suggest_tokens > 0 && lc.tokens >= suggest_tokens {
+            "suggest"
         } else {
-            guidance.to_string()
+            "note"
         },
-        "seen": format_iso_utc_ms(unix_now_ms()),
-    })
+        pace: lc.pace,
+    };
+    serde_json::to_value(block).unwrap_or(serde_json::Value::Null)
+}
+
+/// Emit `session-context-changed` with the active session's block, after a
+/// main-thread turn end has been sampled. Replayable, so a pane that loads
+/// later picks the last reading up through `/__event/latest`.
+fn emit_session_context_changed<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let Some(provider_label) = current_provider(app).map(session_provider_label) else {
+        return;
+    };
+    let block = session_context_block(app, provider_label);
+    if block.is_null() {
+        return;
+    }
+    emit_replayable_payload(app, "session-context-changed", block);
+}
+
+/// The payload for a session change: the block when the new session has
+/// calls, else `{ session, tokens: null }` so the pane drops the previous
+/// session's reading. `None` when the host can't name the session.
+fn session_context_change_payload<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider_label: &str,
+) -> Option<serde_json::Value> {
+    let block = session_context_block(app, provider_label);
+    if !block.is_null() {
+        return Some(block);
+    }
+    let session = session_context_key(app, provider_label)?;
+    Some(serde_json::json!({ "session": session, "tokens": null }))
+}
+
+/// Emit `session-context-changed` when the ACTIVE session changes (a
+/// resume or a new session adopted), so a replayed reading for the old
+/// session never stands in for the new one.
+fn emit_session_context_for_session_change<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let Some(provider_label) = current_provider(app).map(session_provider_label) else {
+        return;
+    };
+    let Some(payload) = session_context_change_payload(app, provider_label) else {
+        return;
+    };
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "session-context",
+            &format!(
+                "op=session-change session={} tokens={}",
+                payload["session"].as_str().unwrap_or(""),
+                payload["tokens"]
+            ),
+        );
+    }
+    emit_replayable_payload(app, "session-context-changed", payload);
+}
+
+#[cfg(test)]
+mod session_context_wire_tests {
+    use super::*;
+
+    #[test]
+    fn session_context_block_names_its_session_in_the_wire_shape() {
+        let block = SessionContextBlock {
+            session: "claude:abc-123".to_string(),
+            last_call_at_ms: 123456,
+            tokens: 1,
+            floor: 2,
+            peak: 3,
+            compactions: 4,
+            calls: 5,
+            since_boundary_tokens: 6,
+            since_boundary_calls: 7,
+            boundary_at_ms: 8,
+            model: "m".to_string(),
+            suggest_tokens: 9,
+            suggest_basis: token_accounting::SuggestBasis {
+                kind: token_accounting::SuggestBasisKind::Default,
+                point: 967_000,
+                share: 40,
+                source: "claude".to_string(),
+            },
+            state: "note",
+            pace: token_accounting::pace_of(&[0, 10_000, 20_000, 30_000, 630_000]),
+        };
+        let v = serde_json::to_value(block).unwrap();
+        assert_eq!(v["session"], "claude:abc-123");
+        assert_eq!(v["lastCallAtMs"], 123456);
+        assert_eq!(v["pace"]["callsPerTurn"], 2.5);
+        assert_eq!(v["pace"]["activeMs"], 30_000);
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "boundaryAtMs",
+                "calls",
+                "compactions",
+                "floor",
+                "lastCallAtMs",
+                "model",
+                "pace",
+                "peak",
+                "session",
+                "sinceBoundaryCalls",
+                "sinceBoundaryTokens",
+                "state",
+                "suggestBasis",
+                "suggestTokens",
+                "tokens"
+            ]
+        );
+    }
 }
 
 // (delete-phase tranche 1, #214: /__session-turns and its dedicated
@@ -51173,7 +56314,7 @@ fn send_ledger_tail_fragment(preview: &str) -> String {
 // send_ledger_payload_in_tail_detail for the basis.
 #[cfg(test)]
 fn send_ledger_payload_in_tail_of(tail: &str, preview: &str) -> bool {
-    send_ledger_payload_in_composer_of(tail, preview).0
+    send_ledger_payload_in_composer_of(tail, preview, "").0
 }
 
 // interrupted-banner-verifies-restore: tail-contains is NOT composer-holds.
@@ -51186,16 +56327,64 @@ fn send_ledger_payload_in_tail_of(tail: &str, preview: &str) -> bool {
 // an echo above an empty composer classifies `echo-only` and does not
 // latch. No marker at all (TUI shape drift) falls back to the old
 // whole-tail behavior rather than never latching, and says so.
-fn send_ledger_payload_in_composer_of(tail: &str, preview: &str) -> (bool, &'static str) {
+// esc-strand-missed-arrow-in-message: a marker inside the message is not the
+// composer. The tail is collapsed (no line breaks), so a marker can't be
+// anchored to a row; the 2026-11-26 01:59 approval carried `dd0ddf62 ->
+// search`, whose `> ` was taken as the composer's start and read a real
+// restore as echo-only. A candidate marker is skipped when the text around it
+// (SEND_LEDGER_MARKER_CONTEXT chars each side) appears in what was sent:
+// that marker is the message's own text. The real composer marker sits among
+// rules, status text or the end of an echo, which the message doesn't hold.
+// Rows were the first plan, but the host keeps no rendered screen (the
+// esc-capture grid is the parent webview's xterm, app/main.js).
+// Markers, from docs/agent-specimens/: Claude `❯ `; Codex `› ` (today) and
+// `│ > ` (older builds); Antigravity a bare `>` on its own row. OpenCode's
+// composer is a `┃ ` box whose LAST row is `┃ Build · <model>`, below the
+// text, so a `┃ ` marker would put the start after the message; OpenCode
+// stays on the no-marker fallback.
+const SEND_LEDGER_COMPOSER_MARKERS: [&str; 4] = ["│ > ", "❯ ", "› ", "> "];
+const SEND_LEDGER_MARKER_CONTEXT: usize = 8;
+
+fn send_ledger_marker_is_message_text(tail: &str, at: usize, marker: &str, sent: &str) -> bool {
+    if sent.is_empty() {
+        return false;
+    }
+    let lo = tail[..at]
+        .char_indices()
+        .rev()
+        .nth(SEND_LEDGER_MARKER_CONTEXT - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let after = at + marker.len();
+    let hi = tail[after..]
+        .char_indices()
+        .nth(SEND_LEDGER_MARKER_CONTEXT)
+        .map(|(i, _)| after + i)
+        .unwrap_or(tail.len());
+    sent.contains(&tail[lo..hi])
+}
+
+fn send_ledger_payload_in_composer_of(
+    tail: &str,
+    preview: &str,
+    sent: &str,
+) -> (bool, &'static str) {
     let frag_owned = send_ledger_tail_fragment(preview);
     let frag = frag_owned.trim();
     if frag.is_empty() {
         return (false, "empty-preview");
     }
-    const MARKERS: [&str; 3] = ["│ > ", "❯ ", "> "];
+    // Collapse what was sent the way the tail is collapsed, so the context
+    // windows compare like with like. An entry with no payload falls back to
+    // its preview.
+    let sent_src = if sent.is_empty() { preview } else { sent };
+    let sent_collapsed = collapse_tail(sent_src.as_bytes(), usize::MAX);
     let mut start: Option<usize> = None;
-    for m in MARKERS {
-        if let Some(i) = tail.rfind(m) {
+    for m in SEND_LEDGER_COMPOSER_MARKERS {
+        for (i, _) in tail.match_indices(m) {
+            if send_ledger_marker_is_message_text(tail, i, m, &sent_collapsed) {
+                continue;
+            }
             let cand = i + m.len();
             if start.map(|s| cand > s).unwrap_or(true) {
                 start = Some(cand);
@@ -51222,12 +56411,12 @@ fn send_ledger_payload_in_composer_of(tail: &str, preview: &str) -> (bool, &'sta
     }
 }
 
-fn send_ledger_payload_in_tail(preview: &str) -> bool {
-    send_ledger_payload_in_tail_detail(preview).0
+fn send_ledger_payload_in_tail(preview: &str, sent: &str) -> bool {
+    send_ledger_payload_in_tail_detail(preview, sent).0
 }
 
-fn send_ledger_payload_in_tail_detail(preview: &str) -> (bool, &'static str) {
-    send_ledger_payload_in_composer_of(&pty_tail_snippet(400), preview)
+fn send_ledger_payload_in_tail_detail(preview: &str, sent: &str) -> (bool, &'static str) {
+    send_ledger_payload_in_composer_of(&pty_tail_snippet(400), preview, sent)
 }
 
 // issue-372 ask 2, step A: the /__send-ledger row shape, pulled out of the
@@ -51240,7 +56429,8 @@ fn send_ledger_payload_in_tail_detail(preview: &str) -> (bool, &'static str) {
 // rotated trace archives can never answer (they only ever recorded this
 // value at the 60s/120s verdict, never at T+200ms).
 fn send_ledger_entry_to_json(e: &SendLedgerEntry) -> serde_json::Value {
-    let (payload_in_tail, payload_in_tail_basis) = send_ledger_payload_in_tail_detail(&e.preview);
+    let (payload_in_tail, payload_in_tail_basis) =
+        send_ledger_payload_in_tail_detail(&e.preview, &e.payload);
     serde_json::json!({
         "id": e.id,
         "kind": e.kind,
@@ -51291,7 +56481,7 @@ mod send_ledger_payload_in_tail_tests {
     // the last marker) must.
     #[test]
     fn transcript_echo_above_an_empty_composer_does_not_latch() {
-        use super::send_ledger_payload_in_composer_of as c;
+        let c = |t: &str, p: &str| super::send_ledger_payload_in_composer_of(t, p, "");
         let echo_only = "> Now can you render it as a PDF? ⎿ Interrupted · nothing staged │ > ";
         assert_eq!(
             c(echo_only, "Now can you render it as a PDF?"),
@@ -51311,6 +56501,62 @@ mod send_ledger_payload_in_tail_tests {
                 "Now can you render it as a PDF"
             ),
             (true, "tail-fallback")
+        );
+    }
+
+    // esc-strand-missed-arrow-in-message: the 2026-11-26 01:59 approval. Its
+    // feedback held `dd0ddf62 -> search`; the `> ` of the arrow was taken as
+    // the composer's start, so a message genuinely back in the composer read
+    // echo-only (trace basis=echo-only, no notice, no stale-input latch).
+    #[test]
+    fn a_marker_inside_the_message_is_not_the_composer() {
+        use super::send_ledger_payload_in_composer_of as c;
+        let sent = r#"approved: {"items":[{"id":"growth-guard-comment-after-call-fix","feedback":" The suspect is the tooltip wrapper dd0ddf62 -> search history and xmljui map","gate":"to apply"}]}"#;
+        let preview: String = sent.chars().take(60).collect();
+        let restored = super::collapse_tail(
+            format!(
+                "⎿ Interrupted · What should Claude do instead?\n────────────\n❯ {}\n────────────\n  ⏵⏵ accept edits on",
+                sent
+            )
+            .as_bytes(),
+            400,
+        );
+        assert_eq!(c(&restored, &preview, sent), (true, "composer"));
+        // Without the sent text (the old predicate's knowledge) the arrow
+        // still fools it: this is the bug, kept as the contrast.
+        assert_eq!(c(&restored, &preview, ""), (false, "echo-only"));
+
+        // The same message echoed above an EMPTY composer stays echo-only:
+        // the 66228b35 guarantee holds with an arrow in the message.
+        let echo = super::collapse_tail(
+            format!(
+                "> {}\n⎿ Interrupted\n────────────\n❯ \n────────────\n  ? for shortcuts",
+                sent
+            )
+            .as_bytes(),
+            400,
+        );
+        assert_eq!(c(&echo, &preview, sent), (false, "echo-only"));
+
+        // A quoted line and a `❯` inside the message, restored.
+        let quoted = "Please fix this:\n> the old line\nand ❯ the prompt glyph too";
+        let qprev: String = quoted.chars().take(60).collect();
+        let qtail = super::collapse_tail(format!("──────\n❯ {}\n──────", quoted).as_bytes(), 400);
+        assert_eq!(c(&qtail, &qprev, quoted), (true, "composer"));
+
+        // Codex's composer marker today is `› ` (docs/agent-specimens/codex).
+        let codex_tail = super::collapse_tail(
+            "• Working (1s • esc to interrupt)\n\n› compare a -> b please\n\n  GPT-6-Astra high"
+                .as_bytes(),
+            400,
+        );
+        assert_eq!(
+            c(
+                &codex_tail,
+                "compare a -> b please",
+                "compare a -> b please"
+            ),
+            (true, "composer")
         );
     }
 }
@@ -51975,6 +57221,27 @@ mod send_ledger_rebuilt_corpus_tests {
     }
 }
 
+/// esc-notice-skips-tool-results: Claude writes each tool result as a
+/// `type: "user"` record whose content is all `tool_result` blocks. It is
+/// not a message the user sent, so it neither lands a send nor counts as
+/// the last user turn an Esc interrupted (demo 2026-11-26 07:45:
+/// `op=aborted-skip reason=not-last-user-turn` after an Esc mid-tool-call).
+/// Claude only: Codex's tool output is `function_call_output`, which the
+/// delivery matcher already ignores.
+fn claude_record_is_tool_results_only(r: &serde_json::Value) -> bool {
+    let Some(blocks) = r
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+    else {
+        return false;
+    };
+    !blocks.is_empty()
+        && blocks
+            .iter()
+            .all(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+}
+
 fn send_ledger_line_delivers(line: &str) -> Option<bool> {
     let Ok(r) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
         return None;
@@ -51986,7 +57253,7 @@ fn send_ledger_line_delivers(line: &str) -> Option<bool> {
     };
     match r.get("type").and_then(|v| v.as_str()) {
         Some("user") => {
-            if is_synthetic(&r) {
+            if is_synthetic(&r) || claude_record_is_tool_results_only(&r) {
                 return None;
             }
             Some(false)
@@ -53671,9 +58938,11 @@ mod project_managed_tests {
 #[cfg(test)]
 mod repo_startup_greeting_tests {
     use super::{
-        claim_repo_startup_greeting, persist_repo_startup_greeting_projected,
-        repo_startup_greeting_marker_path, repo_startup_greeting_turn, RepoStartupGreetingClaim,
-        REPO_STARTUP_GREETING, REPO_STARTUP_GREETING_MARKER_SCHEMA,
+        cap_greeting_text, claim_repo_startup_greeting, compose_repo_authored_greeting,
+        greeting_rel_path_refusal, persist_repo_startup_greeting_projected,
+        repo_startup_greeting_marker_path, repo_startup_greeting_turn_from,
+        RepoStartupGreetingClaim, REPO_AUTHORED_GREETING_MAX_BYTES, REPO_STARTUP_GREETING,
+        REPO_STARTUP_GREETING_MARKER_SCHEMA,
     };
 
     fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -53760,7 +59029,9 @@ mod repo_startup_greeting_tests {
 
     #[test]
     fn greeting_is_a_bram_owned_assistant_projection_not_a_user_turn() {
-        let turn = repo_startup_greeting_turn();
+        // freestyle-mode-host: the mode lookup picks the copy; the projection
+        // is pinned on the approved workflow copy directly.
+        let turn = repo_startup_greeting_turn_from(REPO_STARTUP_GREETING, "");
         assert_eq!(turn["role"].as_str(), Some("assistant"));
         assert_eq!(turn["bramOwned"].as_bool(), Some(true));
         assert_eq!(
@@ -53768,6 +59039,112 @@ mod repo_startup_greeting_tests {
             Some(REPO_STARTUP_GREETING)
         );
         assert!(turn.get("user").is_none());
+    }
+
+    // repo-authored-first-run-greeting: the frame is Bram's fixed copy; the
+    // repo's text follows it, trimmed, in one message.
+    #[test]
+    fn repo_authored_frame_names_the_project_and_quotes_the_repo() {
+        assert_eq!(
+            compose_repo_authored_greeting("Bram Studio", "Welcome to the studio.\n"),
+            "Hello — this is the agent that comes with **Bram Studio**. Its makers left you this introduction:\n\nWelcome to the studio."
+        );
+    }
+
+    // Containment is judged by spelling, so the Windows cases run (and fail
+    // meaningfully) on every platform.
+    #[test]
+    fn greeting_file_containment_rejects_escapes_on_every_platform() {
+        for (rel, why) in [
+            ("/etc/motd", "absolute"),
+            ("/c/Users/jon/x.md", "absolute"),
+            ("C:/Users/jon/x.md", "drive-colon"),
+            ("C:\\Users\\jon\\x.md", "backslash"),
+            ("docs\\welcome.md", "backslash"),
+            ("../outside.md", "dot-segment"),
+            ("docs/../../outside.md", "dot-segment"),
+            ("./docs/welcome.md", "dot-segment"),
+            ("", "empty"),
+            ("   ", "empty"),
+        ] {
+            assert_eq!(greeting_rel_path_refusal(rel), Some(why), "case: {:?}", rel);
+        }
+        assert_eq!(greeting_rel_path_refusal("docs/welcome.md"), None);
+        assert_eq!(greeting_rel_path_refusal("WELCOME.md"), None);
+    }
+
+    #[test]
+    fn greeting_cap_truncates_at_a_char_boundary() {
+        // One ASCII byte first, so the cap lands mid-"é" and must back off.
+        let text = format!("a{}", "é".repeat(REPO_AUTHORED_GREETING_MAX_BYTES));
+        let (capped, truncated) = cap_greeting_text(&text);
+        assert!(truncated);
+        assert_eq!(capped.len(), REPO_AUTHORED_GREETING_MAX_BYTES - 1);
+        assert!(
+            capped[1..].chars().all(|c| c == 'é'),
+            "no split char survives"
+        );
+        let (same, t2) = cap_greeting_text("short");
+        assert_eq!((same.as_str(), t2), ("short", false));
+    }
+
+    // doorway-stage-a-repo-prompt: a request can only name a declared
+    // prompt; the words always come from a committed repo file.
+    #[test]
+    fn doorway_prompt_resolves_only_declared_contained_files() {
+        use super::{doorway_prompt_name_ok, doorway_prompt_text, DOORWAY_PROMPT_MAX_BYTES};
+        let root = std::env::temp_dir().join(format!("bram-doorway-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join(".bram.json"),
+            r#"{"prompts":{
+                "get-me-going":{"file":"docs/go.md"},
+                "escape":{"file":"../outside.md"},
+                "gone":{"file":"docs/none.md"},
+                "big":{"file":"docs/big.md"},
+                "blank":{"file":"docs/blank.md"}
+            }}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/go.md"), "  Start the server.\n").unwrap();
+        std::fs::write(
+            root.join("docs/big.md"),
+            "x".repeat(DOORWAY_PROMPT_MAX_BYTES + 1),
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/blank.md"), "\n\n").unwrap();
+        assert_eq!(
+            doorway_prompt_text(&root, "get-me-going"),
+            Ok("Start the server.".to_string())
+        );
+        assert_eq!(doorway_prompt_text(&root, "nope"), Err("unknown-prompt"));
+        assert_eq!(doorway_prompt_text(&root, "escape"), Err("refused-path"));
+        assert_eq!(doorway_prompt_text(&root, "gone"), Err("missing-file"));
+        assert_eq!(doorway_prompt_text(&root, "big"), Err("too-large"));
+        assert_eq!(doorway_prompt_text(&root, "blank"), Err("empty"));
+        assert_eq!(doorway_prompt_text(&root, "Get Me Going"), Err("bad-name"));
+        assert_eq!(doorway_prompt_text(&root, "docs/go.md"), Err("bad-name"));
+        assert!(doorway_prompt_name_ok("a-1"));
+        assert!(!doorway_prompt_name_ok(""));
+        assert!(!doorway_prompt_name_ok(&"a".repeat(41)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prompts_is_a_team_settings_key() {
+        assert!(super::TEAM_SETTINGS_KEYS.contains(&"prompts"));
+    }
+
+    // A committed `.bram.json` must not suppress the greeting it declares;
+    // only Setup's acknowledgement artifact means "managed" for such a repo.
+    #[test]
+    fn declaring_a_greeting_keeps_settings_from_meaning_managed() {
+        use super::repo_managed_for_greeting;
+        assert!(!repo_managed_for_greeting(true, true, false));
+        assert!(repo_managed_for_greeting(true, true, true));
+        assert!(repo_managed_for_greeting(false, true, false));
+        assert!(!repo_managed_for_greeting(false, false, false));
     }
 }
 
@@ -55453,7 +60830,7 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                 // keys on it too (#306).
                 // esc-abort-stale-input-latch-unverified: was an inline copy;
                 // now the shared predicate the abort branch uses too.
-                let payload_in_tail = send_ledger_payload_in_tail(&entry.preview);
+                let payload_in_tail = send_ledger_payload_in_tail(&entry.preview, &entry.payload);
                 {
                     let tail = pty_tail_snippet(400);
                     let last_out = LAST_PTY_OUTPUT_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -55705,7 +61082,7 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                             // the terminal input" (basis=echo-only is exactly
                             // that false claim, caught and not latched).
                             let (payload_in_tail, basis) =
-                                send_ledger_payload_in_tail_detail(&entry.preview);
+                                send_ledger_payload_in_tail_detail(&entry.preview, &entry.payload);
                             if payload_in_tail {
                                 set_stale_terminal_input_latched_at(now);
                             }
@@ -55898,9 +61275,16 @@ fn send_ledger_status_rows() -> Vec<serde_json::Value> {
     let injected = ledger.iter().filter(|e| e.state == "injected").count();
     let landed = ledger.iter().filter(|e| e.state == "landed").count();
     let stranded = ledger.iter().filter(|e| e.state == "stranded").count();
+    // A stranded send that was already retried has been dealt with; only an
+    // unretried one is a message the user may need to send again.
+    let stranded_open = ledger
+        .iter()
+        .filter(|e| e.state == "stranded" && !e.retried)
+        .count();
     rows.push(serde_json::json!({
         "signal": "Send ledger",
-        "level": if stranded > 0 { "warn" } else if landed > 0 { "ok" } else { "none" },
+        "level": if stranded_open > 0 { "warn" } else if landed > 0 { "ok" } else { "none" },
+        "action": "Send the stranded message again",
         "state": format!("{} landed / {} in flight / {} stranded", landed, injected, stranded),
         "detail": format!(
             "ledger-driven Esc recovery; auto-resend trust-gated off by default; {} entries tracked this run",
@@ -55924,9 +61308,10 @@ fn send_ledger_status_rows() -> Vec<serde_json::Value> {
             "signal": format!("Send {}", entry.id),
             "level": match entry.state {
                 "landed" => "ok",
-                "stranded" => "warn",
+                "stranded" if !entry.retried => "warn",
                 _ => "none",
             },
+            "action": "Send the message again",
             "state": state_label,
             "detail": format!(
                 "{}{} — {} · injected {}s ago",
@@ -57259,7 +62644,7 @@ fn try_incremental_projected_turns<R: tauri::Runtime>(
     if update_ledger {
         update_send_ledger_from_slice(app, &text, text_base_offset, None);
     }
-    let mut tail_turns = st_parse_lines_to_turns(&text);
+    let mut tail_turns = st_parse_lines_to_turns_in(&text, project_root(Some(app)).as_deref());
     project_user_turns(app, &mut tail_turns);
     st_tag_agent_tool_entries(path, &mut tail_turns);
     st_report_orphan_subagents(app, path, &tail_turns);
@@ -57502,7 +62887,7 @@ fn read_projected_turns<R: tauri::Runtime>(
         update_send_ledger(app, &text, None);
     }
     let parse_started = std::time::Instant::now();
-    let mut turns = st_parse_lines_to_turns(&text);
+    let mut turns = st_parse_lines_to_turns_in(&text, project_root(Some(app)).as_deref());
     let parse_ms = parse_started.elapsed().as_millis();
     let project_started = std::time::Instant::now();
     project_user_turns(app, &mut turns);
@@ -57859,6 +63244,113 @@ fn repo_tree_rows_with_lazy(paths: &[String], lazy: &[String]) -> Vec<serde_json
     rows
 }
 
+// files-tab-without-git: the most files the Files tab lists from a folder
+// with no repository, which has no ignore list to trim the walk.
+const REPO_TREE_PLAIN_CAP: usize = 5000;
+
+// files-tab-without-git: a folder with no repository has no `git ls-files`,
+// so walk it. Relative paths with `/` separators, sorted; skips `.git` and
+// Bram's and the Finder's entries (`bram_entry_name`). Symlinks are listed,
+// never followed. Stops at `cap` files and says whether it did.
+fn plain_folder_paths(root: &Path, cap: usize) -> (Vec<String>, bool) {
+    let mut paths: Vec<String> = Vec::new();
+    let mut capped = false;
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    'walk: while let Some((dir, rel)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for e in entries {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == ".git" || bram_entry_name(&name) {
+                continue;
+            }
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", rel, name)
+            };
+            match e.file_type() {
+                Ok(t) if t.is_dir() => subdirs.push((e.path(), child_rel)),
+                Ok(_) => {
+                    if paths.len() >= cap {
+                        capped = true;
+                        break 'walk;
+                    }
+                    paths.push(child_rel);
+                }
+                Err(_) => {}
+            }
+        }
+        // Reversed so the stack visits subfolders in name order.
+        stack.extend(subdirs.into_iter().rev());
+    }
+    paths.sort();
+    (paths, capped)
+}
+
+#[cfg(test)]
+mod plain_folder_paths_tests {
+    use super::plain_folder_paths;
+
+    fn plain_folder(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bram-plain-folder-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for rel in [
+            "README.md",
+            "data/survey.csv",
+            "scripts/summarize.py",
+            ".bram/x",
+            ".DS_Store",
+        ] {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn plain_folder_paths_lists_the_users_files_sorted() {
+        let dir = plain_folder("list");
+        let (paths, capped) = plain_folder_paths(&dir, 5000);
+        assert_eq!(
+            paths,
+            vec!["README.md", "data/survey.csv", "scripts/summarize.py"]
+        );
+        assert!(!capped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_folder_paths_stops_at_the_cap() {
+        let dir = plain_folder("cap");
+        let (paths, capped) = plain_folder_paths(&dir, 2);
+        assert_eq!(paths.len(), 2);
+        assert!(capped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_folder_paths_skips_dot_git() {
+        let dir = plain_folder("git");
+        for rel in [".git/HEAD", ".git/objects/ab/cdef"] {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+        }
+        let (paths, capped) = plain_folder_paths(&dir, 5000);
+        assert!(paths.iter().all(|p| !p.starts_with(".git")));
+        assert_eq!(paths.len(), 3);
+        assert!(!capped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 const REPO_GREP_CAP: usize = 200;
 const REPO_GREP_PER_FILE: usize = 20;
 const REPO_GREP_WINDOW: usize = 60;
@@ -58110,7 +63602,8 @@ const ENHANCE_SIDECAR_LEGACY_REL: &str = ".claude/xmlui-desktop-conventions.md";
 // opening "This repo is driven through Bram. The canonical worklist gate" is
 // load-bearing: codex_startup_context_text and the transcript bootstrap
 // markers recognize Bram's text by it, and agents_md_has_worklist_gate_intro
-// keys on its first sentence and `resources/worklist.json`.
+// keys on its first sentence and `.bram/worklist.json` (or the old
+// `resources/worklist.json`), and rejects the old intent/result paths.
 const ENHANCE_CODEX_AGENTS_REL: &str = "AGENTS.md";
 const ENHANCE_CODEX_BUNDLE_REL: &str = "shell/codex-startup-instructions.md";
 const ENHANCE_HOOK_SCRIPT_REL: &str = ".claude/hooks/claude-worklist-guard.py";
@@ -58182,7 +63675,8 @@ route worklist-commit with body {ids, message}; the host stages only those \
 items files, commits, AND prunes them, so do not run raw git add/commit and do \
 not prune by hand. The exact routes, intent/result shapes, opt-out, and \
 transition rules are canonical in .claude/bram-conventions.md (relative to the \
-project root). Do not duplicate or guess those details from this abbreviated \
+project root; in the Bram source repo, which has no such file, read \
+app/__shell/conventions.md instead). Do not duplicate or guess those details from this abbreviated \
 instruction.";
 // This and the *_REL consts below are relative to Bram's state folder
 // (resource_relative_path / project_resource_path), not the project root.
@@ -59848,6 +65342,125 @@ mod skill_frontmatter_tests {
     }
 }
 
+// context-stack-viewer: the sending view of a session (src/context_stack.rs).
+// The file resolves the way /__turns resolves it: no id is the active
+// session (or the given provider's latest), an id is looked up in that
+// provider's list. A provider with no reader in `context_stack::reader_for`
+// answers `supported: false` without the file being read. `block` asks for
+// one block's exact text instead of the stack.
+fn context_stack_response<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    provider: Option<SessionProvider>,
+    block: Option<usize>,
+    record_key: Option<&str>,
+) -> Result<(u16, &'static str, Vec<u8>), String> {
+    const JSON: &str = "application/json; charset=utf-8";
+    const TEXT: &str = "text/plain; charset=utf-8";
+    let json = |s: &context_stack::Stack| -> Result<(u16, &'static str, Vec<u8>), String> {
+        serde_json::to_vec(s)
+            .map(|b| (200u16, JSON, b))
+            .map_err(|e| e.to_string())
+    };
+    let path_opt = if id.is_empty() {
+        match provider.or_else(|| current_provider(app)) {
+            Some(SessionProvider::Codex) => match named_session(SessionProvider::Codex) {
+                Some(id) => cached_codex_session_path_for_id(app, &id),
+                None => latest_codex_session_path(app)?,
+            },
+            Some(p) => latest_session_path_for_provider(app, p)?,
+            None => active_session_path(app)?,
+        }
+    } else {
+        if !session_id_is_safe(id) {
+            return Err("invalid session id".to_string());
+        }
+        if provider == Some(SessionProvider::Codex) {
+            cached_codex_session_path_for_id(app, id)
+        } else {
+            let (_, sessions) = sessions_for_provider(app, provider, None)?;
+            sessions.into_iter().find(|s| s.id == id).map(|s| s.path)
+        }
+    };
+    let Some(path) = path_opt else {
+        let label = provider
+            .or_else(|| current_provider(app))
+            .map(session_provider_label)
+            .unwrap_or("");
+        return match block {
+            Some(_) => Ok((404, TEXT, b"no session".to_vec())),
+            None => json(&context_stack::empty(
+                label,
+                context_stack::reader_for(label).is_some(),
+            )),
+        };
+    };
+    let label = projected_turns_provider_label(&path);
+    if context_stack::reader_for(label).is_none() {
+        // No reader for this provider's records yet: say so without
+        // reading the file.
+        return match block {
+            Some(_) => Ok((404, TEXT, b"no stack reader for this provider".to_vec())),
+            None => json(&context_stack::empty(label, false)),
+        };
+    }
+    let sid = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // OpenCode's and Antigravity's session paths are Bram's Claude-shaped
+    // exports, which drop the per-call token counts; their readers take the
+    // provider's own records (the database rows, agy's transcript).
+    let read = match label {
+        "opencode" => opencode_open_db()
+            .and_then(|conn| context_stack::opencode_records(&conn, &sid).ok())
+            .ok_or_else(|| "OpenCode session unavailable".to_string()),
+        "antigravity" => antigravity_data_dir()
+            .and_then(|dir| context_stack::antigravity_transcript(&dir, &sid))
+            .ok_or_else(|| "Antigravity transcript unavailable".to_string()),
+        _ => std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+    };
+    let text = match read {
+        Ok(text) => text,
+        Err(_) if label != "claude" => {
+            let missing: &[u8] = if label == "codex" {
+                b"rollout unavailable"
+            } else {
+                b"session record unavailable"
+            };
+            return match block {
+                Some(_) => Ok((404, TEXT, missing.to_vec())),
+                None => json(&context_stack::empty(label, true)),
+            };
+        }
+        Err(e) => return Err(e),
+    };
+    let root = project_root(Some(app));
+    let stack = context_stack::build(label, &text, &sid, root.as_deref());
+    match block {
+        Some(i) => match stack
+            .blocks
+            .get(i)
+            .filter(|b| record_key.is_none() || record_key == b.record_key.as_deref())
+        {
+            // JSON like /__context/file, so the pane's DataSource reads
+            // `.text` the way it reads `.content` there.
+            Some(b) => serde_json::to_vec(&serde_json::json!({
+                "i": i,
+                "kind": b.kind,
+                "label": b.label,
+                "bytes": b.bytes,
+                "tokens": b.tokens,
+                "text": b.text,
+            }))
+            .map(|body| (200u16, JSON, body))
+            .map_err(|e| e.to_string()),
+            None => Ok((404, TEXT, b"no such block".to_vec())),
+        },
+        None => json(&stack),
+    }
+}
+
 fn context_list<R: tauri::Runtime>(
     app: &AppHandle<R>,
     preferred: Option<SessionProvider>,
@@ -60222,6 +65835,16 @@ fn stamp_seeded_doc(bundle: &[u8]) -> Vec<u8> {
     out
 }
 
+// The bundled reference file's canonical bytes, unstamped: what build.rs
+// writes into the source repo's .claude/bram-reference/.
+fn reference_source_bytes<R: tauri::Runtime>(app: &AppHandle<R>, name: &str) -> Option<Vec<u8>> {
+    serve_app_file(
+        Some(app),
+        &format!("{}/{}", ENHANCE_REFERENCE_BUNDLE_DIR, name),
+    )
+    .map(|(bundle, _)| bundle)
+}
+
 fn seeded_reference_bytes<R: tauri::Runtime>(app: &AppHandle<R>, name: &str) -> Option<Vec<u8>> {
     let (bundle, _) = serve_app_file(
         Some(app),
@@ -60320,11 +65943,22 @@ fn extract_marker_block<'a>(disk: &'a str, start: &str, end: &str) -> Option<&'a
 // to be hardcoded past in codex_agents_block_current's `is_source_repo`
 // branch, and that codex_agents_has_marker widens for in
 // compute_seed_currency_checks).
-const AGENTS_MD_INTRO_WORKLIST_PATH: &str = "resources/worklist.json"; // state-dir: literal ok (matches hand-authored AGENTS.md text)
+const AGENTS_MD_INTRO_WORKLIST_PATH: &str = ".bram/worklist.json";
+const AGENTS_MD_INTRO_WORKLIST_PATH_OLD: &str = "resources/worklist.json"; // state-dir: literal ok (old spelling stays accepted for hand-authored copies)
+
+// A block that still tells Codex to use the old filesystem channel is stale.
+const AGENTS_MD_STALE_CHANNEL_PATHS: [&str; 2] = [
+    "resources/.worklist-intent.json", // state-dir: literal ok (detecting the retired path)
+    "resources/.worklist-result.json", // state-dir: literal ok (detecting the retired path)
+];
 
 fn agents_md_has_worklist_gate_intro(disk: &str) -> bool {
     disk.contains("This repo is driven through Bram")
-        && disk.contains(AGENTS_MD_INTRO_WORKLIST_PATH)
+        && (disk.contains(AGENTS_MD_INTRO_WORKLIST_PATH)
+            || disk.contains(AGENTS_MD_INTRO_WORKLIST_PATH_OLD))
+        && !AGENTS_MD_STALE_CHANNEL_PATHS
+            .iter()
+            .any(|p| disk.contains(p))
 }
 
 // issue-303: pure predicate, same reasoning as
@@ -60481,6 +66115,7 @@ fn source_repo_status_rows<R: tauri::Runtime>(
         json!({
             "signal": "CLAUDE.md (@-import)",
             "level": if checks.claude_md_has_marker { "ok" } else { "warn" },
+            "action": format!("Restore the @{} import in CLAUDE.md", ENHANCE_SOURCE_BUNDLE_REL),
             "state": if checks.claude_md_has_marker { "present" } else { "absent" },
             "detail": if checks.claude_md_has_marker {
                 format!("CLAUDE.md references @{}", ENHANCE_SOURCE_BUNDLE_REL)
@@ -60495,6 +66130,7 @@ fn source_repo_status_rows<R: tauri::Runtime>(
         json!({
             "signal": ENHANCE_SIDECAR_REL,
             "level": if checks.sidecar_exists { "warn" } else { "none" },
+            "action": format!("Delete {}", ENHANCE_SIDECAR_REL),
             "state": if checks.sidecar_exists { "present" } else { "absent" },
             "detail": if checks.sidecar_exists {
                 format!(
@@ -60531,9 +66167,10 @@ fn source_repo_status_rows<R: tauri::Runtime>(
         json!({
             "signal": "AGENTS.md (worklist intro)",
             "level": if checks.codex_agents_has_marker { "ok" } else { "warn" },
+            "action": "Restore the worklist-gate intro sentences in AGENTS.md",
             "state": if checks.codex_agents_has_marker { "present" } else { "absent" },
             "detail": if checks.codex_agents_has_marker {
-                "AGENTS.md contains the \"driven through Bram\" / resources/worklist.json intro sentences".to_string()
+                "AGENTS.md contains the \"driven through Bram\" / .bram/worklist.json intro sentences".to_string()
             } else {
                 "AGENTS.md does not contain the expected worklist-gate intro sentences".to_string()
             },
@@ -60542,6 +66179,7 @@ fn source_repo_status_rows<R: tauri::Runtime>(
         json!({
             "signal": "AGENTS.md currency",
             "level": if checks.codex_agents_current { "ok" } else { "warn" },
+            "action": "Update the worklist-gate intro in AGENTS.md to match app/__shell/conventions.md",
             "state": if checks.codex_agents_current { "current" } else { "stale" },
             "detail": if checks.codex_agents_current {
                 "Worklist-gate intro sentences match what app/__shell/conventions.md describes".to_string()
@@ -60579,6 +66217,26 @@ mod seed_currency_check_tests {
             "See resources/worklist.json for the gate."
         ));
         assert!(!agents_md_has_worklist_gate_intro(""));
+    }
+
+    #[test]
+    fn agents_md_intro_accepts_new_and_old_state_folder_spellings() {
+        assert!(agents_md_has_worklist_gate_intro(
+            "This repo is driven through Bram. Read .bram/worklist.json.\n"
+        ));
+        assert!(agents_md_has_worklist_gate_intro(
+            "This repo is driven through Bram. Read resources/worklist.json.\n" // state-dir: literal ok (old spelling)
+        ));
+    }
+
+    #[test]
+    fn agents_md_intro_fails_when_old_intent_or_result_path_remains() {
+        assert!(!agents_md_has_worklist_gate_intro(
+            "This repo is driven through Bram. Read .bram/worklist.json. Write resources/.worklist-intent.json.\n" // state-dir: literal ok (retired path)
+        ));
+        assert!(!agents_md_has_worklist_gate_intro(
+            "This repo is driven through Bram. Read .bram/worklist.json. Read resources/.worklist-result.json.\n" // state-dir: literal ok (retired path)
+        ));
     }
 
     #[test]
@@ -61354,10 +67012,19 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         || !hook_registered
         || !menu_hook_registered
         || (!is_source_repo && !claude_docs_current);
-    let codex_needs_setup = !core_installed
-        || !codex_hook_block_current
-        || !codex_instr_current
-        || (!is_source_repo && !codex_docs_current);
+    // setup-skips-absent-provider-cli: with Codex absent Setup no longer
+    // writes its home config, so that config can't count as missing, or
+    // Setup would re-run (and the banner show) on every launch.
+    let codex_home_ok = !codex_home_wanted(
+        agent_cli_on_path(provider_cli_name(SessionProvider::Codex)),
+        current_provider(app),
+        codex_config_path
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false),
+    ) || (codex_hook_block_current && codex_instr_current);
+    let codex_needs_setup =
+        !core_installed || !codex_home_ok || (!is_source_repo && !codex_docs_current);
     // opencode-worklist-guard: OpenCode's install is the project plugin plus
     // the `instructions` entry in .opencode/opencode.json
     // (opencode-signature-and-conventions). Only where OpenCode can run;
@@ -61464,7 +67131,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // layouts make "cwd is not the git toplevel" legitimately common, and a
     // warning that fires on normal setups trains the dismiss reflex.
     let git_toplevel = root.as_ref().and_then(|p| {
-        std::process::Command::new("git")
+        hidden_command("git")
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(p)
             .output()
@@ -61490,6 +67157,10 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         // keys on the greeting itself: true while THIS process is projecting
         // the repo-startup greeting into the transcript stream.
         "startupGreetingVisible": REPO_STARTUP_GREETING_VISIBLE
+            .load(std::sync::atomic::Ordering::Acquire),
+        // repo-authored-first-run-greeting: whether the Orient me offer may
+        // render beside the visible greeting (.bram.json greeting.orientMe).
+        "startupGreetingOrientMe": REPO_STARTUP_GREETING_ORIENT_ME
             .load(std::sync::atomic::Ordering::Acquire),
         "nestedUnder": nested_under,
         "nestedUnderIgnoredHome": nested_under_ignored_home,
@@ -61542,8 +67213,52 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // issue-465: inserted after the literal -- the json! macro above is at
     // its recursion limit.
     let mut body = body;
+    body["stageManagerSplitsCompanion"] =
+        json!(stage_manager_splits_companion_now(root.as_deref()));
     body["claudeDocsCurrent"] = json!(claude_docs_current);
     body["menuHookRegistered"] = json!(menu_hook_registered);
+    // freestyle-mode-host (decision 2026-11-22): how the user chose to work
+    // in this folder on this machine, or "undecided", which the pane's
+    // first-wake chooser keys on. `modeRecord` is the host-owned file the
+    // answer lives in. Inserted here for the same reason as issue-465's.
+    body["mode"] = json!(root
+        .as_ref()
+        .map(|p| folder_mode(p).as_str())
+        .unwrap_or("undecided"));
+    body["modeRecord"] = json!(folder_modes_path().map(|p| p.to_string_lossy().to_string()));
+    // True when the workflow choice created this folder's repository, so the
+    // Orient me tour stays hidden (nothing to orient in).
+    body["modeCreatedRepo"] = json!(root
+        .as_ref()
+        .and_then(|p| folder_mode_record(p))
+        .map(|r| r.created_repo)
+        .unwrap_or(false));
+    // The chooser's freestyle card reads "for a new project" alone when the
+    // folder holds nothing but Bram's own entries (Jon, 2026-11-22).
+    body["folderEmpty"] = json!(root.as_ref().map(|p| folder_is_empty(p)).unwrap_or(false));
+    // A repository with no commits yet (the one the workflow choice just
+    // created): the pane offers the first commit through the Worklist, the
+    // way Orient me introduces it (Jon, 2026-11-22).
+    let repo_unborn = root
+        .as_ref()
+        .map(|p| git_toplevel_of(p).is_some() && !git_has_head(p))
+        .unwrap_or(false);
+    body["repoUnborn"] = json!(repo_unborn);
+    // The folder holds nothing of the user's (only Setup's files), so the
+    // first-commit offer waits (first-commit-offer-waits-for-user-content,
+    // Jon 2026-11-24). Asked only where the offer could show, an unborn repo
+    // the workflow choice created; elsewhere it is false without a walk.
+    let mode_created_repo = body["modeCreatedRepo"].as_bool().unwrap_or(false);
+    body["folderOnlyBram"] = json!(
+        repo_unborn
+            && mode_created_repo
+            && root.as_ref().map(|p| folder_only_bram(p)).unwrap_or(false)
+    );
+    // setup-banner-survives-reload: this process's last Setup (null if none)
+    // and the time it last launched an agent (0 if none), so the pane can
+    // tell whether the running session predates the instructions.
+    body["lastSetup"] = json!(last_setup());
+    body["agentLaunchedAtMs"] = json!(agent_launched_at_ms());
     body["setupReasons"] = json!(setup_reasons_list);
     body["runningVersion"] = json!(running_version);
     body["checkoutVersion"] = json!(checkout_version_str);
@@ -61689,8 +67404,13 @@ enum ProjectFolder {
 }
 
 impl ProjectFolder {
+    // freestyle-mode-host (decision 2026-11-22): a folder with no git
+    // repository is a project folder too. The unit of Bram's attention is a
+    // folder; "managed" is a mode the user enters (folder_mode below), so the
+    // issue-448 refusal now covers only the home directory and a subfolder of
+    // a repo. `kind()` still reports "not-git" so the pane can say so.
     fn is_ok(&self) -> bool {
-        *self == ProjectFolder::Ok
+        matches!(self, ProjectFolder::Ok | ProjectFolder::NotGit)
     }
 
     fn kind(&self) -> &'static str {
@@ -61724,7 +67444,7 @@ fn project_folder_verdict(
 }
 
 fn git_toplevel_of(dir: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])
@@ -61737,6 +67457,91 @@ fn git_toplevel_of(dir: &Path) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
+// --- setup-banner-survives-reload (Jon, 2026-11-22) --------------------------
+//
+// The Setup-complete banner reports a condition the host can know: the agent
+// session running now started before Setup wrote the instruction files, so it
+// hasn't read them. Pane state set at the click forgot that on every reload.
+// The host keeps the last Setup of this process (what it wrote, when, and
+// whether it came from Run Setup or the first-wake chooser) and the time it
+// last launched an agent; the status reports both and the pane compares. A
+// Bram relaunch starts a new agent, which clears the condition by itself.
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LastSetup {
+    at_ms: i64,
+    wrote: Vec<String>,
+    source: String,
+}
+
+static LAST_SETUP: std::sync::Mutex<Option<LastSetup>> = std::sync::Mutex::new(None);
+static AGENT_LAUNCHED_AT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn record_last_setup(wrote: &[String], source: &str) {
+    if let Ok(mut slot) = LAST_SETUP.lock() {
+        *slot = Some(LastSetup {
+            at_ms: unix_now_ms(),
+            wrote: wrote.to_vec(),
+            source: source.to_string(),
+        });
+    }
+}
+
+fn mark_last_setup_source(source: &str) {
+    if let Ok(mut slot) = LAST_SETUP.lock() {
+        if let Some(last) = slot.as_mut() {
+            last.source = source.to_string();
+        }
+    }
+}
+
+fn last_setup() -> Option<LastSetup> {
+    LAST_SETUP.lock().ok().and_then(|s| s.clone())
+}
+
+fn note_agent_launched() {
+    AGENT_LAUNCHED_AT_MS.store(unix_now_ms(), std::sync::atomic::Ordering::Release);
+}
+
+fn agent_launched_at_ms() -> i64 {
+    AGENT_LAUNCHED_AT_MS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+// The revision the gate and the membership engine diff the worktree against:
+// `HEAD`, or git's empty tree on an unborn branch (right after `git init`,
+// the first-commit path of freestyle-mode's workflow choice), where every
+// command that names HEAD fails. Asked of git so a SHA-256 repository gets
+// its own empty-tree id; the SHA-1 constant is the fallback.
+fn git_base_rev(dir: &Path) -> String {
+    if git_has_head(dir) {
+        return "HEAD".to_string();
+    }
+    hidden_command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string())
+}
+
+// Whether the repository has a commit to point at (false on an unborn
+// branch, right after `git init`).
+fn git_has_head(dir: &Path) -> bool {
+    hidden_command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 // The launch folder is fixed for the life of the process, so this is too.
 fn project_folder() -> &'static ProjectFolder {
     static FOLDER: std::sync::OnceLock<ProjectFolder> = std::sync::OnceLock::new();
@@ -61747,13 +67552,590 @@ fn project_folder() -> &'static ProjectFolder {
     })
 }
 
+// --- folder mode: workflow or freestyle (decision 2026-11-22) ----------------
+//
+// On first wake in a folder Bram offers two ways to work and remembers the
+// answer per folder and per machine. Workflow is what Bram was: Setup seeds
+// the conventions and guard hooks, the Worklist gate is on. Freestyle seeds
+// nothing and installs no hooks; the terminal, Sessions, Transcript, Log,
+// Context, Status and Search work as always. The record is the host's: it
+// lives under the user's Bram folder (`~/.bram/folders.json`, or
+// `$BRAM_USER_STATE_DIR/folders.json` so the harness can isolate it), and
+// every provider's guard denies an agent write to it (guard_policy.rs,
+// `is_user_mode_record`). Port, traces and the search index stay in the
+// folder's own `.bram/` in both modes, so Search works in freestyle.
+
+const USER_STATE_DIR_ENV: &str = "BRAM_USER_STATE_DIR";
+const FOLDER_MODES_LEAF: &str = "folders.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FolderMode {
+    Workflow,
+    Freestyle,
+}
+
+impl FolderMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            FolderMode::Workflow => "workflow",
+            FolderMode::Freestyle => "freestyle",
+        }
+    }
+
+    fn parse(s: &str) -> Option<FolderMode> {
+        match s {
+            "workflow" => Some(FolderMode::Workflow),
+            "freestyle" => Some(FolderMode::Freestyle),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderModeRecord {
+    mode: FolderMode,
+    chosen_at_ms: i64,
+    // The workflow choice ran `git init` here: the repo didn't exist before
+    // Bram did, so the Orient me tour of "this repo" has nothing to show
+    // (Jon, 2026-11-22: Orient me only after the workflow choice, and only
+    // in an existing repo). Absent from the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    created_repo: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderModes {
+    #[serde(default)]
+    folders: std::collections::BTreeMap<String, FolderModeRecord>,
+}
+
+// What the process acts on: a recorded mode, or none yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderModeState {
+    Workflow,
+    Freestyle,
+    Undecided,
+}
+
+impl FolderModeState {
+    fn as_str(self) -> &'static str {
+        match self {
+            FolderModeState::Workflow => "workflow",
+            FolderModeState::Freestyle => "freestyle",
+            FolderModeState::Undecided => "undecided",
+        }
+    }
+}
+
+// The user's Bram folder: `~/.bram` (it already holds `bram-guard`), or
+// `$BRAM_USER_STATE_DIR` when set, which is how scripts/setup-harness.sh keeps
+// its scenarios off the real machine record.
+fn user_state_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(USER_STATE_DIR_ENV).filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    home_dir().map(|h| h.join(".bram"))
+}
+
+fn folder_modes_path() -> Option<PathBuf> {
+    user_state_dir().map(|d| d.join(FOLDER_MODES_LEAF))
+}
+
+// The record's key: the folder's canonical path with `\` folded to `/`, so a
+// Windows spelling and a Git Bash spelling of one folder share a row.
+fn folder_mode_key(root: &Path) -> String {
+    let canon = strip_unc_prefix(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    canon.to_string_lossy().replace('\\', "/")
+}
+
+fn read_folder_modes(path: &Path) -> FolderModes {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<FolderModes>(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write_folder_mode(path: &Path, key: &str, record: FolderModeRecord) -> Result<(), String> {
+    let mut modes = read_folder_modes(path);
+    modes.folders.insert(key.to_string(), record);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut text = serde_json::to_string_pretty(&modes).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(path, text).map_err(|e| e.to_string())
+}
+
+// The record wins; without one, a folder that already carries Bram's marker
+// (`.bram/.worklist-authorization.json`, or the legacy one) is workflow with
+// no prompt: an already-managed repo on a new machine stays managed, and
+// stepping it out is #466's uninstall path. Anything else is undecided.
+fn resolve_folder_mode(recorded: Option<FolderMode>, has_marker: bool) -> FolderModeState {
+    match recorded {
+        Some(FolderMode::Workflow) => FolderModeState::Workflow,
+        Some(FolderMode::Freestyle) => FolderModeState::Freestyle,
+        None if has_marker => FolderModeState::Workflow,
+        None => FolderModeState::Undecided,
+    }
+}
+
+// A folder with nothing in it but Bram's own entries (`.bram/`, `.bram.json`,
+// a demo marker) and the Finder's `.DS_Store`: the chooser's freestyle card
+// then reads "for a new project" alone.
+fn folder_is_empty(root: &Path) -> bool {
+    match std::fs::read_dir(root) {
+        Ok(entries) => entries
+            .flatten()
+            .all(|e| bram_entry_name(&e.file_name().to_string_lossy())),
+        Err(_) => false,
+    }
+}
+
+// The names `folder_is_empty` and `folder_only_bram` both skip: Bram's own
+// entries and the Finder's. One list, so the two checks can't drift.
+fn bram_entry_name(name: &str) -> bool {
+    name.starts_with(".bram") || name == ".DS_Store"
+}
+
+// A `CLAUDE.md` or `AGENTS.md` that is only Setup's marker block, with
+// nothing of the user's outside it.
+fn file_is_only_bram_block(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with(ENHANCE_MARKER_START)
+        && t.ends_with(ENHANCE_MARKER_END)
+        && t.matches(ENHANCE_MARKER_START).count() == 1
+}
+
+// A folder with nothing of the user's in it, after Setup: `folder_is_empty`'s
+// post-Setup sibling. Every path is Bram's: `.git`, `.bram*`, `.DS_Store`, the
+// seeded entries of BRAM_OWNED_ENTRIES (the `.claude/`, `.opencode/`,
+// `.agents/` files Setup writes, a skill only when its SKILL.md carries the
+// bram-managed marker), and a `CLAUDE.md` / `AGENTS.md` holding only the
+// marker block. The first-commit offer waits on this
+// (first-commit-offer-waits-for-user-content, Jon 2026-11-24: the offer fired
+// in a folder where "I created no files there yet", and the agent proposed
+// Setup's 19 files as the first commit). Stops at the first user path, so a
+// real project answers in one directory read.
+fn folder_only_bram(root: &Path) -> bool {
+    fn walk(root: &Path, dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            let at_root = dir == root;
+            if bram_entry_name(&name) || (at_root && name == ".git") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel == ".claude/skills" {
+                // Seeded as a whole, but a user's own skill lives here too:
+                // walk it and judge each skill by its marker.
+                if !walk(root, &path) {
+                    return false;
+                }
+                continue;
+            }
+            if let Some(skill) = rel.strip_prefix(".claude/skills/") {
+                let skill_name = skill.split('/').next().unwrap_or("");
+                let marker = root
+                    .join(".claude/skills")
+                    .join(skill_name)
+                    .join("SKILL.md");
+                if std::fs::read_to_string(marker).is_ok_and(|s| s.contains(BRAM_SKILL_MARKER)) {
+                    continue;
+                }
+                return false;
+            }
+            if BRAM_OWNED_ENTRIES
+                .iter()
+                .filter(|e| e.root_relative)
+                .any(|e| owned_entry_covers(e, &rel))
+            {
+                continue;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !walk(root, &path) {
+                    return false;
+                }
+                continue;
+            }
+            if at_root && (name == "CLAUDE.md" || name == "AGENTS.md") {
+                if std::fs::read_to_string(&path).is_ok_and(|s| file_is_only_bram_block(&s)) {
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        true
+    }
+    walk(root, root)
+}
+
+fn folder_mode_record(root: &Path) -> Option<FolderModeRecord> {
+    let path = folder_modes_path()?;
+    read_folder_modes(&path)
+        .folders
+        .get(&folder_mode_key(root))
+        .cloned()
+}
+
+// Read on every call, not fixed at launch: `POST /__mode` changes it and the
+// pane's next status fetch must see the new answer.
+fn folder_mode(root: &Path) -> FolderModeState {
+    let recorded = folder_mode_record(root).map(|r| r.mode);
+    let has_marker = resource_relative_path(root, WORKLIST_AUTH_REL).exists();
+    resolve_folder_mode(recorded, has_marker)
+}
+
+// POST /__mode {"mode": "workflow" | "freestyle", "force"?: bool}: the pane's
+// first-wake chooser and the Worklist tab's Switch to workflow. Freestyle
+// records the answer. Workflow first runs `git init` when the folder has no
+// repository, then Setup exactly as Run Setup does, then records; its `ran` is
+// the /__enhance/run body so the pane can reuse the Setup-complete message. A
+// folder already recorded answers 409 unless forced; switching back from
+// workflow is #466's uninstall path and is not offered here.
+fn handle_mode_choice<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    body: &[u8],
+    now_ms: i64,
+) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    let Some(mode) = parsed["mode"].as_str().and_then(FolderMode::parse) else {
+        return (
+            400,
+            JSON,
+            b"{\"error\":\"mode must be workflow or freestyle\"}".to_vec(),
+        );
+    };
+    let force = parsed["force"].as_bool().unwrap_or(false);
+    let Some(path) = folder_modes_path() else {
+        return (
+            500,
+            JSON,
+            b"{\"error\":\"no home directory for the mode record\"}".to_vec(),
+        );
+    };
+    let key = folder_mode_key(root);
+    if let Some(existing) = read_folder_modes(&path).folders.get(&key) {
+        // Freestyle to workflow is the designed upgrade (the Worklist tab's
+        // Switch to workflow), so it needs no force. A repeat of the same
+        // mode, or workflow back to freestyle (#466's uninstall path, not
+        // offered here), is refused unless forced.
+        let upgrade = existing.mode == FolderMode::Freestyle && mode == FolderMode::Workflow;
+        if !force && !upgrade {
+            append_bram_trace_line(
+                app,
+                "mode",
+                &format!(
+                    "op=refuse reason=already-chosen mode={} asked={}",
+                    existing.mode.as_str(),
+                    mode.as_str()
+                ),
+            );
+            return (
+                409,
+                JSON,
+                serde_json::json!({
+                    "error": "mode already chosen for this folder",
+                    "mode": existing.mode.as_str(),
+                })
+                .to_string()
+                .into_bytes(),
+            );
+        }
+    }
+    let mut ran = serde_json::Value::Null;
+    let mut created_repo = false;
+    if mode == FolderMode::Workflow {
+        if git_toplevel_of(root).is_none() {
+            let out = hidden_command("git")
+                .arg("-C")
+                .arg(root)
+                .args(["init", "-q"])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    append_bram_trace_line(app, "mode", "op=git-init");
+                    created_repo = true;
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    append_bram_trace_line(
+                        app,
+                        "mode",
+                        &format!("op=git-init-failed error={}", err),
+                    );
+                    return (
+                        500,
+                        JSON,
+                        serde_json::json!({ "error": format!("git init failed: {}", err) })
+                            .to_string()
+                            .into_bytes(),
+                    );
+                }
+                Err(e) => {
+                    append_bram_trace_line(app, "mode", &format!("op=git-init-failed error={}", e));
+                    return (
+                        500,
+                        JSON,
+                        serde_json::json!({ "error": format!("git init failed: {}", e) })
+                            .to_string()
+                            .into_bytes(),
+                    );
+                }
+            }
+        }
+        match run_enhance(app, false) {
+            Ok(bytes) => {
+                ran = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                // The banner's sentence differs for a first-wake choice.
+                mark_last_setup_source("mode");
+            }
+            Err(e) => {
+                append_bram_trace_line(app, "mode", &format!("op=setup-failed error={}", e));
+                return (
+                    500,
+                    JSON,
+                    serde_json::json!({ "error": format!("Setup failed: {}", e) })
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
+        }
+    }
+    let record = FolderModeRecord {
+        mode,
+        chosen_at_ms: now_ms,
+        created_repo,
+    };
+    if let Err(e) = write_folder_mode(&path, &key, record) {
+        append_bram_trace_line(app, "mode", &format!("op=record-failed error={}", e));
+        return (
+            500,
+            JSON,
+            serde_json::json!({ "error": format!("couldn't write the mode record: {}", e) })
+                .to_string()
+                .into_bytes(),
+        );
+    }
+    append_bram_trace_line(
+        app,
+        "mode",
+        &format!(
+            "op=chose mode={} force={} record={}",
+            mode.as_str(),
+            force,
+            path.display()
+        ),
+    );
+    emit_replayable_signal(app, "enhance-status-changed");
+    (
+        200,
+        JSON,
+        serde_json::json!({
+            "mode": mode.as_str(),
+            "ran": ran,
+            "record": path.to_string_lossy(),
+        })
+        .to_string()
+        .into_bytes(),
+    )
+}
+
+#[cfg(test)]
+mod folder_mode_tests {
+    use super::{
+        read_folder_modes, resolve_folder_mode, write_folder_mode, FolderMode, FolderModeRecord,
+        FolderModeState,
+    };
+
+    #[test]
+    fn the_record_wins_then_the_marker_then_undecided() {
+        assert_eq!(
+            resolve_folder_mode(Some(FolderMode::Freestyle), true),
+            FolderModeState::Freestyle
+        );
+        assert_eq!(
+            resolve_folder_mode(Some(FolderMode::Workflow), false),
+            FolderModeState::Workflow
+        );
+        assert_eq!(resolve_folder_mode(None, true), FolderModeState::Workflow);
+        assert_eq!(resolve_folder_mode(None, false), FolderModeState::Undecided);
+    }
+
+    #[test]
+    fn the_record_round_trips_with_a_pinned_wire_shape() {
+        let dir = std::env::temp_dir().join(format!("bram-folder-modes-{}", std::process::id()));
+        let path = dir.join("folders.json");
+        write_folder_mode(
+            &path,
+            "/Users/me/survey",
+            FolderModeRecord {
+                mode: FolderMode::Freestyle,
+                chosen_at_ms: 1_795_000_000_000,
+                created_repo: false,
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "{\n  \"folders\": {\n    \"/Users/me/survey\": {\n      \"mode\": \"freestyle\",\n      \"chosenAtMs\": 1795000000000\n    }\n  }\n}\n"
+        );
+        let modes = read_folder_modes(&path);
+        assert_eq!(
+            modes.folders["/Users/me/survey"].mode,
+            FolderMode::Freestyle
+        );
+        // A second folder joins; the first stays.
+        write_folder_mode(
+            &path,
+            "C:/Users/me/repo",
+            FolderModeRecord {
+                mode: FolderMode::Workflow,
+                chosen_at_ms: 1,
+                created_repo: true,
+            },
+        )
+        .unwrap();
+        let modes = read_folder_modes(&path);
+        assert_eq!(modes.folders.len(), 2);
+        assert_eq!(modes.folders["C:/Users/me/repo"].mode, FolderMode::Workflow);
+        assert!(modes.folders["C:/Users/me/repo"].created_repo);
+        assert!(!modes.folders["/Users/me/survey"].created_repo);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"createdRepo\": true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_or_broken_record_reads_as_empty() {
+        let dir =
+            std::env::temp_dir().join(format!("bram-folder-modes-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("folders.json");
+        assert!(read_folder_modes(&path).folders.is_empty());
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(read_folder_modes(&path).folders.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // first-commit-offer-waits-for-user-content: a folder Setup just seeded
+    // holds nothing of the user's; one file, or one line of theirs in
+    // CLAUDE.md, makes it theirs.
+    fn seeded_folder(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bram-folder-only-bram-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let block = format!(
+            "{}\n@.claude/bram-conventions.md\n{}\n",
+            super::ENHANCE_MARKER_START,
+            super::ENHANCE_MARKER_END
+        );
+        for (rel, body) in [
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (".bram/worklist.json", "{}"),
+            (".DS_Store", ""),
+            ("CLAUDE.md", block.as_str()),
+            ("AGENTS.md", block.as_str()),
+            (".claude/bram-conventions.md", "# Working with Bram\n"),
+            (".claude/bram-reference/diagnostics.md", "x"),
+            (".claude/settings.json", "{}"),
+            (".claude/.gitignore", "/.gitignore\n"),
+            (
+                ".claude/skills/loose-ends/SKILL.md",
+                "<!-- bram-managed: skill -->\n",
+            ),
+            (".opencode/.gitignore", "/.gitignore\n"),
+            (".agents/rules/bram-conventions-1.md", "x"),
+        ] {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn only_setups_files_is_only_bram() {
+        let dir = seeded_folder("seeded");
+        assert!(super::folder_only_bram(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_user_file_makes_the_folder_theirs() {
+        let dir = seeded_folder("user-file");
+        std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
+        assert!(!super::folder_only_bram(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_user_line_in_claude_md_makes_the_folder_theirs() {
+        let dir = seeded_folder("claude-md");
+        let path = dir.join("CLAUDE.md");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("\n# My project\n");
+        std::fs::write(&path, text).unwrap();
+        assert!(!super::folder_only_bram(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_users_own_skill_makes_the_folder_theirs() {
+        let dir = seeded_folder("skill");
+        let path = dir.join(".claude/skills/mine/SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "---\nname: mine\n---\n").unwrap();
+        assert!(!super::folder_only_bram(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_bram_block_means_nothing_outside_the_markers() {
+        use super::file_is_only_bram_block;
+        let block = format!(
+            "{}\nbody\n{}\n",
+            super::ENHANCE_MARKER_START,
+            super::ENHANCE_MARKER_END
+        );
+        assert!(file_is_only_bram_block(&block));
+        assert!(!file_is_only_bram_block(&format!("# Mine\n{}", block)));
+        assert!(!file_is_only_bram_block(&format!("{}\n# Mine\n", block)));
+        assert!(!file_is_only_bram_block(""));
+    }
+}
+
 // /__enhance/status `projectFolder`. issue-469-retire-resources: a project
 // folder whose start was held reads as kind "state-held", with the obstacle,
 // state_dir_retry's verdict and any Bram-owned tracked files beside it.
 fn project_folder_status(root: Option<&Path>) -> serde_json::Value {
     let folder = project_folder();
+    // freestyle-mode-host: the launch-time verdict said "not-git", but the
+    // workflow choice may have run `git init` since; report what git says
+    // now, so the pane stops describing a repository that exists as absent.
+    let kind = match (folder, root) {
+        (ProjectFolder::NotGit, Some(r)) if git_toplevel_of(r).is_some() => "ok",
+        _ => folder.kind(),
+    };
     let mut v = serde_json::json!({
-        "kind": folder.kind(),
+        "kind": kind,
         "root": determine_project_root().to_string_lossy(),
         "toplevel": match folder {
             ProjectFolder::Subfolder(top) => Some(top.to_string_lossy().to_string()),
@@ -61811,6 +68193,17 @@ mod project_folder_tests {
             ProjectFolder::NotGit
         );
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // freestyle-mode-host: a folder with no repository is a project folder;
+    // only home and a subfolder of a repo are refused.
+    #[test]
+    fn no_repo_is_a_project_folder_but_home_and_subfolders_are_not() {
+        assert!(ProjectFolder::Ok.is_ok());
+        assert!(ProjectFolder::NotGit.is_ok());
+        assert_eq!(ProjectFolder::NotGit.kind(), "not-git");
+        assert!(!ProjectFolder::Home.is_ok());
+        assert!(!ProjectFolder::Subfolder(std::path::PathBuf::from("/r")).is_ok());
     }
 
     #[test]
@@ -62016,13 +68409,18 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     let proj = project_root(Some(app)).ok_or("no project root")?;
     // issue-448: Setup only in a project folder, the root of a git repo.
     match project_folder() {
-        ProjectFolder::NotGit => {
+        // freestyle-mode-host: the launch-time verdict says the folder had no
+        // repository; `POST /__mode workflow` may have run `git init` since,
+        // so ask git now rather than the OnceLock.
+        ProjectFolder::NotGit if git_toplevel_of(&proj).is_none() => {
             return Err(format!(
-                "Setup refused: {} isn't in a git repository. Bram works from the root of the \
-                 local git repository for your app: cd there and run bram (issue #448).",
+                "Setup refused: {} isn't in a git repository. Choose Workflow in the agent \
+                 pane to create one here, or cd to your repository's root and run bram \
+                 (issue #448).",
                 proj.display()
             ));
         }
+        ProjectFolder::NotGit => {}
         ProjectFolder::Subfolder(top) => {
             return Err(format!(
                 "Setup refused: {} is inside the git repository at {}. Start Bram from the \
@@ -62174,6 +68572,20 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             }
         }
     }
+    // setup-self-ignores-claude: Claude's files are seeded in every managed
+    // project, so `.claude/` ignores them unconditionally, once its settings
+    // and skills are on disk. Same rules as the other folders: an existing
+    // `.gitignore` is kept, a folder the project tracks files in is left
+    // alone, the source repo is skipped.
+    apply_self_ignore(
+        app,
+        &proj,
+        ".claude",
+        is_source_repo,
+        &bundled_skill_names(app),
+        &mut wrote,
+        &mut skipped,
+    );
 
     // AGENTS.md marker block — skipped on the source repo (its AGENTS.md is
     // the canonical hand-maintained content, not a Setup-managed target).
@@ -62281,27 +68693,42 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
 
     // Codex user-global hook install. Runs unconditionally (incl. source repo)
     // because the install is keyed to $HOME, not the project.
-    let codex_hook_install = install_codex_worklist_guard(app)?;
-    for path in &codex_hook_install.wrote {
-        wrote.push(path.clone());
+    // setup-skips-absent-provider-cli: only where Codex is installed (#513).
+    let presence = ProviderPresence::detect();
+    let codex_config_exists = home_dir()
+        .map(|h| h.join(ENHANCE_CODEX_CONFIG_REL).exists())
+        .unwrap_or(false);
+    let mut codex_hook_install: Option<CodexHookInstall> = None;
+    if codex_home_gate(
+        codex_home_wanted(presence.codex, current_provider(app), codex_config_exists),
+        &mut skipped,
+    ) {
+        let codex_hook_install = codex_hook_install.insert(install_codex_worklist_guard(app)?);
+        for path in &codex_hook_install.wrote {
+            wrote.push(path.clone());
+        }
+        for path in &codex_hook_install.skipped {
+            skipped.push(path.clone());
+        }
+        // Developer-instructions install — top-level config.toml scalar carrying
+        // the gate prose. Replaced the per-turn UserPromptSubmit injection after
+        // verifying developer-role context is salient enough on its own.
+        install_codex_developer_instructions()?;
     }
-    for path in &codex_hook_install.skipped {
-        skipped.push(path.clone());
-    }
-    // Developer-instructions install — top-level config.toml scalar carrying
-    // the gate prose. Replaced the per-turn UserPromptSubmit injection after
-    // verifying developer-role context is salient enough on its own.
-    install_codex_developer_instructions()?;
     // opencode-worklist-guard: the OpenCode guard plugin. Runs on the source
     // repo too: it is the guard's registration, not a seeded doc.
     seed_opencode_plugin(app, &proj, &mut wrote, &mut skipped)?;
-    if opencode_plugin_wanted(app, &proj) {
+    if !opencode_plugin_wanted(app, &proj) {
+        // setup-skips-absent-provider-cli: say so, as for Codex.
+        skipped.push("opencode: not installed".to_string());
+    } else {
         seed_opencode_instructions(&proj, is_source_repo, &mut wrote, &mut skipped)?;
         apply_self_ignore(
             app,
             &proj,
             ".opencode",
             is_source_repo,
+            &[],
             &mut wrote,
             &mut skipped,
         );
@@ -62313,7 +68740,10 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // rules, under the same "wanted" rule. The source repo gets them too, cut
     // from app/__shell/conventions.md (its .gitignore covers them), as
     // OpenCode's `instructions` there name that file.
-    if antigravity_hooks_wanted(app, &proj) {
+    if !antigravity_hooks_wanted(app, &proj) {
+        // setup-skips-absent-provider-cli: say so, as for Codex.
+        skipped.push("antigravity: not installed".to_string());
+    } else {
         if let Some(command) = expected_antigravity_guard_command() {
             seed_antigravity_hooks(&proj, &command, &mut wrote, &mut skipped)?;
         }
@@ -62325,6 +68755,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             &proj,
             ".agents",
             is_source_repo,
+            &[],
             &mut wrote,
             &mut skipped,
         );
@@ -62374,15 +68805,22 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         ));
     }
 
+    // setup-banner-survives-reload (Jon, 2026-11-22): what this process's
+    // last Setup wrote, and when, so /__enhance/status can say whether the
+    // running agent session predates the instructions. Pane state alone
+    // forgot it on every reload.
+    record_last_setup(&wrote, "run");
+    // Skipped Codex (absent): the hook was not installed, no paths to name.
+    let codex_hook_installed = codex_hook_install.as_ref().map_or(false, |c| c.installed);
     let body = serde_json::json!({
         "enhanced": true,
         "isSourceRepo": is_source_repo,
         "wrote": wrote,
         "divergedSkipped": skipped,
-        "codexHookInstalled": codex_hook_install.installed,
-        "codexHookScriptPath": codex_hook_install.script_path,
-        "codexConfigPath": codex_hook_install.config_path,
-        "codexHookNeedsTrust": codex_hook_install.installed,
+        "codexHookInstalled": codex_hook_installed,
+        "codexHookScriptPath": codex_hook_install.as_ref().map(|c| c.script_path.as_str()).unwrap_or(""),
+        "codexConfigPath": codex_hook_install.as_ref().map(|c| c.config_path.as_str()).unwrap_or(""),
+        "codexHookNeedsTrust": codex_hook_installed,
     });
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
@@ -62401,13 +68839,22 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
 // (it keeps its own config in git); and the source repo, whose root
 // .gitignore covers both. One rule for both folders, so they can't drift.
 
+// setup-self-ignores-claude (Jon, 2026-11-24, "don't think we want
+// .claude"): `.claude/` follows the same rule. It is where Setup seeds the
+// most, and every first commit of a new workflow folder was asking about
+// seven Bram files. The skills folder is shared too, so its line is one
+// `/skills/<name>/` per bundled skill rather than `/skills/`: a skill the
+// user wrote there stays visible to git.
+
 // The folder's ignore file: one anchored line per root-relative table entry
 // under `folder`, plus the file's own line, sorted, newline-terminated.
-fn self_ignore_bytes(folder: &str) -> Vec<u8> {
+// `skills` names the bundled skills, each ignored by name in place of the
+// table's `.claude/skills` folder entry; the other folders pass none.
+fn self_ignore_bytes(folder: &str, skills: &[String]) -> Vec<u8> {
     let prefix = format!("{}/", folder);
     let mut lines: Vec<String> = BRAM_OWNED_ENTRIES
         .iter()
-        .filter(|e| e.root_relative)
+        .filter(|e| e.root_relative && e.rel != ".claude/skills")
         .filter_map(|e| {
             let rest = e.rel.strip_prefix(prefix.as_str())?;
             Some(match e.kind {
@@ -62416,6 +68863,9 @@ fn self_ignore_bytes(folder: &str) -> Vec<u8> {
             })
         })
         .collect();
+    if folder == ".claude" {
+        lines.extend(skills.iter().map(|name| format!("/skills/{}/", name)));
+    }
     lines.push("/.gitignore".to_string());
     lines.sort();
     lines.dedup();
@@ -62448,7 +68898,7 @@ impl SelfIgnoreOutcome {
 // `git ls-files -- <folder>` from the root. Not a repo, or no git, reads as
 // nothing tracked: there is no index for an ignore file to disturb.
 fn folder_has_tracked_files(root: &Path, folder: &str) -> bool {
-    std::process::Command::new("git")
+    hidden_command("git")
         .current_dir(root)
         .args(["ls-files", "--", folder])
         .output()
@@ -62457,7 +68907,12 @@ fn folder_has_tracked_files(root: &Path, folder: &str) -> bool {
         .is_some_and(|out| !out.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
-fn seed_self_ignore(root: &Path, folder: &str, is_source_repo: bool) -> SelfIgnoreOutcome {
+fn seed_self_ignore(
+    root: &Path,
+    folder: &str,
+    is_source_repo: bool,
+    skills: &[String],
+) -> SelfIgnoreOutcome {
     if is_source_repo {
         return SelfIgnoreOutcome::SourceRepoSkip;
     }
@@ -62481,7 +68936,7 @@ fn seed_self_ignore(root: &Path, folder: &str, is_source_repo: bool) -> SelfIgno
     {
         Ok(mut file) => {
             use std::io::Write;
-            match file.write_all(&self_ignore_bytes(folder)) {
+            match file.write_all(&self_ignore_bytes(folder, skills)) {
                 Ok(()) => SelfIgnoreOutcome::Written,
                 Err(_) => SelfIgnoreOutcome::Error,
             }
@@ -62500,10 +68955,11 @@ fn apply_self_ignore<R: tauri::Runtime>(
     root: &Path,
     folder: &str,
     is_source_repo: bool,
+    skills: &[String],
     wrote: &mut Vec<String>,
     skipped: &mut Vec<String>,
 ) {
-    let outcome = seed_self_ignore(root, folder, is_source_repo);
+    let outcome = seed_self_ignore(root, folder, is_source_repo, skills);
     let path = root.join(folder).join(".gitignore");
     match outcome {
         SelfIgnoreOutcome::Written => wrote.push(path.display().to_string()),
@@ -62524,6 +68980,74 @@ fn apply_self_ignore<R: tauri::Runtime>(
     );
 }
 
+// setup-skips-absent-provider-cli: the gate on Codex's home config, tested
+// with stubbed presence. Nothing here touches the real home folder: the gate
+// is pure and the install it guards is never called.
+#[cfg(test)]
+mod absent_provider_gate_tests {
+    use super::{
+        codex_home_gate, codex_home_wanted, provider_needs_setup_for, ProviderPresence,
+        SessionProvider,
+    };
+
+    #[test]
+    fn absent_codex_skips_the_home_config_and_names_it() {
+        let presence = ProviderPresence {
+            codex: false,
+            opencode: false,
+            antigravity: false,
+        };
+        let mut skipped = Vec::new();
+        let wanted = codex_home_wanted(presence.codex, None, false);
+        assert!(!codex_home_gate(wanted, &mut skipped));
+        assert_eq!(skipped, vec!["codex: not installed".to_string()]);
+    }
+
+    #[test]
+    fn present_codex_writes_as_before() {
+        let mut skipped = Vec::new();
+        assert!(codex_home_gate(
+            codex_home_wanted(true, None, false),
+            &mut skipped
+        ));
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn an_existing_config_or_the_active_agent_keeps_it_wanted() {
+        assert!(codex_home_wanted(false, None, true));
+        assert!(codex_home_wanted(
+            false,
+            Some(SessionProvider::Codex),
+            false
+        ));
+        assert!(!codex_home_wanted(
+            false,
+            Some(SessionProvider::Claude),
+            false
+        ));
+    }
+
+    // Later install: launching Codex makes it the active provider, so the
+    // gate opens and provider_needs_setup_for (codex_needs still true) runs
+    // Setup for it.
+    #[test]
+    fn a_later_codex_launch_still_triggers_and_passes_the_gate() {
+        assert!(provider_needs_setup_for(
+            Some(SessionProvider::Codex),
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(codex_home_wanted(
+            false,
+            Some(SessionProvider::Codex),
+            false
+        ));
+    }
+}
+
 #[cfg(test)]
 mod self_ignore_tests {
     use super::{seed_self_ignore, SelfIgnoreOutcome};
@@ -62531,6 +69055,8 @@ mod self_ignore_tests {
 
     const OPENCODE_BYTES: &[u8] = b"/.gitignore\n/opencode.json\n/plugins/bram.js\n";
     const AGENTS_BYTES: &[u8] = b"/.gitignore\n/hooks.json\n/rules/bram-conventions-*.md\n";
+    // setup-self-ignores-claude: the skills folder is named skill by skill.
+    const CLAUDE_BYTES: &[u8] = b"/.gitignore\n/bram-conventions.md\n/bram-reference/\n/settings.json\n/settings.local.json\n/skills/loose-ends/\n";
 
     fn write(dir: &Path, rel: &str, text: &str) {
         let path = dir.join(rel);
@@ -62604,14 +69130,14 @@ mod self_ignore_tests {
         let dir = repo("fresh-opencode");
         write(dir.path(), ".opencode/plugins/bram.js", "x");
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", false),
+            seed_self_ignore(dir.path(), ".opencode", false, &[]),
             SelfIgnoreOutcome::Written
         );
         let path = dir.path().join(".opencode/.gitignore");
         assert_eq!(std::fs::read(&path).unwrap(), OPENCODE_BYTES);
         // A second Setup changes nothing.
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", false),
+            seed_self_ignore(dir.path(), ".opencode", false, &[]),
             SelfIgnoreOutcome::AlreadyPresent
         );
         assert_eq!(std::fs::read(&path).unwrap(), OPENCODE_BYTES);
@@ -62622,12 +69148,45 @@ mod self_ignore_tests {
         let dir = repo("fresh-agents");
         write(dir.path(), ".agents/hooks.json", "{}");
         assert_eq!(
-            seed_self_ignore(dir.path(), ".agents", false),
+            seed_self_ignore(dir.path(), ".agents", false, &[]),
             SelfIgnoreOutcome::Written
         );
         assert_eq!(
             std::fs::read(dir.path().join(".agents/.gitignore")).unwrap(),
             AGENTS_BYTES
+        );
+    }
+
+    #[test]
+    fn writes_claude_entries_naming_each_bundled_skill() {
+        let dir = repo("fresh-claude");
+        write(dir.path(), ".claude/bram-conventions.md", "x");
+        write(
+            dir.path(),
+            ".claude/skills/loose-ends/SKILL.md",
+            "<!-- bram-managed -->",
+        );
+        write(dir.path(), ".claude/skills/mine/SKILL.md", "mine");
+        write(dir.path(), ".claude/commands/probe.md", "mine");
+        let skills = vec!["loose-ends".to_string()];
+        assert_eq!(
+            seed_self_ignore(dir.path(), ".claude", false, &skills),
+            SelfIgnoreOutcome::Written
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".claude/.gitignore")).unwrap(),
+            CLAUDE_BYTES
+        );
+        assert!(ignored(dir.path(), ".claude/bram-conventions.md"));
+        assert!(ignored(dir.path(), ".claude/skills/loose-ends/SKILL.md"));
+        assert!(ignored(dir.path(), ".claude/.gitignore"));
+        // The user's own skill and command stay visible.
+        assert!(!ignored(dir.path(), ".claude/skills/mine/SKILL.md"));
+        assert!(!ignored(dir.path(), ".claude/commands/probe.md"));
+        // A second Setup changes nothing.
+        assert_eq!(
+            seed_self_ignore(dir.path(), ".claude", false, &skills),
+            SelfIgnoreOutcome::AlreadyPresent
         );
     }
 
@@ -62641,7 +69200,7 @@ mod self_ignore_tests {
         write(dir.path(), ".opencode/plugins/mine.js", "mine");
         for folder in [".agents", ".opencode"] {
             assert_eq!(
-                seed_self_ignore(dir.path(), folder, false),
+                seed_self_ignore(dir.path(), folder, false, &[]),
                 SelfIgnoreOutcome::Written
             );
         }
@@ -62660,7 +69219,7 @@ mod self_ignore_tests {
         let path = dir.path().join(".agents/.gitignore");
         std::fs::write(&path, "hooks.json\n# mine\n").unwrap();
         assert_eq!(
-            seed_self_ignore(dir.path(), ".agents", false),
+            seed_self_ignore(dir.path(), ".agents", false, &[]),
             SelfIgnoreOutcome::AlreadyPresent
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"hooks.json\n# mine\n");
@@ -62674,7 +69233,7 @@ mod self_ignore_tests {
         git(dir.path(), &["add", ".agents/rules/team.md"]);
         git(dir.path(), &["commit", "-q", "-m", "track a rule"]);
         assert_eq!(
-            seed_self_ignore(dir.path(), ".agents", false),
+            seed_self_ignore(dir.path(), ".agents", false, &[]),
             SelfIgnoreOutcome::TrackedSkip
         );
         assert!(!dir.path().join(".agents/.gitignore").exists());
@@ -62685,7 +69244,7 @@ mod self_ignore_tests {
         let dir = repo("source");
         std::fs::create_dir_all(dir.path().join(".opencode")).unwrap();
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", true),
+            seed_self_ignore(dir.path(), ".opencode", true, &[]),
             SelfIgnoreOutcome::SourceRepoSkip
         );
         assert!(!dir.path().join(".opencode/.gitignore").exists());
@@ -62696,7 +69255,7 @@ mod self_ignore_tests {
         let dir = Scratch::new("not-a-repo");
         std::fs::create_dir_all(dir.path().join(".opencode")).unwrap();
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", false),
+            seed_self_ignore(dir.path(), ".opencode", false, &[]),
             SelfIgnoreOutcome::Written
         );
     }
@@ -62724,6 +69283,48 @@ mod self_ignore_tests {
             ]
         );
     }
+}
+
+// setup-skips-absent-provider-cli: which provider CLIs this machine has, by
+// the launcher's own probe (agent_cli_on_path, the resolver the startup
+// switch uses), so Setup and the launcher agree. Claude is never gated.
+// Injectable: tests build the struct, so they don't depend on this PATH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProviderPresence {
+    codex: bool,
+    opencode: bool,
+    antigravity: bool,
+}
+
+impl ProviderPresence {
+    fn detect() -> Self {
+        Self {
+            codex: agent_cli_on_path(provider_cli_name(SessionProvider::Codex)),
+            opencode: agent_cli_on_path(provider_cli_name(SessionProvider::Opencode)),
+            antigravity: agent_cli_on_path(provider_cli_name(SessionProvider::Antigravity)),
+        }
+    }
+}
+
+// setup-skips-absent-provider-cli: Codex's home config (~/.codex/config.toml)
+// is written only where Codex can run: its CLI is present, it is the active
+// agent (the host PATH can be poorer than the PTY's), or Bram's config is
+// already there and so kept current. Same shape as opencode_plugin_wanted.
+fn codex_home_wanted(
+    codex_present: bool,
+    active: Option<SessionProvider>,
+    config_exists: bool,
+) -> bool {
+    codex_present || active == Some(SessionProvider::Codex) || config_exists
+}
+
+// The gate step: true to proceed with the write, false after recording the
+// skip with its reason in `skipped`.
+fn codex_home_gate(wanted: bool, skipped: &mut Vec<String>) -> bool {
+    if !wanted {
+        skipped.push("codex: not installed".to_string());
+    }
+    wanted
 }
 
 // opencode-worklist-guard: seed the plugin only where OpenCode can run (its
@@ -63108,7 +69709,7 @@ fn windows_unquoted_hook_path(link: &Path) -> String {
     if !long.contains(' ') {
         return long;
     }
-    let out = std::process::Command::new("cmd")
+    let out = hidden_command("cmd")
         .args([
             "/d",
             "/c",
@@ -64661,6 +71262,9 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned("message-drafts", Dir),
         owned("queue-drafts", Dir),
         owned("audit-ledger.jsonl", File),
+        // freestyle-mode-host: the port publisher's lock lives here when the
+        // folder has no `.git` to hold it.
+        owned("bram-port.lock", File),
         // Written by scripts/build.sh, in the source repo only.
         owned("build-log.jsonl", File),
         // Written by scripts/codex-permission-capture.py.
@@ -64692,6 +71296,7 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned(".host-notes.json", File),
         owned(".needs-you-dismissed.json", File),
         owned(".turn-context.json", File),
+        owned(".worklist-wait.json", File),
         owned(".target-server-pid", File),
         // The mixed-folder answer (STATE_MOVE_REL), read by the next startup.
         owned(".state-move", File),
@@ -64700,6 +71305,9 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         seeded(".claude/settings.json", File),
         seeded(".claude/settings.local.json", File),
         seeded(".claude/skills", Dir),
+        // setup-self-ignores-claude: `.claude/`'s self-ignore file, as the
+        // other two shared folders have.
+        seeded(".claude/.gitignore", File),
         // OpenCode's guard plugin and config (seed_opencode_plugin,
         // seed_opencode_instructions), Antigravity's hooks and the
         // conventions cut into rules (antigravity_rule_path names them
@@ -64960,7 +71568,7 @@ fn state_dir_plan_core(root: &Path, now_ms: i64) -> StateDirPlan {
             }
         }
     }
-    let tracked: Option<Vec<String>> = std::process::Command::new("git")
+    let tracked: Option<Vec<String>> = hidden_command("git")
         .current_dir(root)
         .args(["ls-files", "-z", "--", state_name])
         .stderr(std::process::Stdio::null())
@@ -64997,7 +71605,7 @@ fn state_dir_root_settings(root: &Path) -> serde_json::Value {
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v.as_object().map(|m| m.keys().cloned().collect()));
-    let tracked = std::process::Command::new("git")
+    let tracked = hidden_command("git")
         .current_dir(root)
         .args(["ls-files", "--error-unmatch", "--", ".bram.json"])
         .stdout(std::process::Stdio::null())
@@ -65020,12 +71628,19 @@ fn state_dir_root_settings(root: &Path) -> serde_json::Value {
 const SETTINGS_NOTE_KIND: &str = "tracked-settings-dirty";
 const SETTINGS_NOTE_REL: &str = ".settings-note";
 // settings-note-says-finish-with-drop: the recipe depends on what HEAD's
-// .bram.json holds. Team settings only (`server`): restore to HEAD, which
-// leaves nothing to commit, so the item ends in Drop (community-calendar,
+// .bram.json holds. Team settings only: restore to HEAD, which leaves
+// nothing to commit, so the item ends in Drop (community-calendar,
 // 2026-11-04). Personal keys in HEAD: restoring would keep them tracked, so
 // they come out in a real commit, and other clones must copy theirs first
 // (Bram's own repo, 2026-11-04, 5d4f1a0). Unreadable HEAD: the agent decides.
-const SETTINGS_NOTE_TEAM_KEYS: &[&str] = &["server"];
+//
+// settings-fold-keeps-team-keys: team settings are the keys a repo writes
+// for every clone, so they belong in the committed root file and never in
+// private `.bram/settings.json`. `launch` (#414) and `greeting`
+// (repo-authored-first-run-greeting) joined `server`, then `prompts`
+// (doorway-stage-a-repo-prompt); the fold and the settings note share this
+// one list.
+const TEAM_SETTINGS_KEYS: &[&str] = &["server", "launch", "greeting", "prompts"];
 const SETTINGS_NOTE_HEAD: &str =
     "This project's tracked .bram.json differs from HEAD. Since 0.8.4 \
 Bram keeps personal settings in .bram/settings.json and never writes the root file.";
@@ -65033,7 +71648,7 @@ Bram keeps personal settings in .bram/settings.json and never writes the root fi
 // The personal (non-team) top-level keys in HEAD's .bram.json; None when
 // HEAD's copy can't be read or parsed.
 fn head_settings_personal_keys(root: &Path) -> Option<Vec<String>> {
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .current_dir(root)
         .args(["show", "HEAD:.bram.json"])
         .stderr(std::process::Stdio::null())
@@ -65044,7 +71659,7 @@ fn head_settings_personal_keys(root: &Path) -> Option<Vec<String>> {
     Some(
         v.as_object()?
             .keys()
-            .filter(|k| !SETTINGS_NOTE_TEAM_KEYS.contains(&k.as_str()))
+            .filter(|k| !TEAM_SETTINGS_KEYS.contains(&k.as_str()))
             .cloned()
             .collect(),
     )
@@ -65056,8 +71671,8 @@ fn settings_note_text(head_personal: Option<&[String]>) -> (&'static str, String
         Some([]) => (
             "restore",
             format!(
-                "{} Propose a worklist item that copies the personal keys (not team settings \
-such as `server`) into .bram/settings.json, keeping their values, and restores .bram.json to \
+                "{} Propose a worklist item that copies the personal keys (not the team settings \
+`server`, `launch` and `greeting`) into .bram/settings.json, keeping their values, and restores .bram.json to \
 HEAD. This leaves nothing to commit (.bram/ ignores itself), so say so when proposing, and \
 when the files are in place recommend Drop.",
                 SETTINGS_NOTE_HEAD
@@ -65069,7 +71684,7 @@ when the files are in place recommend Drop.",
                 "{} HEAD's .bram.json itself holds personal keys ({}), so restoring it would \
 keep them tracked. Propose a worklist item that copies every personal key from the working file \
 into .bram/settings.json, keeping their values, then removes them from .bram.json: delete the \
-file if only personal keys remain, else keep just the team settings such as `server`. That is a \
+file if only personal keys remain, else keep just the team settings (`server`, `launch`, `greeting`). That is a \
 real commit. Its message should tell other clones to copy their own .bram.json keys into their \
 .bram/settings.json before pulling it.",
                 SETTINGS_NOTE_HEAD,
@@ -65079,8 +71694,8 @@ real commit. Its message should tell other clones to copy their own .bram.json k
         None => (
             "unknown",
             format!(
-                "{} Propose a worklist item that copies the personal keys (not team settings \
-such as `server`) into .bram/settings.json, keeping their values, and takes them out of the \
+                "{} Propose a worklist item that copies the personal keys (not the team settings \
+`server`, `launch` and `greeting`) into .bram/settings.json, keeping their values, and takes them out of the \
 tracked .bram.json: restore it to HEAD if HEAD holds only team settings (nothing to commit; \
 recommend Drop), otherwise remove them in a commit.",
                 SETTINGS_NOTE_HEAD
@@ -65093,7 +71708,7 @@ recommend Drop), otherwise remove them in a commit.",
 // HEAD, else None (untracked, clean, absent, or git unavailable).
 fn root_settings_signature(root: &Path) -> Option<String> {
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        hidden_command("git")
             .current_dir(root)
             .args(args)
             .stderr(std::process::Stdio::null())
@@ -65126,7 +71741,7 @@ fn fold_untracked_root_settings(root: &Path) -> Option<String> {
         return None;
     }
     let git_code = |args: &[&str]| {
-        std::process::Command::new("git")
+        hidden_command("git")
             .current_dir(root)
             .args(args)
             .stdout(std::process::Stdio::null())
@@ -65157,6 +71772,22 @@ fn fold_untracked_root_settings(root: &Path) -> Option<String> {
         .as_object()
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
+    // settings-fold-keeps-team-keys: a root file declaring team settings is
+    // the repo's intent in progress, about to be committed for every clone.
+    // Folding it moved bram-studio's `greeting` and `launch` into private
+    // state on relaunch (2026-11-15, `op=settings-folded keys=greeting,
+    // launch,ui`), and the next commit silently left the file out.
+    let team: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| TEAM_SETTINGS_KEYS.contains(k))
+        .collect();
+    if !team.is_empty() {
+        return Some(format!(
+            "op=settings-fold-skipped reason=team-keys keys={}",
+            team.join(",")
+        ));
+    }
     let state = bram_state_dir(root);
     let target = state.join("settings.json");
     let how = if target.exists() {
@@ -66760,7 +73391,7 @@ fn capture_claim_tree(root: &Path, untracked_scope: &[String]) -> Option<ClaimCa
     let list = idx.with_extension("untracked");
     let _ = std::fs::remove_file(&idx);
     let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .current_dir(root)
             .env("GIT_INDEX_FILE", &idx)
             .args(args)
@@ -66790,7 +73421,9 @@ fn capture_claim_tree(root: &Path, untracked_scope: &[String]) -> Option<ClaimCa
     // its pre-boundary state in the snapshot, or those older edits would be
     // credited to the item. Undeclared untracked files do not get that
     // protection; see the late-declaration test.
-    let read = run(&["read-tree", "HEAD"]).and_then(|_| run(&["add", "-u", "--", "."]));
+    // An unborn branch reads the empty tree (freestyle-mode's first commit).
+    let base = git_base_rev(root);
+    let read = run(&["read-tree", base.as_str()]).and_then(|_| run(&["add", "-u", "--", "."]));
     let mut untracked = 0usize;
     let staged = read.and_then(|_| {
         if untracked_scope.is_empty() {
@@ -66802,7 +73435,7 @@ fn capture_claim_tree(root: &Path, untracked_scope: &[String]) -> Option<ClaimCa
         // prefixes), then add exactly that list.
         let mut args: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
         args.extend(untracked_scope.iter().map(|s| s.as_str()));
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .current_dir(root)
             .env("GIT_INDEX_FILE", &idx)
             .args(&args)
@@ -66889,7 +73522,7 @@ fn record_claim_interval<R: tauri::Runtime>(
     );
     let tree = capture.tree;
     let refname = format!("refs/bram/claims/{}", at_ms);
-    let refd = std::process::Command::new("git")
+    let refd = hidden_command("git")
         .current_dir(&root)
         .args(["update-ref", &refname, &tree])
         .output()
@@ -67085,74 +73718,6 @@ fn resolve_interval_path_owner(
     }
 }
 
-// iterate-edits-need-claim-boundaries / ghost-reassignment-inflates-totals:
-// an interval whose recorded owner has left the board (committed and pruned)
-// is a GHOST. One rule, every consumer — runs, totals, the scoped diff that
-// interval staging commits, and the independence check: **a ghost's interval
-// is unowned.** Its surviving lines report as "no item" and ride with the
-// file's next whole-file commit, which is exactly what that row's copy
-// promises. Two cleverer resolutions were tried on 2026-09-04 and both
-// lied: reassigning ghosts to a covering live item polluted staging with
-// stale patches (first live commit attempt: "patch does not apply" ×3),
-// and, kept display-only, inflated the survivor's totals with
-// already-committed content the moment a neighbour committed and pruned
-// ("Will commit +802" against a true ~+290). Each strip is collected by
-// the caller and traced as op=ghost-owner-reassigned (map always →unowned)
-// so the inference stays auditable, never silent.
-struct GhostOwnerIndex {
-    live: std::collections::HashSet<String>,
-}
-
-fn ghost_owner_index<R: tauri::Runtime>(app: &AppHandle<R>) -> GhostOwnerIndex {
-    let mut live = std::collections::HashSet::new();
-    if let Some(path) = worklist_file(app) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(items) = doc.get("items").and_then(|v| v.as_array()) {
-                    for item in items {
-                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            live.insert(id.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    GhostOwnerIndex { live }
-}
-
-impl GhostOwnerIndex {
-    // Returns (effective owner, Some(ghost id) when a strip happened). A
-    // live owner passes through untouched; a ghost becomes unowned.
-    fn strip_ghost(&self, owner: Option<String>) -> (Option<String>, Option<String>) {
-        match owner {
-            Some(id) if !self.live.contains(&id) => (None, Some(id)),
-            other => (other, None),
-        }
-    }
-}
-
-fn trace_ghost_reassignments<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    site: &str,
-    notes: &std::collections::BTreeSet<String>,
-) {
-    if notes.is_empty() {
-        return;
-    }
-    let joined: Vec<&str> = notes.iter().map(|s| s.as_str()).take(6).collect();
-    append_bram_trace_line(
-        app,
-        "claim-interval",
-        &format!(
-            "op=ghost-owner-reassigned site={} n={} map={}",
-            site,
-            notes.len(),
-            joined.join(",")
-        ),
-    );
-}
-
 // issue-395-attribution-diffs-scoped-to-declared-paths: the pathspec of every
 // item's declared files. Today it scopes the claim-boundary capture
 // (`capture_claim_tree`); it was first written for the claim-interval replay's
@@ -67183,794 +73748,12 @@ fn attribution_pathspec(declared: &std::collections::HashMap<String, Vec<String>
     set.into_iter().collect()
 }
 
-// avoid-futile-joint-commit: this item's `jointWith` — the other item ids it
-// cannot commit apart from on a shared path, derived from
-// `joint_owners_from_runs` restricted to the item's OWN declared files.
-// Empty when none of its files carry joint work, or when the item is not
-// itself a member of the joint set on a path it merely declares (a declared
-// path with no joint run for THIS id never shows a phantom relationship).
-// Sorted for stable payload output.
-fn item_joint_with(
-    id: &str,
-    files: &[String],
-    joint_owners_by_path: &std::collections::HashMap<String, std::collections::HashSet<String>>,
-) -> Vec<String> {
-    let mut out: std::collections::BTreeSet<String> = Default::default();
-    for f in files {
-        if let Some(owners) = joint_owners_by_path.get(f) {
-            if owners.contains(id) {
-                for o in owners {
-                    if o != id {
-                        out.insert(o.clone());
-                    }
-                }
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
-// issue-327 scoped diff (worklist-file-ownership-view): one scope's own patch
-// for one path. A scope is a single item id — the concatenation of
-// `git diff <a> <b> -- <path>` over the intervals that item solely owns, each
-// a plain single-owner diff (the Gerrit patch-set / GitHub per-commit
-// convention: scope, don't annotate) — or "__unattributed", the intervals
-// owned by no single item (multi-id claims). Work predating the first capture
-// belongs to no interval, so it appears only in the combined diff; this route
-// reports what the claim store records and never guesses.
-//
-// Computed lazily per request rather than carried in the board payload — the
-// #323 lesson: a scope is opened by a click, so its cost is paid on that
-// click, not on every board build.
-fn claim_interval_diff<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    scope: &str,
-    path: &str,
-) -> serde_json::Value {
-    let empty = serde_json::json!({ "patch": "", "intervals": 0 });
-    let Some(root) = project_root(Some(app)) else {
-        return empty;
-    };
-    let Ok(text) = std::fs::read_to_string(resource_relative_path(&root, CLAIM_INTERVALS_REL))
-    else {
-        return empty;
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return empty;
-    };
-    let Some(arr) = doc.get("intervals").and_then(|v| v.as_array()) else {
-        return empty;
-    };
-    let ghosts = ghost_owner_index(app);
-    let declared = worklist_declared_files(app);
-    let mut ghost_notes: std::collections::BTreeSet<String> = Default::default();
-    let mut patch = String::new();
-    // fix-patch-composition-for-repeated-paths: the same per-interval
-    // sections that get concatenated into `patch`, kept individually and in
-    // record order. `git apply --cached --reverse` does not compose when a
-    // patch carries more than one `diff --git a/<path> b/<path>` section for
-    // the same path (docs/attribution-model.md §4, case 5) — it silently
-    // reverses only the last one. Exposing the sections lets a caller that
-    // needs to undo this candidate's work reverse them one at a time instead
-    // of relying on one `git apply` over the concatenation.
-    let mut sections: Vec<String> = Vec::new();
-    let mut matched = 0usize;
-    let mut spawns = 0usize;
-    for (i, rec) in arr.iter().enumerate() {
-        let Some(a) = rec.get("ref").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        // Same ownership rule as the attribution replay, per PATH (joint-
-        // interval-files-disambiguation): a multi-id claim's path declared by
-        // exactly one of its ids scopes to that id; declared by several or
-        // none, it stays out of every single-item scope (__unattributed
-        // collects it). Ghost intervals are deliberately NOT reassigned here
-        // (unlike the runs): their patches span old trees whose content may
-        // already be in HEAD, so pulling one into an item's commit patch can
-        // never apply — the first live attempt failed on exactly this
-        // ("patch does not apply" across three files, 2026-09-04 22:1x). A
-        // ghost's surviving lines ride with the file's next WHOLE-FILE
-        // commit, which is what the Ownership "no item" row promises.
-        let ids: Vec<String> = rec
-            .get("ids")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let owner = match resolve_interval_path_owner(&ids, path, &declared) {
-            IntervalPathOwner::Single(id) => Some(id),
-            _ => None,
-        };
-        let (owner, from) = ghosts.strip_ghost(owner);
-        if let Some(f) = from {
-            ghost_notes.insert(format!("{}→unowned", f));
-        }
-        let wanted = match &owner {
-            Some(id) => id == scope,
-            None => scope == "__unattributed",
-        };
-        if !wanted {
-            continue;
-        }
-        let next = arr
-            .get(i + 1)
-            .and_then(|r| r.get("ref"))
-            .and_then(|v| v.as_str());
-        // The open interval (no successor) diffs against the working tree.
-        let mut args: Vec<&str> = vec!["diff", a];
-        if let Some(b) = next {
-            args.push(b);
-        }
-        args.push("--");
-        args.push(path);
-        spawns += 1;
-        let out = std::process::Command::new("git")
-            .current_dir(&root)
-            .args(&args)
-            .output();
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout);
-            if !s.trim().is_empty() {
-                matched += 1;
-                patch.push_str(&s);
-                sections.push(s.into_owned());
-            }
-        }
-    }
-    trace_ghost_reassignments(app, "scoped-diff", &ghost_notes);
-    append_bram_trace_line(
-        app,
-        "claim-interval",
-        &format!(
-            "op=scoped-diff scope={} path={} intervals={} spawns={}",
-            scope, path, matched, spawns
-        ),
-    );
-    // issue-273-membership-engine-observe: the spawn count rides the return so
-    // the membership engine's own `op=membership spawns=` figure can include
-    // the diffs this call ran on its behalf (the CLAIM_ATTR_SPAWNS discipline:
-    // a cost asserted rather than measured is how a path quietly pays full
-    // price). Additive — both prior consumers read only `patch`/`intervals`.
-    // `sections` is additive too (fix-patch-composition-for-repeated-paths):
-    // every existing consumer reads only `patch`/`intervals`/`spawns`, which
-    // stay byte-identical to before.
-    serde_json::json!({ "patch": patch, "intervals": matched, "spawns": spawns, "sections": sections })
-}
-
-// issue-327 interval staging: commit the requested items' OWN hunks by
-// applying their interval patches to a scratch index seeded from HEAD and
-// issue-430-dependent-commit-offer: the combined interval patch for `ids`,
-// built the way the commit builds it, shared by `interval_stage_commit` and
-// `interval_commit_precheck` so the pane's offer and the gate cannot drift.
-// Each requested id's own hunks across its files. A per-path chunk ALREADY IN
-// HEAD (reverse-applies cleanly against the HEAD-seeded index) is skipped
-// rather than accumulated — issue-364's resume case: an item retained after a
-// partial commit still has its intervals on record, and re-deriving the
-// committed patch would fail the order-independence gate with a misleading
-// "defined relative to another item's work". With every chunk already applied,
-// the honest answer is the no-interval refusal.
-fn interval_build_patch<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    ids: &[String],
-    item_files: &std::collections::HashMap<String, Vec<String>>,
-    git_idx: &dyn Fn(&[&str]) -> Result<String, String>,
-    pfile: &std::path::Path,
-) -> (String, Vec<String>) {
-    let pfile_chk = pfile.to_string_lossy().to_string();
-    let mut patch = String::new();
-    let mut committed: Vec<String> = Vec::new();
-    for id in ids {
-        for path in item_files.get(id).cloned().unwrap_or_default() {
-            // gate-names-the-outside-commit-that-strands-an-item: a verified
-            // re-anchor replaces the window patch for this path (see
-            // reanchor_override_patch; a stale record falls through).
-            if let Some(p) = reanchor_override_patch(app, id, &path) {
-                patch.push_str(&p);
-                if !committed.contains(&path) {
-                    committed.push(path);
-                }
-                continue;
-            }
-            let d = claim_interval_diff(app, id, &path);
-            let Some(p) = d.get("patch").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if p.trim().is_empty() {
-                continue;
-            }
-            // issue-430 (problem 4): a chunk that CREATES the file cannot be
-            // already in HEAD unless HEAD has the path. #430's trace logged
-            // `interval-already-applied` for an untracked new file, #419's
-            // signature for a declared new file left out of a commit.
-            let creates = patch_creates_file(p);
-            let in_head =
-                !creates || git_idx(&["cat-file", "-e", &format!("HEAD:{}", path)]).is_ok();
-            if in_head
-                && std::fs::write(pfile, p).is_ok()
-                && git_idx(&["apply", "--cached", "--check", "--reverse", &pfile_chk]).is_ok()
-            {
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    &format!(
-                        "op=interval-already-applied path={} creates={} sections={}",
-                        path,
-                        creates,
-                        p.matches("diff --git ").count()
-                    ),
-                );
-                continue;
-            }
-            patch.push_str(p);
-            if !committed.contains(&path) {
-                committed.push(path);
-            }
-        }
-    }
-    (patch, committed)
-}
-
-// `git diff --numstat` lines → path → (added, removed). Binary files report
-// "-\t-" and count as (0, 0).
-fn parse_numstat_take(text: &str) -> std::collections::BTreeMap<String, (usize, usize)> {
-    let mut out = std::collections::BTreeMap::new();
-    for line in text.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let (Some(a), Some(r), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let path = p.trim().trim_matches('"').to_string();
-        if path.is_empty() {
-            continue;
-        }
-        out.insert(path, (a.parse().unwrap_or(0), r.parse().unwrap_or(0)));
-    }
-    out
-}
-
-fn patch_creates_file(patch: &str) -> bool {
-    patch
-        .lines()
-        .any(|l| l.starts_with("new file mode") || l == "--- /dev/null")
-}
-
-fn interval_dependent_refusal(git_err: &str) -> String {
-    format!(
-        "commit refused: the requested item's interval patch does not apply to HEAD — its \
-         change is defined relative to another begun item's work not in this request. Commit \
-         that item first, or approve both together. (git apply: {})",
-        git_err
-    )
-}
-
-// The paths `git apply --check` names as failing: "error: patch failed:
-// <path>:<line>" and "error: <path>: patch does not apply".
-fn git_apply_failed_paths(err: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in err.split(['\n', '|']) {
-        let l = line.trim();
-        let path = if let Some(rest) = l.strip_prefix("error: patch failed: ") {
-            rest.rsplit_once(':').map(|(p, _)| p.to_string())
-        } else if let Some(rest) = l.strip_prefix("error: ") {
-            rest.strip_suffix(": patch does not apply")
-                .map(String::from)
-        } else {
-            None
-        };
-        if let Some(p) = path {
-            if !out.contains(&p) {
-                out.push(p);
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod issue_430_tests {
-    use super::{git_apply_failed_paths, parse_numstat_take, patch_creates_file};
-
-    // issue-425-retire-replay: the entangled take is read from numstat.
-    #[test]
-    fn numstat_take_parses_text_binary_and_quoted_paths() {
-        let t = parse_numstat_take("3\t1\ta.txt\n-\t-\timg.png\n2\t0\t\"dir/b c.txt\"\n\n");
-        assert_eq!(t.get("a.txt"), Some(&(3, 1)));
-        assert_eq!(t.get("img.png"), Some(&(0, 0)));
-        assert_eq!(t.get("dir/b c.txt"), Some(&(2, 0)));
-        assert_eq!(t.len(), 3);
-    }
-
-    #[test]
-    fn failed_paths_parse_the_issue_430_error() {
-        // The git half of #430's refusal, verbatim.
-        let e = "error: patch failed: Main.xmlui:62\nerror: Main.xmlui: patch does not apply\nerror: patch failed: Globals.xs:380\nerror: Globals.xs: patch does not apply\nerror: patch failed: layout.json:7\nerror: layout.json: patch does not apply";
-        assert_eq!(
-            git_apply_failed_paths(e),
-            vec!["Main.xmlui", "Globals.xs", "layout.json"]
-        );
-        assert!(git_apply_failed_paths("fatal: something else").is_empty());
-        assert_eq!(
-            git_apply_failed_paths("error: patch failed: dir/a b.txt:3"),
-            vec!["dir/a b.txt"]
-        );
-    }
-
-    #[test]
-    fn creation_chunks_are_recognized() {
-        let create = "diff --git a/s.sh b/s.sh\nnew file mode 100755\nindex 0000000..23d2ecc\n--- /dev/null\n+++ b/s.sh\n@@ -0,0 +1 @@\n+x\n";
-        assert!(patch_creates_file(create));
-        let modify = "diff --git a/s.sh b/s.sh\n--- a/s.sh\n+++ b/s.sh\n@@ -1 +1 @@\n-x\n+y\n";
-        assert!(!patch_creates_file(modify));
-    }
-}
-
-// gate-names-the-outside-commit-that-strands-an-item: when an entangled
-// item's interval patch no longer applies to HEAD, the cause is not always
-// another begun item's uncommitted work (issue-430's dependency case). On
-// 2026-11-02 two direct commits (skip-worklist turns, their own lines staged)
-// changed files two applied items had already changed; each item's patch then
-// failed against HEAD, the host blamed the other item (`commitDependsOn`), and
-// the pane drew a loop with every Commit dim ("I can't find any way to light
-// up a commit button"). These helpers name the commits that stranded the
-// item: commits since it began, touching the failing paths, that the
-// Worklist's gate did not make.
-#[derive(Clone, Debug, PartialEq)]
-struct StrandingCommit {
-    sha: String,
-    subject: String,
-    paths: Vec<String>,
-}
-
-// Pure attribution over `git log --format=%x00%H%x09%s --name-only` output:
-// one NUL-led record per commit, its touched paths under the header. A commit
-// counts when it touched one of `paths` (a declared directory covers its
-// files) and `is_gate` says the Worklist did not make it. Newest first, as
-// git lists them.
-fn stranding_commits_from_log(
-    log: &str,
-    paths: &[String],
-    is_gate: &dyn Fn(&str) -> bool,
-) -> Vec<StrandingCommit> {
-    let mut out = Vec::new();
-    for record in log.split('\0').filter(|r| !r.trim().is_empty()) {
-        let mut lines = record.lines();
-        let Some(head) = lines.next() else { continue };
-        let Some((sha, subject)) = head.split_once('\t') else {
-            continue;
-        };
-        let sha = sha.trim();
-        if sha.is_empty() || is_gate(sha) {
-            continue;
-        }
-        let touched: Vec<String> = lines
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty() && paths.iter().any(|p| declared_covers(p, l)))
-            .collect();
-        if touched.is_empty() {
-            continue;
-        }
-        out.push(StrandingCommit {
-            sha: sha.to_string(),
-            subject: subject.trim().to_string(),
-            paths: touched,
-        });
-    }
-    out
-}
-
-fn outside_commits_touching<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    since_ms: i64,
-    paths: &[String],
-) -> Vec<StrandingCommit> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let since = format!("--since=@{}", since_ms / 1000);
-    let mut args = vec![
-        "log",
-        "--format=%x00%H%x09%s",
-        "--name-only",
-        since.as_str(),
-        "--",
-    ];
-    args.extend(paths.iter().map(|p| p.as_str()));
-    let Ok(out) = git_run(app, &args) else {
-        return Vec::new();
-    };
-    stranding_commits_from_log(&out, paths, &|sha| is_gate_sha(app, sha))
-}
-
-fn stranding_json(list: &[StrandingCommit]) -> serde_json::Value {
-    serde_json::Value::Array(
-        list.iter()
-            .map(|c| {
-                serde_json::json!({
-                    "sha": c.sha,
-                    "short": c.sha.chars().take(7).collect::<String>(),
-                    "subject": c.subject,
-                    "paths": c.paths,
-                })
-            })
-            .collect(),
-    )
-}
-
-// Per item, keyed on HEAD, the item's start and the failing paths: the board
-// is served many times a minute and this answer moves only when a commit
-// lands or the failing set changes.
-fn stranded_by_cached<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    id: &str,
-    begun_ms: i64,
-    paths: &[String],
-    head: &str,
-) -> Vec<StrandingCommit> {
-    static CACHE: std::sync::OnceLock<
-        Mutex<std::collections::HashMap<String, (String, Vec<StrandingCommit>)>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Default::default()));
-    let key = format!("{}|{}|{}", head, begun_ms, paths.join(","));
-    if let Ok(g) = cache.lock() {
-        if let Some((k, r)) = g.get(id) {
-            if *k == key {
-                return r.clone();
-            }
-        }
-    }
-    let r = outside_commits_touching(app, begun_ms, paths);
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "worklist-commit",
-            &format!(
-                "op=stranded-by item={} commits={} paths={}",
-                id,
-                r.iter()
-                    .map(|c| c.sha.chars().take(7).collect::<String>())
-                    .collect::<Vec<_>>()
-                    .join(","),
-                paths.join(",")
-            ),
-        );
-    }
-    if let Ok(mut g) = cache.lock() {
-        g.insert(id.to_string(), (key, r.clone()));
-    }
-    r
-}
-
-// Re-anchor (`POST /__worklist/reanchor`): a stranded item's way back to a
-// commit of its own, without rewriting history. A record under `reanchors` in
-// the claim-intervals sidecar says: for this item and path, at this HEAD and
-// this file content, `git diff HEAD -- path` IS the item's patch. The handler
-// writes one only when membership credits the path's every uncommitted line
-// to the item alone (`reanchor_refusal_reason`), which is exactly when that
-// diff carries nobody else's work. `interval_build_patch` uses the record in
-// place of the window patch while HEAD and the file's bytes still match; a
-// later commit or edit makes it stale and the window patch is used again
-// (the status quo, never a wrong take). Prune drops records of pruned items.
-const REANCHORS_KEY: &str = "reanchors";
-static REANCHOR_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn claim_intervals_doc<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-) -> Option<(std::path::PathBuf, serde_json::Value)> {
-    let root = project_root(Some(app))?;
-    let sidecar = resource_relative_path(&root, CLAIM_INTERVALS_REL);
-    let text = std::fs::read_to_string(&sidecar).ok()?;
-    let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    Some((sidecar, doc))
-}
-
 fn write_claim_intervals_doc(sidecar: &Path, doc: &serde_json::Value) -> bool {
     let Ok(body) = serde_json::to_string_pretty(doc) else {
         return false;
     };
     let tmp = sidecar.with_extension("json.tmp");
     std::fs::write(&tmp, format!("{}\n", body)).is_ok() && std::fs::rename(&tmp, sidecar).is_ok()
-}
-
-fn prune_reanchor_records(
-    doc: &mut serde_json::Value,
-    live: &std::collections::HashSet<String>,
-) -> usize {
-    let Some(arr) = doc.get_mut(REANCHORS_KEY).and_then(|v| v.as_array_mut()) else {
-        return 0;
-    };
-    let before = arr.len();
-    arr.retain(|r| {
-        r.get("id")
-            .and_then(|v| v.as_str())
-            .map(|id| live.contains(id))
-            .unwrap_or(false)
-    });
-    before - arr.len()
-}
-
-// Pure, and only a courtesy: when membership credits another begun item with
-// lines on the path, name it, since the way out is then a joint commit, not a
-// re-anchor. The soundness decision itself is `reanchor_verified_blob`, not
-// membership. Membership's removed-line attribution is computed against
-// HEAD, and the outside commit that strands an item moves HEAD, so in
-// exactly the stranded case it reports the item's own deletions as unowned
-// (the first live probe: `unowned-lines:+0-3` on a file only the item had
-// touched).
-fn reanchor_refusal_reason(b: &MembershipPathBuckets, id: &str) -> Option<String> {
-    let others: Vec<&str> = b
-        .owners
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|o| *o != id)
-        .collect();
-    if !others.is_empty() {
-        return Some(format!("other-owners:{}", others.join("+")));
-    }
-    None
-}
-
-// The proof that `git diff HEAD -- path` is exactly this item's work: the
-// item's own window patch for the path, applied to HEAD's copy of the file,
-// must reproduce the worktree file byte for byte. Then the worktree differs
-// from HEAD on that path by the item's windows and nothing else: no other
-// item's lines, no unowned lines, no drift. The apply is tried with normal
-// context, then one line, then none: the stranding commit changed the lines
-// around the item's hunks, so the context is what fails, and line numbers
-// still place the hunks; a misplacement cannot pass the equality. Returns
-// the blob the item's work produced on HEAD (equal to the worktree's) or
-// None with a reason.
-fn reanchor_verified_blob<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    path: &str,
-    own_patch: &str,
-    worktree_blob: &str,
-) -> Result<String, String> {
-    let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let idx = std::env::temp_dir().join(format!(
-        "bram-reanchor-index-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let pfile = idx.with_extension("patch");
-    if std::fs::write(&pfile, own_patch).is_err() {
-        return Err("patch-write-failed".to_string());
-    }
-    let git_idx = |args: &[&str]| -> Result<String, String> {
-        let out = std::process::Command::new("git")
-            .current_dir(&root)
-            .env("GIT_INDEX_FILE", &idx)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let pfile_s = pfile.to_string_lossy().to_string();
-    let mut last = String::from("apply-failed");
-    let mut found: Option<String> = None;
-    for ctx in [None, Some("-C1"), Some("-C0")] {
-        let _ = std::fs::remove_file(&idx);
-        if git_idx(&["read-tree", "HEAD"]).is_err() {
-            last = "scratch-index-failed".to_string();
-            break;
-        }
-        let mut args: Vec<&str> = vec!["apply", "--cached"];
-        if let Some(c) = ctx {
-            args.push(c);
-        }
-        args.push(&pfile_s);
-        if git_idx(&args).is_err() {
-            continue;
-        }
-        // "100644 <blob> 0	<path>"
-        let staged = git_idx(&["ls-files", "--stage", "--", path]).unwrap_or_default();
-        let blob = staged.split_whitespace().nth(1).unwrap_or("").to_string();
-        if blob == worktree_blob {
-            found = Some(blob);
-            break;
-        }
-        last = "not-only-this-items-work".to_string();
-    }
-    let _ = std::fs::remove_file(&idx);
-    let _ = std::fs::remove_file(&pfile);
-    found.ok_or(last)
-}
-
-fn reanchor_override_patch<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    id: &str,
-    path: &str,
-) -> Option<String> {
-    let (_, doc) = claim_intervals_doc(app)?;
-    let rec = doc
-        .get(REANCHORS_KEY)
-        .and_then(|v| v.as_array())?
-        .iter()
-        .find(|r| {
-            r.get("id").and_then(|v| v.as_str()) == Some(id)
-                && r.get("path").and_then(|v| v.as_str()) == Some(path)
-        })?
-        .clone();
-    let head_rec = rec.get("head").and_then(|v| v.as_str())?.to_string();
-    let blob_rec = rec.get("blob").and_then(|v| v.as_str())?.to_string();
-    let head = git_run(app, &["rev-parse", "HEAD"])
-        .ok()?
-        .trim()
-        .to_string();
-    if head != head_rec {
-        append_bram_trace_line(
-            app,
-            "worklist-commit",
-            &format!("op=reanchor-stale id={} path={} reason=head", id, path),
-        );
-        return None;
-    }
-    let blob = git_run(app, &["hash-object", "--", path])
-        .ok()?
-        .trim()
-        .to_string();
-    if blob != blob_rec {
-        append_bram_trace_line(
-            app,
-            "worklist-commit",
-            &format!("op=reanchor-stale id={} path={} reason=blob", id, path),
-        );
-        return None;
-    }
-    let mut patch = git_run(app, &["diff", "--no-color", "HEAD", "--", path]).ok()?;
-    if patch.trim().is_empty() {
-        return None;
-    }
-    if !patch.ends_with('\n') {
-        patch.push('\n');
-    }
-    append_bram_trace_line(
-        app,
-        "worklist-commit",
-        &format!("op=reanchor-used id={} path={}", id, path),
-    );
-    Some(patch)
-}
-
-#[cfg(test)]
-mod stranding_tests {
-    use super::{
-        prune_reanchor_records, reanchor_refusal_reason, stranding_commits_from_log,
-        MembershipPathBuckets, StrandingCommit,
-    };
-
-    const LOG: &str = "\0aaaa111\tDirect commit to arch\n\norientation/arch.js\nREADME.md\n\
-                       \0bbbb222\tGate commit of a sibling\n\norientation/arch.js\n\
-                       \0cccc333\tUnrelated\n\ndocs/x.md\n";
-
-    #[test]
-    fn names_outside_commits_and_skips_gate_commits() {
-        let paths = vec!["orientation/arch.js".to_string()];
-        let got = stranding_commits_from_log(LOG, &paths, &|sha| sha == "bbbb222");
-        assert_eq!(
-            got,
-            vec![StrandingCommit {
-                sha: "aaaa111".to_string(),
-                subject: "Direct commit to arch".to_string(),
-                paths: vec!["orientation/arch.js".to_string()],
-            }]
-        );
-    }
-
-    #[test]
-    fn a_declared_directory_covers_its_files() {
-        let paths = vec!["orientation".to_string()];
-        let got = stranding_commits_from_log(LOG, &paths, &|_| false);
-        let shas: Vec<&str> = got.iter().map(|c| c.sha.as_str()).collect();
-        assert_eq!(shas, vec!["aaaa111", "bbbb222"]);
-        assert_eq!(got[0].paths, vec!["orientation/arch.js".to_string()]);
-    }
-
-    #[test]
-    fn no_touching_commit_means_a_genuine_dependency() {
-        let paths = vec!["src/other.rs".to_string()];
-        assert!(stranding_commits_from_log(LOG, &paths, &|_| false).is_empty());
-    }
-
-    fn bucket(owners: &[&str]) -> MembershipPathBuckets {
-        let mut b = MembershipPathBuckets::default();
-        for o in owners {
-            b.owners.insert(o.to_string());
-        }
-        b
-    }
-
-    #[test]
-    fn reanchor_names_other_owners_and_nothing_else() {
-        assert_eq!(reanchor_refusal_reason(&bucket(&["a"]), "a"), None);
-        // Membership's own-line counts are not consulted: in the stranded
-        // case they misreport the item's deletions as unowned.
-        let mut partial = bucket(&["a"]);
-        partial.per_item.insert(vec!["a".to_string()], (3, 0));
-        partial.universe = (3, 3);
-        assert_eq!(reanchor_refusal_reason(&partial, "a"), None);
-        assert_eq!(
-            reanchor_refusal_reason(&bucket(&["a", "b"]), "a").as_deref(),
-            Some("other-owners:b")
-        );
-        assert_eq!(reanchor_refusal_reason(&bucket(&[]), "a"), None);
-    }
-
-    #[test]
-    fn prune_drops_records_of_items_no_longer_on_the_board() {
-        let mut doc = serde_json::json!({
-            "intervals": [],
-            "reanchors": [
-                {"id": "live", "path": "a.txt"},
-                {"id": "gone", "path": "b.txt"},
-                {"path": "no-id.txt"}
-            ]
-        });
-        let live: std::collections::HashSet<String> = ["live".to_string()].into_iter().collect();
-        assert_eq!(prune_reanchor_records(&mut doc, &live), 2);
-        assert_eq!(doc["reanchors"].as_array().map(|a| a.len()), Some(1));
-        let mut none = serde_json::json!({"intervals": []});
-        assert_eq!(prune_reanchor_records(&mut none, &live), 0);
-    }
-}
-
-// issue-430-dependent-commit-offer: precheck results keyed by (HEAD, take,
-// interval paths), so the Worklist's frequent recompute runs git only when
-// something moved.
-fn commit_precheck_cached<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    id: &str,
-    declared: &[String],
-    key: &str,
-) -> Result<std::collections::BTreeMap<String, (usize, usize)>, Vec<String>> {
-    type Take = std::collections::BTreeMap<String, (usize, usize)>;
-    static CACHE: std::sync::OnceLock<
-        Mutex<std::collections::HashMap<String, (String, Result<Take, Vec<String>>)>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Default::default()));
-    if let Ok(g) = cache.lock() {
-        if let Some((k, r)) = g.get(id) {
-            if k == key {
-                return r.clone();
-            }
-        }
-    }
-    let mut files: std::collections::HashMap<String, Vec<String>> = Default::default();
-    files.insert(id.to_string(), declared.to_vec());
-    let pre_started = std::time::Instant::now();
-    let r = interval_commit_precheck(app, &[id.to_string()], &files);
-    let pre_ms = pre_started.elapsed().as_millis();
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "worklist-commit",
-            &format!(
-                "op=commit-precheck item={} ms={} result={}",
-                id,
-                pre_ms,
-                match &r {
-                    Ok(take) => {
-                        let (a, rm) = take
-                            .values()
-                            .fold((0, 0), |acc, v| (acc.0 + v.0, acc.1 + v.1));
-                        format!("applies take=+{}-{}", a, rm)
-                    }
-                    Err(p) => format!("dependent paths={}", p.join(",")),
-                }
-            ),
-        );
-    }
-    if let Ok(mut g) = cache.lock() {
-        g.insert(id.to_string(), (key.to_string(), r.clone()));
-    }
-    r
 }
 
 // issue-430: the last commit refusal per item, shown on its row until HEAD
@@ -68006,343 +73789,6 @@ fn last_commit_refusal_for(id: &str, head: &str) -> Option<(i64, String)> {
     }
 }
 
-// issue-430-dependent-commit-offer: the gate's own order-independence check,
-// run ahead of the click on a scratch index (worktree and real index never
-// touched). Ok(()) when committing `ids` alone would apply; Err(failing paths)
-// when the patch is defined relative to work not in the request. A request
-// with nothing to stage is Ok here; the gate's no-interval refusal covers it.
-// issue-425-retire-replay: on success, also returns what the commit would
-// take per path, (added, removed) from `git diff --cached --numstat HEAD`
-// after applying the patch to the scratch index. That is the staged result,
-// so an item that created a file and later rewrote it counts the file once,
-// as the commit will, not once per interval section.
-fn interval_commit_precheck<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    ids: &[String],
-    item_files: &std::collections::HashMap<String, Vec<String>>,
-) -> Result<std::collections::BTreeMap<String, (usize, usize)>, Vec<String>> {
-    let Some(root) = project_root(Some(app)) else {
-        return Ok(Default::default());
-    };
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let idx = std::env::temp_dir().join(format!(
-        "bram-precheck-index-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let pfile = idx.with_extension("patch");
-    let git_idx = |args: &[&str]| -> Result<String, String> {
-        let out = std::process::Command::new("git")
-            .current_dir(&root)
-            .env("GIT_INDEX_FILE", &idx)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let result = (|| {
-        if git_idx(&["read-tree", "HEAD"]).is_err() {
-            return Ok(Default::default());
-        }
-        let (patch, _) = interval_build_patch(app, ids, item_files, &git_idx, &pfile);
-        if patch.trim().is_empty() || std::fs::write(&pfile, &patch).is_err() {
-            return Ok(Default::default());
-        }
-        // A real apply, not --check: the index is scratch, and the applied
-        // state is what the take is read from. Fails exactly when --check would.
-        if let Err(e) = git_idx(&["apply", "--cached", &pfile.to_string_lossy()]) {
-            return Err(git_apply_failed_paths(&e));
-        }
-        let numstat =
-            git_idx(&["diff", "--cached", "--numstat", "--no-renames", "HEAD"]).unwrap_or_default();
-        Ok(parse_numstat_take(&numstat))
-    })();
-    let _ = std::fs::remove_file(&idx);
-    let _ = std::fs::remove_file(&pfile);
-    result
-}
-
-// committing that tree — the worktree and the real index are NEVER touched.
-// This is what makes committing one entangled item safe while another begun
-// item's uncommitted work remains in shared files: whole-file staging takes
-// the neighbour's hunks, interval staging takes only what claim_interval_diff
-// attributes to the requested ids.
-//
-// Order-independence is decided by git, not enforced: `git apply --check`
-// against the HEAD-seeded index fails when a requested item's patch is defined
-// relative to another begun item's work not in this request (the dependency
-// case), and the caller reports it. Returns (sha, committed_paths) or an error
-// the handler surfaces (falling back to whole-file staging only when there is
-// genuinely no interval to stage).
-fn interval_stage_commit<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    ids: &[String],
-    message: &str,
-    item_files: &std::collections::HashMap<String, Vec<String>>,
-) -> Result<(String, Vec<String>), String> {
-    let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let idx = std::env::temp_dir().join(format!(
-        "bram-commit-index-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let pfile = idx.with_extension("patch");
-    let _ = std::fs::remove_file(&idx);
-    let git_idx = |args: &[&str]| -> Result<String, String> {
-        let out = std::process::Command::new("git")
-            .current_dir(&root)
-            .env("GIT_INDEX_FILE", &idx)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let cleanup = || {
-        let _ = std::fs::remove_file(&idx);
-        let _ = std::fs::remove_file(&pfile);
-    };
-    if let Err(e) = git_idx(&["read-tree", "HEAD"]) {
-        cleanup();
-        return Err(format!("scratch index seed failed: {}", e));
-    }
-    let (patch, committed) = interval_build_patch(app, ids, item_files, &git_idx, &pfile);
-    if patch.trim().is_empty() {
-        cleanup();
-        return Err("no-interval".to_string());
-    }
-    if let Err(e) = std::fs::write(&pfile, &patch) {
-        cleanup();
-        return Err(format!("patch write failed: {}", e));
-    }
-    let pfile_s = pfile.to_string_lossy().to_string();
-    // The order-independence gate. `--3way` is deliberately NOT used: on
-    // genuinely overlapping edits it writes conflict markers and succeeds,
-    // which would commit `<<<<<<<` under an item's id.
-    if let Err(e) = git_idx(&["apply", "--cached", "--check", &pfile_s]) {
-        cleanup();
-        return Err(interval_dependent_refusal(&e));
-    }
-    if let Err(e) = git_idx(&["apply", "--cached", &pfile_s]) {
-        cleanup();
-        return Err(format!("interval apply failed after check passed: {}", e));
-    }
-    let tree = match git_idx(&["write-tree"]) {
-        Ok(t) => t,
-        Err(e) => {
-            cleanup();
-            return Err(format!("write-tree failed: {}", e));
-        }
-    };
-    let head = match git_run(app, &["rev-parse", "HEAD"]) {
-        Ok(s) => s.trim().to_string(),
-        Err(e) => {
-            cleanup();
-            return Err(e);
-        }
-    };
-    // commit-tree ignores the index (it takes a tree + parent), so no
-    // GIT_INDEX_FILE — it must use the real repo, and it never touches the
-    // worktree or the real index.
-    let sha =
-        match worklist_git_lock_retry(app, &["commit-tree", &tree, "-p", &head, "-m", message]) {
-            Ok(s) => s.trim().to_string(),
-            Err(e) => {
-                cleanup();
-                return Err(format!("commit-tree failed: {}", e));
-            }
-        };
-    if let Err(e) = worklist_git_lock_retry(app, &["update-ref", "HEAD", &sha]) {
-        cleanup();
-        return Err(format!("update-ref failed: {}", e));
-    }
-    cleanup();
-    // issue-357: update-ref moved HEAD but the REAL index still holds
-    // pre-commit blobs for every path this commit touched, so each reads
-    // `MM` in git status and the next plain worklist-commit refuses on
-    // "unrelated files are staged" — phantom staging with zero real work
-    // (live case: bd4f3d8 then the #355 commit, refused on a clean-worktree
-    // guard_policy.rs). Refresh exactly the committed paths — the automated
-    // form of the manual `git reset -- <paths>` recovery; the worktree (the
-    // neighbour's uncommitted hunks) is untouched. Failure is traced, not
-    // fatal: the commit is already real, and the stale index is a hazard
-    // the next commit's refusal names.
-    {
-        let mut args: Vec<&str> = vec!["reset", "-q", "--"];
-        args.extend(committed.iter().map(|s| s.as_str()));
-        if let Err(e) = worklist_git_lock_retry(app, &args) {
-            append_bram_trace_line(
-                app,
-                "worklist-commit",
-                &format!(
-                    "op=interval-index-refresh-failed detail={}",
-                    e.replace(['\n', '\r'], " ")
-                ),
-            );
-        }
-    }
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "worklist-commit",
-            &format!(
-                "op=interval-staged sha={} files={} ids={}",
-                &sha[..sha.len().min(7)],
-                committed.len(),
-                ids.len()
-            ),
-        );
-    }
-    Ok((sha, committed))
-}
-
-// issue-364 residual disclosure: after an interval-staged commit, the
-// requested items' declared files may still carry worktree diffs vs the
-// fresh HEAD. Lines attributed to another begun item are the NORMAL
-// interval-staging outcome (the neighbour's work staying put); lines owned
-// by nobody — or by the requested item itself, or jointly with it — mean
-// the requested item's work is probably incomplete: it was edited in
-// unclaimed time, no interval captured it, and the old behavior (plain
-// success + unconditional prune) orphaned it with its owner erased
-// (field case: 10fdd12, then bcb2a7e absorbing the orphan). These two
-// pure functions classify the residue; the route discloses it in the
-// response and withholds the prune for items with unowned residue.
-
-// The residual content of a `git diff HEAD -- <path>` patch, resolved to
-// worktree coordinates by walking each hunk's BODY: `added` holds the
-// worktree line number of every `+` line (the changed content attribution
-// can actually place — the first cut classified the header's whole new-side
-// range and its context lines, unowned by construction, misread benign
-// neighbour residue as unowned in the live acceptance run), and
-// `pure_deletion_hunk` marks any hunk that removes lines without adding —
-// deleted content has no worktree line to attribute, so it classifies
-// unowned. Deletions paired with additions (ordinary modifications) ride
-// their `+` lines.
-struct ResidualLines {
-    added: Vec<usize>,
-    pure_deletion_hunk: bool,
-}
-
-fn diff_residual_lines(patch: &str) -> ResidualLines {
-    let mut added: Vec<usize> = Vec::new();
-    let mut pure_deletion_hunk = false;
-    let mut new_line = 0usize;
-    let mut in_hunk = false;
-    let mut hunk_plus = 0usize;
-    let mut hunk_minus = 0usize;
-    let close_hunk = |plus: &mut usize, minus: &mut usize, flag: &mut bool| {
-        if *minus > 0 && *plus == 0 {
-            *flag = true;
-        }
-        *plus = 0;
-        *minus = 0;
-    };
-    for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("@@ ") {
-            if in_hunk {
-                close_hunk(&mut hunk_plus, &mut hunk_minus, &mut pure_deletion_hunk);
-            }
-            in_hunk = true;
-            new_line = rest
-                .split_whitespace()
-                .find(|t| t.starts_with('+'))
-                .map(|t| {
-                    let spec = &t[1..];
-                    spec.split_once(',')
-                        .map(|(s, _)| s)
-                        .unwrap_or(spec)
-                        .parse()
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-            continue;
-        }
-        if !in_hunk {
-            continue;
-        }
-        if line.starts_with("+++") || line.starts_with("---") {
-            continue;
-        }
-        if let Some(_) = line.strip_prefix('+') {
-            added.push(new_line);
-            new_line += 1;
-            hunk_plus += 1;
-        } else if line.starts_with('-') {
-            hunk_minus += 1;
-        } else if line.starts_with("diff ") || line.starts_with("index ") {
-            close_hunk(&mut hunk_plus, &mut hunk_minus, &mut pure_deletion_hunk);
-            in_hunk = false;
-        } else {
-            // Context line (or "\ No newline at end of file", which does
-            // not advance either side — but misadvancing by one on the
-            // final line of a hunk cannot add a phantom `+`).
-            if !line.starts_with('\\') {
-                new_line += 1;
-            }
-        }
-    }
-    if in_hunk {
-        close_hunk(&mut hunk_plus, &mut hunk_minus, &mut pure_deletion_hunk);
-    }
-    ResidualLines {
-        added,
-        pure_deletion_hunk,
-    }
-}
-
-// Classify one path's residual `+` lines against its attribution runs.
-// Returns "unowned" when ANY residual line is not accounted to a begun
-// item outside the request — the withholding condition — else the
-// comma-joined owner ids (the benign neighbours whose work is staying).
-// Fail-safe direction: a line covered by no run, a pure-deletion hunk,
-// a run owned by a requested or non-begun item, and a joint run with any
-// requested/non-begun member all classify as unowned; the cost of a
-// false positive is an item left on the board with a Commit offer.
-fn residual_owner_label(
-    residual: &ResidualLines,
-    runs: &[serde_json::Value],
-    begun_outside: &std::collections::HashSet<String>,
-) -> String {
-    if residual.pure_deletion_hunk {
-        return "unowned".to_string();
-    }
-    let mut owners: std::collections::BTreeSet<String> = Default::default();
-    'line: for &l in &residual.added {
-        for run in runs {
-            let s = run.get("startLine").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let e = run.get("endLine").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if l < s || l > e {
-                continue;
-            }
-            if let Some(owner) = run.get("itemId").and_then(|v| v.as_str()) {
-                if begun_outside.contains(owner) {
-                    owners.insert(owner.to_string());
-                    continue 'line;
-                }
-                return "unowned".to_string();
-            }
-            if let Some(members) = run.get("itemIds").and_then(|v| v.as_array()) {
-                let member_ids: Vec<&str> = members.iter().filter_map(|m| m.as_str()).collect();
-                if !member_ids.is_empty() && member_ids.iter().all(|m| begun_outside.contains(*m)) {
-                    for m in member_ids {
-                        owners.insert(m.to_string());
-                    }
-                    continue 'line;
-                }
-                return "unowned".to_string();
-            }
-        }
-        return "unowned".to_string();
-    }
-    owners.into_iter().collect::<Vec<_>>().join(",")
-}
-
 // issue-419: declared paths git has never tracked. `git diff HEAD -- <path>`
 // prints nothing for a never-tracked file, so the tracked-file residual pass
 // cannot see a new file the commit left out. `ls-files --others` can.
@@ -68356,7 +73802,7 @@ fn untracked_declared_paths(root: &std::path::Path, declared: &[String]) -> Vec<
     if declared.is_empty() {
         return Vec::new();
     }
-    let output = match std::process::Command::new("git")
+    let output = match hidden_command("git")
         .current_dir(root)
         .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
         .args(declared)
@@ -68371,113 +73817,6 @@ fn untracked_declared_paths(root: &std::path::Path, declared: &[String]) -> Vec<
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect()
-}
-
-#[cfg(test)]
-mod residual_disclosure_tests {
-    use super::{diff_residual_lines, residual_owner_label, ResidualLines};
-
-    fn begun(ids: &[&str]) -> std::collections::HashSet<String> {
-        ids.iter().map(|s| s.to_string()).collect()
-    }
-
-    fn lines(added: &[usize]) -> ResidualLines {
-        ResidualLines {
-            added: added.to_vec(),
-            pure_deletion_hunk: false,
-        }
-    }
-
-    #[test]
-    fn body_walk_counts_only_plus_lines_not_context() {
-        // The live acceptance run's failure mode: a one-line modification
-        // with context lines around it. Only line 2 is a `+`.
-        let patch = "@@ -1,5 +1,5 @@\n shared-1\n-shared-2\n+shared-2 (n)\n shared-3\n shared-4\n";
-        let r = diff_residual_lines(patch);
-        assert_eq!(r.added, vec![2]);
-        assert!(!r.pure_deletion_hunk);
-    }
-
-    #[test]
-    fn multi_hunk_line_numbers_track_headers() {
-        let patch =
-            "@@ -1,3 +1,4 @@\n a\n+new-two\n b\n c\n@@ -10,2 +11,3 @@\n j\n+new-twelve\n k\n";
-        assert_eq!(diff_residual_lines(patch).added, vec![2, 12]);
-    }
-
-    #[test]
-    fn pure_deletion_hunk_is_flagged() {
-        let patch = "@@ -5,4 +5,3 @@\n a\n-gone\n b\n c\n";
-        let r = diff_residual_lines(patch);
-        assert!(r.added.is_empty());
-        assert!(r.pure_deletion_hunk);
-    }
-
-    #[test]
-    fn residue_fully_owned_by_outside_begun_item_is_benign() {
-        let runs = vec![serde_json::json!({"startLine": 10, "endLine": 20, "itemId": "n"})];
-        assert_eq!(
-            residual_owner_label(&lines(&[12, 13, 14]), &runs, &begun(&["n"])),
-            "n"
-        );
-    }
-
-    #[test]
-    fn uncovered_line_is_unowned() {
-        let runs = vec![serde_json::json!({"startLine": 10, "endLine": 20, "itemId": "n"})];
-        assert_eq!(
-            residual_owner_label(&lines(&[19, 22]), &runs, &begun(&["n"])),
-            "unowned"
-        );
-    }
-
-    #[test]
-    fn no_runs_at_all_is_unowned() {
-        assert_eq!(
-            residual_owner_label(&lines(&[1, 2]), &[], &begun(&["n"])),
-            "unowned"
-        );
-    }
-
-    #[test]
-    fn requested_or_nonbegun_owner_is_unowned() {
-        // The owner is NOT in begun_outside (it is the requested item, or
-        // never begun): its residue means the request's own work stayed
-        // behind — the exact 10fdd12 shape.
-        let runs = vec![serde_json::json!({"startLine": 1, "endLine": 9, "itemId": "x"})];
-        assert_eq!(
-            residual_owner_label(&lines(&[2, 3]), &runs, &begun(&["n"])),
-            "unowned"
-        );
-    }
-
-    #[test]
-    fn deletion_only_residue_is_unowned() {
-        let runs = vec![serde_json::json!({"startLine": 1, "endLine": 99, "itemId": "n"})];
-        let r = ResidualLines {
-            added: vec![],
-            pure_deletion_hunk: true,
-        };
-        assert_eq!(residual_owner_label(&r, &runs, &begun(&["n"])), "unowned");
-    }
-
-    #[test]
-    fn joint_run_all_outside_begun_is_benign_and_names_members() {
-        let runs = vec![serde_json::json!({"startLine": 1, "endLine": 9, "itemIds": ["a", "b"]})];
-        assert_eq!(
-            residual_owner_label(&lines(&[2, 3]), &runs, &begun(&["a", "b"])),
-            "a,b"
-        );
-    }
-
-    #[test]
-    fn joint_run_with_requested_member_is_unowned() {
-        let runs = vec![serde_json::json!({"startLine": 1, "endLine": 9, "itemIds": ["a", "x"]})];
-        assert_eq!(
-            residual_owner_label(&lines(&[2, 3]), &runs, &begun(&["a"])),
-            "unowned"
-        );
-    }
 }
 
 // issue-273-membership-engine-observe: the HEAD-diff MEMBERSHIP engine
@@ -68980,7 +74319,7 @@ fn membership_diff_u0(
     ];
     args.extend(paths.iter().map(|s| s.as_str()));
     spawns.set(spawns.get() + 1);
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .current_dir(root)
         .args(&args)
         .output()
@@ -68991,35 +74330,115 @@ fn membership_diff_u0(
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+// Step index the line history records for lines written across a gap of
+// unresolvable boundary trees (#493). The final tally treats it as "no step
+// explains this line", so the lines land in `unexplained`, never in a step.
+const LINE_STEP_GAP: usize = usize::MAX;
+
+// Which of `trees` no longer exist in the object db (refs deleted, gc
+// pruned), in input order. One `git cat-file --batch-check` spawn for all of
+// them. `None` when the spawn itself fails: the caller then filters nothing.
+fn membership_missing_trees(
+    root: &Path,
+    trees: &[&str],
+    spawns: &std::cell::Cell<usize>,
+) -> Option<Vec<String>> {
+    use std::io::Write;
+    if trees.is_empty() {
+        return Some(Vec::new());
+    }
+    spawns.set(spawns.get() + 1);
+    let mut child = hidden_command("git")
+        .current_dir(root)
+        .args(["cat-file", "--batch-check"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: String = trees.iter().map(|t| format!("{t}\n")).collect();
+    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(
+        text.lines()
+            .filter_map(|l| l.trim_end().strip_suffix(" missing"))
+            .map(String::from)
+            .collect(),
+    )
+}
+
 // `steps` is oldest-first `(tree, step_index)` and ends with the present-state
 // tree; the first step diffs against HEAD. One `git diff` per non-identical
 // step plus one final HEAD -> present diff for the universe. `None` on any
-// git failure (the engine fails open).
+// git failure (the engine fails open). Test-only: production goes through
+// `membership_line_credit_gaps`, which also reports missing step trees (#493).
+#[cfg(test)]
 fn membership_line_credit(
     root: &Path,
     steps: &[(String, usize)],
     paths: &[String],
     spawns: &std::cell::Cell<usize>,
 ) -> Option<std::collections::BTreeMap<String, MembershipLineCredit>> {
+    membership_line_credit_gaps(root, steps, paths, spawns).map(|(map, _)| map)
+}
+
+// `membership_line_credit`, also reporting the step trees that no longer
+// exist (#493). Those steps are skipped: the diff runs from the last
+// resolvable tree before the gap to the next resolvable one, and every line
+// that diff writes or removes is recorded under `LINE_STEP_GAP`, so it tallies
+// as unexplained rather than going to the next step's holder (across a gap we
+// cannot tell who wrote it). A diff between two RESOLVABLE trees that fails
+// still returns `None`.
+fn membership_line_credit_gaps(
+    root: &Path,
+    steps: &[(String, usize)],
+    paths: &[String],
+    spawns: &std::cell::Cell<usize>,
+) -> Option<(
+    std::collections::BTreeMap<String, MembershipLineCredit>,
+    Vec<String>,
+)> {
     let mut result: std::collections::BTreeMap<String, MembershipLineCredit> = paths
         .iter()
         .map(|p| (p.clone(), MembershipLineCredit::default()))
         .collect();
     let Some((now_tree, _)) = steps.last() else {
-        return Some(result);
+        return Some((result, Vec::new()));
     };
     if paths.is_empty() {
-        return Some(result);
+        return Some((result, Vec::new()));
     }
+    // The final tree was just written, so it resolves; check the rest, once.
+    let mut distinct: Vec<&str> = Vec::new();
+    for (tree, _) in &steps[..steps.len() - 1] {
+        if !distinct.contains(&tree.as_str()) {
+            distinct.push(tree.as_str());
+        }
+    }
+    let missing = membership_missing_trees(root, &distinct, spawns).unwrap_or_default();
+    let mut gap = false;
     let mut histories: std::collections::HashMap<String, LineHistory> = Default::default();
     // The path's HEAD blob: the OLD side of the first step diff listing it
     // (the path equals HEAD until then; a new file's old side is all zeros).
     let mut head_blob: std::collections::HashMap<String, String> = Default::default();
-    let mut prev = "HEAD".to_string();
+    // An unborn branch starts from the empty tree (the first commit).
+    let base = git_base_rev(root);
+    let mut prev = base.clone();
     for (tree, step) in steps {
         if *tree == prev {
+            gap = false;
             continue;
         }
+        if missing.contains(tree) {
+            gap = true;
+            continue;
+        }
+        let step = if gap { &LINE_STEP_GAP } else { step };
+        gap = false;
         let text = membership_diff_u0(root, &prev, tree, paths, spawns)?;
         for file in parse_line_diff(&text) {
             head_blob
@@ -69047,7 +74466,7 @@ fn membership_line_credit(
         }
         prev = tree.clone();
     }
-    let text = membership_diff_u0(root, "HEAD", now_tree, paths, spawns)?;
+    let text = membership_diff_u0(root, &base, now_tree, paths, spawns)?;
     for file in parse_line_diff(&text) {
         let Some(credit) = result.get_mut(&file.path) else {
             continue;
@@ -69057,7 +74476,7 @@ fn membership_line_credit(
         for (old_start, old_count, new_start, new_count) in file.hunks {
             for j in new_start..new_start + new_count {
                 match hist.origin_at(j) {
-                    Some(LineOrigin::Step(k)) => {
+                    Some(LineOrigin::Step(k)) if k != LINE_STEP_GAP => {
                         credit.by_step.entry(k).or_insert((0, 0)).0 += 1;
                         credit.added_lines.push((j, k));
                     }
@@ -69066,16 +74485,48 @@ fn membership_line_credit(
             }
             for i in old_start..old_start + old_count {
                 match hist.removed_by.get(&i) {
-                    Some(k) => {
+                    Some(k) if *k != LINE_STEP_GAP => {
                         credit.by_step.entry(*k).or_insert((0, 0)).1 += 1;
                         credit.removed_lines.push((i, *k));
                     }
-                    None => credit.unexplained.1 += 1,
+                    _ => credit.unexplained.1 += 1,
                 }
             }
         }
     }
-    Some(result)
+    Some((result, missing))
+}
+
+// `atMs` and ids of the first claim-store record naming `tree`, for the
+// `op=step-missing` trace. "?" / "" when the store can't be matched.
+fn membership_record_for_tree(intervals_json: &str, tree: &str) -> (String, String) {
+    let doc: serde_json::Value = serde_json::from_str(intervals_json).unwrap_or_default();
+    let rec = doc
+        .get("intervals")
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            a.iter().find(|r| {
+                r.get("tree")
+                    .or_else(|| r.get("ref"))
+                    .and_then(|v| v.as_str())
+                    == Some(tree)
+            })
+        });
+    let at = rec
+        .and_then(|r| r.get("atMs"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let ids = rec
+        .and_then(|r| r.get("ids"))
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    (at, ids)
 }
 
 // Boundary trees and holders from the claim store. `steps` ends with
@@ -69208,7 +74659,7 @@ fn membership_universe(
 ) -> std::collections::BTreeMap<String, (usize, usize)> {
     let git = |args: &[&str]| -> Option<String> {
         spawns.set(spawns.get() + 1);
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .current_dir(root)
             .args(args)
             .output()
@@ -69222,11 +74673,13 @@ fn membership_universe(
         // core.quotePath=false, as membership_diff_u0 runs, so a non-ASCII
         // path's universe key is the raw name the line-credit diff reports
         // (and a literal name the scratch-index add below can stage).
+        // An unborn branch diffs against the empty tree (the first commit).
+        let base = git_base_rev(root);
         let mut args: Vec<&str> = vec![
             "-c",
             "core.quotePath=false",
             "diff",
-            "HEAD",
+            base.as_str(),
             "--no-renames",
             "--numstat",
             "--",
@@ -69315,7 +74768,7 @@ fn membership_seed_now_index(
 ) -> Result<(), String> {
     let run = |args: &[&str]| -> Result<(), String> {
         spawns.set(spawns.get() + 1);
-        match std::process::Command::new("git")
+        match hidden_command("git")
             .current_dir(root)
             .env("GIT_INDEX_FILE", idx)
             .args(args)
@@ -69326,7 +74779,9 @@ fn membership_seed_now_index(
             Err(e) => Err(e.to_string()),
         }
     };
-    run(&["read-tree", "HEAD"])?;
+    // An unborn branch seeds from the empty tree (the first commit).
+    let base = git_base_rev(root);
+    run(&["read-tree", base.as_str()])?;
     let mut list: Vec<u8> = Vec::new();
     for p in paths {
         list.extend_from_slice(p.as_bytes());
@@ -69470,7 +74925,7 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
         begun_files.iter().map(|(id, _)| id.clone()).collect();
     let git = |args: &[&str]| -> Option<String> {
         spawns.set(spawns.get() + 1);
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .current_dir(&root)
             .args(args)
             .output()
@@ -69656,7 +75111,7 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
     // history. Empty on failure, which fails the engine open below.
     let now_tree = {
         spawns.set(spawns.get() + 1);
-        std::process::Command::new("git")
+        hidden_command("git")
             .current_dir(&root)
             .env("GIT_INDEX_FILE", &idx_now)
             .args(["write-tree"])
@@ -69690,8 +75145,23 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
     let credits = if steps.is_empty() {
         Default::default()
     } else {
-        match membership_line_credit(&root, &steps, &universe_paths, &spawns) {
-            Some(c) => c,
+        match membership_line_credit_gaps(&root, &steps, &universe_paths, &spawns) {
+            Some((c, missing)) => {
+                for tree in &missing {
+                    let (at_ms, ids) = membership_record_for_tree(&intervals_raw, tree);
+                    append_bram_trace_line(
+                        app,
+                        "claim-interval",
+                        &format!(
+                            "op=step-missing tree={} atMs={} ids={}",
+                            tree.chars().take(12).collect::<String>(),
+                            at_ms,
+                            ids
+                        ),
+                    );
+                }
+                c
+            }
             None => {
                 cleanup();
                 trace_fail(app, spawns.get(), started, "line-credit-failed", None);
@@ -70376,9 +75846,15 @@ mod membership_port_support {
 #[cfg(test)]
 mod membership_engine_tests {
     use super::membership_port_support::{
-        attributed, chain_credit, commit_all, numstat, numstat_between, route, scratch_repo, snap,
+        attributed, chain_credit, commit_all, git, numstat, numstat_between, route, scratch_repo,
+        snap,
     };
-    use super::{membership_conservation_breach, membership_line_credit, membership_unowned};
+    use super::{
+        membership_conservation_breach, membership_line_credit, membership_line_credit_gaps,
+        membership_unowned,
+    };
+
+    const GONE: &str = "1111111111111111111111111111111111111111";
 
     #[test]
     fn concatenated_reedit_patch_counts_net_once() {
@@ -70460,6 +75936,115 @@ mod membership_engine_tests {
         assert_eq!(y.added_lines, vec![(3, 1)]);
         assert!(y.removed_lines.is_empty());
         assert_eq!(y.by_step.get(&1), Some(&(1, 0)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_middle_tree_leaves_the_gap_lines_unexplained() {
+        // #493: a step tree whose ref was deleted and which gc pruned. The
+        // compute must still succeed; lines written across the gap are
+        // credited to no step, and lines after it are credited as usual.
+        let root = scratch_repo("i493-middle");
+        std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+        commit_all(&root, "head");
+        std::fs::write(root.join("f.txt"), "one\n").unwrap();
+        let b0 = snap(&root);
+        std::fs::write(root.join("f.txt"), "one\ntwo\n").unwrap();
+        let b2 = snap(&root);
+        std::fs::write(root.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        let now = snap(&root);
+
+        let steps = vec![
+            (b0, 0usize),
+            (GONE.to_string(), 1usize),
+            (b2, 2usize),
+            (now, 3usize),
+        ];
+        let spawns = std::cell::Cell::new(0usize);
+        let (map, missing) =
+            membership_line_credit_gaps(&root, &steps, &["f.txt".to_string()], &spawns)
+                .expect("a missing tree does not fail the compute");
+        assert_eq!(missing, vec![GONE.to_string()]);
+        let c = &map["f.txt"];
+        assert_eq!(c.by_step.get(&0), Some(&(1, 0)));
+        assert_eq!(c.by_step.get(&2), None, "the gap's lines are not step 2's");
+        assert_eq!(c.by_step.get(&3), Some(&(1, 0)));
+        assert_eq!(c.added_lines, vec![(1, 0), (3, 3)]);
+        assert_eq!(c.unexplained, (1, 0), "line 2 was written across the gap");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_first_tree_leaves_the_gap_lines_unexplained() {
+        let root = scratch_repo("i493-first");
+        std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+        commit_all(&root, "head");
+        std::fs::write(root.join("f.txt"), "one\n").unwrap();
+        let b1 = snap(&root);
+        std::fs::write(root.join("f.txt"), "one\ntwo\n").unwrap();
+        let now = snap(&root);
+
+        let steps = vec![(GONE.to_string(), 0usize), (b1, 1usize), (now, 2usize)];
+        let spawns = std::cell::Cell::new(0usize);
+        let (map, missing) =
+            membership_line_credit_gaps(&root, &steps, &["f.txt".to_string()], &spawns)
+                .expect("a missing first tree does not fail the compute");
+        assert_eq!(missing, vec![GONE.to_string()]);
+        let c = &map["f.txt"];
+        assert_eq!(c.by_step.get(&1), None);
+        assert_eq!(c.by_step.get(&2), Some(&(1, 0)));
+        assert_eq!(c.unexplained, (1, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fully_resolvable_chain_is_unchanged_by_the_gap_check() {
+        let root = scratch_repo("i493-intact");
+        std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+        commit_all(&root, "head");
+        std::fs::write(root.join("f.txt"), "one\n").unwrap();
+        let b0 = snap(&root);
+        std::fs::write(root.join("f.txt"), "one\ntwo\n").unwrap();
+        let b1 = snap(&root);
+        std::fs::write(root.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        let now = snap(&root);
+
+        let steps = vec![(b0, 0usize), (b1, 1usize), (now, 2usize)];
+        let paths = vec!["f.txt".to_string()];
+        let spawns = std::cell::Cell::new(0usize);
+        let (map, missing) = membership_line_credit_gaps(&root, &steps, &paths, &spawns).unwrap();
+        assert!(missing.is_empty());
+        // One batch-check, one diff per step, one final HEAD -> now diff.
+        assert_eq!(spawns.get(), 1 + 3 + 1);
+        let c = &map["f.txt"];
+        assert_eq!(c.by_step.get(&0), Some(&(1, 0)));
+        assert_eq!(c.by_step.get(&1), Some(&(1, 0)));
+        assert_eq!(c.by_step.get(&2), Some(&(1, 0)));
+        assert_eq!(c.added_lines, vec![(1, 0), (2, 1), (3, 2)]);
+        assert_eq!(c.unexplained, (0, 0));
+        let wrapped = membership_line_credit(&root, &steps, &paths, &spawns).unwrap();
+        assert_eq!(wrapped, map);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failing_diff_between_resolvable_trees_still_fails() {
+        // A blob exists in the object db, so it is not "missing", but it is
+        // not a tree-ish `git diff` can compare: that stays a failure.
+        let root = scratch_repo("i493-bad");
+        std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+        commit_all(&root, "head");
+        std::fs::write(root.join("f.txt"), "one\n").unwrap();
+        let blob =
+            String::from_utf8_lossy(&git(&root, None, &["hash-object", "-w", "f.txt"]).stdout)
+                .trim()
+                .to_string();
+        let now = snap(&root);
+        let steps = vec![(blob, 0usize), (now, 1usize)];
+        let spawns = std::cell::Cell::new(0usize);
+        assert!(
+            membership_line_credit_gaps(&root, &steps, &["f.txt".to_string()], &spawns).is_none()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -71286,9 +76871,8 @@ mod membership_acceptance_fixture_tests {
         attributed, chain_credit, commit_all, git, numstat, route, scratch_repo, snap,
     };
     use super::{
-        item_joint_with, membership_conservation_breach, membership_joint_owners, membership_runs,
-        membership_unowned, resolve_interval_path_owner, untracked_declared_paths,
-        IntervalPathOwner,
+        membership_conservation_breach, membership_runs, membership_unowned,
+        resolve_interval_path_owner, untracked_declared_paths, IntervalPathOwner,
     };
 
     // The criteria below are driven through the line rule: a claim-store chain
@@ -71527,7 +77111,7 @@ mod membership_acceptance_fixture_tests {
     }
 
     #[test]
-    fn criterion_5_entangled_staging_fixture_preserves_line_exactness() {
+    fn criterion_5_entangled_fixture_preserves_line_exactness() {
         // #336's two-item entangled shape: item a appends two lines, item b
         // appends one after it, in the same file. Each item's credit is its
         // exact line-level contribution -- positions included -- and the
@@ -71571,18 +77155,6 @@ mod membership_acceptance_fixture_tests {
         // #356 and pre-capture-only work are refusal contracts.  Keep the
         // exact operation names beside the fixture until the integration
         // harness exercises the HTTP gate directly.
-        // issue-425-retire-replay: the joint fact comes from membership.
-        let mut b = super::MembershipPathBuckets::default();
-        b.per_item
-            .insert(vec!["a".to_string(), "b".to_string()], (2, 0));
-        let mut partition = std::collections::BTreeMap::new();
-        partition.insert("shared.txt".to_string(), b);
-        let joint = membership_joint_owners(&partition);
-        assert_eq!(joint["shared.txt"].len(), 2);
-        assert_eq!(
-            item_joint_with("a", &["shared.txt".to_string()], &joint),
-            vec!["b"]
-        );
         let mut declared = std::collections::HashMap::new();
         declared.insert("a".to_string(), vec!["shared.txt".to_string()]);
         declared.insert("b".to_string(), vec!["shared.txt".to_string()]);
@@ -71837,182 +77409,6 @@ mod membership_deletion_matrix_tests {
     }
 }
 
-// issue-327 independence: is a claimant's work committable WITHOUT its
-// neighbours'? Decided by measurement, never by heuristic — the fixture's own
-// doc (5fb78fe) records the rule: `git apply --check` is the whole test.
-// Success means the patch applies to a tree lacking the other items' work;
-// failure means the change is defined relative to an earlier item's output and
-// the requested state exists in nobody's record. Hunk-sharing is NOT the test:
-// adjacency merges hunks without creating dependence, and dependence is
-// directional (measured 2026-09-01: bram-ref-namespaces failed against HEAD
-// and applied cleanly after safety-snapshot; safety-snapshot applied alone).
-//
-// All checks run in a throwaway GIT_INDEX_FILE against the HEAD tree — the
-// worktree is never touched. Cost is a few spawns per call, and the route is
-// fetched per expanded file on demand, never on board build.
-fn claim_interval_independence<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    path: &str,
-) -> serde_json::Value {
-    let empty = serde_json::json!({ "items": {} });
-    let Some(root) = project_root(Some(app)) else {
-        return empty;
-    };
-    let Ok(text) = std::fs::read_to_string(resource_relative_path(&root, CLAIM_INTERVALS_REL))
-    else {
-        return empty;
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return empty;
-    };
-    let Some(arr) = doc.get("intervals").and_then(|v| v.as_array()) else {
-        return empty;
-    };
-    let spawns = std::cell::Cell::new(0usize);
-    let git_out = |args: &[&str], env_idx: Option<&Path>| -> Option<std::process::Output> {
-        spawns.set(spawns.get() + 1);
-        let mut cmd = std::process::Command::new("git");
-        cmd.current_dir(&root).args(args);
-        if let Some(idx) = env_idx {
-            cmd.env("GIT_INDEX_FILE", idx);
-        }
-        cmd.output().ok()
-    };
-    // Per-owner patches for this path, in record order (first appearance).
-    // Owners with several intervals get their patches concatenated; when
-    // claims interleave, that concatenation is relative to intervening work —
-    // the check below then honestly reports the dependence.
-    let ghosts = ghost_owner_index(app);
-    let mut ghost_notes: std::collections::BTreeSet<String> = Default::default();
-    let mut order: Vec<String> = Vec::new();
-    let mut patches: std::collections::HashMap<String, String> = Default::default();
-    for (i, rec) in arr.iter().enumerate() {
-        let Some(a) = rec.get("ref").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let ids = rec.get("ids").and_then(|v| v.as_array());
-        let owner = match ids.map(|a| a.len()) {
-            Some(1) => ids.and_then(|a| a[0].as_str()).map(String::from),
-            _ => None,
-        };
-        // Ghost intervals are excluded here for the same reason the scoped
-        // diff excludes them: their stale patches fail apply-checks against
-        // HEAD and would report false dependence. Unowned lines don't take
-        // part in independence — they ride with whole-file commits.
-        let (owner, from) = ghosts.strip_ghost(owner);
-        if let Some(f) = from {
-            ghost_notes.insert(format!("{}→unowned", f));
-        }
-        let Some(owner) = owner else { continue };
-        let next = arr
-            .get(i + 1)
-            .and_then(|r| r.get("ref"))
-            .and_then(|v| v.as_str());
-        let mut args: Vec<&str> = vec!["diff", a];
-        if let Some(b) = next {
-            args.push(b);
-        }
-        args.push("--");
-        args.push(path);
-        let out = git_out(&args, None)
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        if out.trim().is_empty() {
-            continue;
-        }
-        if !patches.contains_key(&owner) {
-            order.push(owner.clone());
-        }
-        patches.entry(owner).or_default().push_str(&out);
-    }
-    // A fresh HEAD-only index, plus the given patches applied in order.
-    // Returns None when a BASE patch fails (base unusable), Some(check result)
-    // otherwise.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let check = |bases: &[&str], candidate: &str| -> Option<bool> {
-        let idx = std::env::temp_dir().join(format!(
-            "bram-indep-index-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&idx);
-        let mut ok = git_out(&["read-tree", "HEAD"], Some(&idx))
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        let pfile = idx.with_extension("patch");
-        for b in bases {
-            if !ok {
-                break;
-            }
-            ok = std::fs::write(&pfile, b).is_ok()
-                && git_out(
-                    &["apply", "--cached", pfile.to_str().unwrap_or("")],
-                    Some(&idx),
-                )
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-        }
-        let result = if !ok {
-            None
-        } else {
-            Some(
-                std::fs::write(&pfile, candidate).is_ok()
-                    && git_out(
-                        &["apply", "--cached", "--check", pfile.to_str().unwrap_or("")],
-                        Some(&idx),
-                    )
-                    .map(|o| o.status.success())
-                    .unwrap_or(false),
-            )
-        };
-        let _ = std::fs::remove_file(&idx);
-        let _ = std::fs::remove_file(&pfile);
-        result
-    };
-    let mut items = serde_json::Map::new();
-    for (pos, id) in order.iter().enumerate() {
-        let patch = &patches[id];
-        if check(&[], patch) == Some(true) {
-            items.insert(id.clone(), serde_json::json!({ "independent": true }));
-            continue;
-        }
-        // Dependent: name the earlier claimant(s) whose work makes it apply.
-        // Singles first (the common adjacency case), then the cumulative
-        // prefix; an unresolvable candidate reports dependence with no names
-        // rather than guessing.
-        let earlier: Vec<&String> = order[..pos].iter().collect();
-        let mut depends_on: Vec<String> = Vec::new();
-        for e in &earlier {
-            if check(&[patches[*e].as_str()], patch) == Some(true) {
-                depends_on.push((*e).clone());
-                break;
-            }
-        }
-        if depends_on.is_empty() && !earlier.is_empty() {
-            let bases: Vec<&str> = earlier.iter().map(|e| patches[*e].as_str()).collect();
-            if check(&bases, patch) == Some(true) {
-                depends_on = earlier.iter().map(|e| (*e).clone()).collect();
-            }
-        }
-        items.insert(
-            id.clone(),
-            serde_json::json!({ "independent": false, "dependsOn": depends_on }),
-        );
-    }
-    trace_ghost_reassignments(app, "independence", &ghost_notes);
-    append_bram_trace_line(
-        app,
-        "claim-interval",
-        &format!(
-            "op=independence path={} claimants={} spawns={}",
-            path,
-            order.len(),
-            spawns.get()
-        ),
-    );
-    serde_json::json!({ "items": items })
-}
-
 // issue-327 hygiene: retire boundaries whose intervals no longer have a live
 // owner. Called after a successful prune mutation, which is the one path both
 // drops and `worklist-commit` funnel through (commit delegates its prune to
@@ -72072,15 +77468,7 @@ fn prune_claim_intervals<R: tauri::Runtime>(app: &AppHandle<R>) {
         })
         .unwrap_or_default();
     let (keep, retire) = claim_intervals_partition(&intervals, &live);
-    let reanchors_dropped = prune_reanchor_records(&mut doc, &live);
     if retire.is_empty() {
-        if reanchors_dropped > 0 && write_claim_intervals_doc(&sidecar, &doc) {
-            append_bram_trace_line(
-                app,
-                "claim-interval",
-                &format!("op=prune-reanchors removed={}", reanchors_dropped),
-            );
-        }
         // The ORDINARY steady state, not a fault: every boundary still bounds a
         // live interval. Emitted so that the presence of a prune line means "the
         // sweep ran" -- silence here was indistinguishable from the sweep never
@@ -72093,30 +77481,81 @@ fn prune_claim_intervals<R: tauri::Runtime>(app: &AppHandle<R>) {
         );
         return;
     }
-    let removed = retire.len();
-    for r in &retire {
-        let _ = std::process::Command::new("git")
+    // #493: the store is written FIRST. A ref deleted while its record
+    // survives is the dangerous state (gc then prunes the tree the record
+    // names); a record dropped while its ref survives only keeps a tree alive.
+    let outcome = prune_store_then_refs(&sidecar, &mut doc, &keep, &retire, |r| {
+        hidden_command("git")
             .current_dir(&root)
             .args(["update-ref", "-d", r])
-            .output();
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    });
+    match outcome {
+        PruneStoreOutcome::StoreWriteFailed => {
+            append_bram_trace_line(app, "claim-interval", "op=prune-write-failed reason=io");
+        }
+        PruneStoreOutcome::Pruned { deleted, failed } => {
+            append_bram_trace_line(
+                app,
+                "claim-interval",
+                &format!(
+                    "op=prune removed={} kept={} refs={}",
+                    deleted.len(),
+                    keep.len(),
+                    deleted.join(",")
+                ),
+            );
+            for r in &failed {
+                append_bram_trace_line(
+                    app,
+                    "claim-interval",
+                    &format!("op=prune-ref-delete-failed ref={}", r),
+                );
+            }
+        }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PruneStoreOutcome {
+    /// The sidecar could not be written; no ref was touched.
+    StoreWriteFailed,
+    /// The sidecar holds `keep`; `deleted` and `failed` partition the retired refs.
+    Pruned {
+        deleted: Vec<String>,
+        failed: Vec<String>,
+    },
+}
+
+// Write `keep` into the sidecar, and only on success delete the retired refs.
+fn prune_store_then_refs(
+    sidecar: &Path,
+    doc: &mut serde_json::Value,
+    keep: &[serde_json::Value],
+    retire: &[String],
+    mut delete_ref: impl FnMut(&str) -> bool,
+) -> PruneStoreOutcome {
     if let Some(obj) = doc.as_object_mut() {
         obj.insert(
             "intervals".to_string(),
-            serde_json::Value::Array(keep.clone()),
+            serde_json::Value::Array(keep.to_vec()),
         );
     }
-    if let Ok(body) = serde_json::to_string_pretty(&doc) {
-        let tmp = sidecar.with_extension("json.tmp");
-        if std::fs::write(&tmp, format!("{}\n", body)).is_ok() {
-            let _ = std::fs::rename(&tmp, &sidecar);
+    if !write_claim_intervals_doc(sidecar, doc) {
+        return PruneStoreOutcome::StoreWriteFailed;
+    }
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    for r in retire {
+        if delete_ref(r) {
+            deleted.push(r.clone());
+        } else {
+            failed.push(r.clone());
         }
     }
-    append_bram_trace_line(
-        app,
-        "claim-interval",
-        &format!("op=prune removed={} kept={}", removed, keep.len()),
-    );
+    PruneStoreOutcome::Pruned { deleted, failed }
 }
 
 // The synthetic write at the drop-policy validator writes and immediately
@@ -72584,10 +78023,9 @@ fn clear_active_sentinel<R: tauri::Runtime>(app: &AppHandle<R>) {
     // What that costs is ATTRIBUTION, not a dimmed row. `record_claim_interval`
     // runs on claim write and on claim clear — the clear deliberately before the
     // file is removed, so the boundary's left edge is the prior claim. The
-    // claim's lifetime IS the attribution interval that `claim_interval_diff`
-    // reads to decide which hunks belong to which item, and that interval
-    // staging then commits on. A claim preserved across agent silence widens the
-    // window in which changes are credited to that item.
+    // claim's lifetime IS the attribution interval that membership reads to
+    // decide which lines belong to which item. A claim preserved across agent
+    // silence widens the window in which changes are credited to that item.
     //
     // Field receipt: a claim lived from 17:23:42 (`skip-clear ...
     // approved-claim-live`, this path refusing) to 19:26:31 (`clear-at-turn-end`
@@ -73443,6 +78881,115 @@ mod notification_turn_boundary_tests {
         .unwrap();
         assert!(claude_jsonl_is_genuine_user_message(&typed));
     }
+
+    // issue-494: records as Claude Code writes them on auto-compaction.
+    const T1: &str = "2026-11-14T10:00:00.000Z";
+    const T2: &str = "2026-11-14T10:00:30.000Z";
+    const T3: &str = "2026-11-14T10:10:00.000Z";
+    const T4: &str = "2026-11-14T10:20:00.000Z";
+
+    fn prompt_rec(ts: &str) -> String {
+        format!(
+            r#"{{"type":"user","timestamp":"{}","message":{{"role":"user","content":"do the thing"}}}}"#,
+            ts
+        )
+    }
+
+    fn assistant_rec(ts: &str, stop: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"role":"assistant","stop_reason":"{}","content":[{{"type":"text","text":"ok"}}]}}}}"#,
+            ts, stop
+        )
+    }
+
+    fn tool_result_rec(ts: &str) -> String {
+        format!(
+            r#"{{"type":"user","timestamp":"{}","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_x","content":"ok"}}]}}}}"#,
+            ts
+        )
+    }
+
+    fn boundary_rec(ts: &str) -> String {
+        format!(
+            r#"{{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","timestamp":"{}","compactMetadata":{{"trigger":"auto","preTokens":662897}}}}"#,
+            ts
+        )
+    }
+
+    fn summary_rec(ts: &str) -> String {
+        format!(
+            r#"{{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"timestamp":"{}","message":{{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}}}"#,
+            ts
+        )
+    }
+
+    fn ms_of(iso: &str) -> i64 {
+        super::parse_iso_to_ms(iso).expect("timestamp")
+    }
+
+    fn idle_compaction() -> String {
+        [
+            prompt_rec(T1),
+            assistant_rec(T2, "end_turn"),
+            boundary_rec(T3),
+            summary_rec(T3),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn an_idle_compaction_summary_opens_no_turn() {
+        let content = idle_compaction();
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(
+            !stats.is_working,
+            "nothing is running after an idle compaction"
+        );
+        assert_eq!(stats.user_ts_ms, ms_of(T1));
+    }
+
+    #[test]
+    fn a_mid_turn_compaction_keeps_the_real_prompt_as_the_turn() {
+        let content = [
+            prompt_rec(T1),
+            assistant_rec(T2, "tool_use"),
+            tool_result_rec(T2),
+            boundary_rec(T3),
+            summary_rec(T3),
+            assistant_rec(T4, "tool_use"),
+        ]
+        .join("\n");
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(stats.is_working);
+        assert_eq!(stats.user_ts_ms, ms_of(T1));
+    }
+
+    #[test]
+    fn a_typed_message_after_the_summary_starts_its_turn() {
+        let content = [idle_compaction(), prompt_rec(T4)].join("\n");
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(stats.is_working);
+        assert_eq!(stats.user_ts_ms, ms_of(T4));
+    }
+
+    #[test]
+    fn the_summary_stands_in_when_the_real_prompt_is_out_of_view() {
+        let content = [
+            boundary_rec(T3),
+            summary_rec(T3),
+            assistant_rec(T4, "tool_use"),
+        ]
+        .join("\n");
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(stats.is_working);
+        assert_eq!(stats.user_ts_ms, ms_of(T3));
+    }
+
+    #[test]
+    fn a_later_end_turn_after_an_idle_compaction_is_current() {
+        let content = [idle_compaction(), assistant_rec(T4, "end_turn")].join("\n");
+        assert!(!super::claude_end_is_stale_in(&content, None));
+    }
 }
 
 #[cfg(test)]
@@ -73676,6 +79223,11 @@ fn codex_jsonl_completion_decision(content: &str) -> JsonlCompletionDecision {
 }
 
 fn codex_latest_user_message_ts_ms(content: &str) -> Option<i64> {
+    codex_latest_user_message(content).and_then(|(ts, _)| ts)
+}
+
+// The newest real user message: its timestamp and its joined input text.
+fn codex_latest_user_message(content: &str) -> Option<(Option<i64>, String)> {
     for line in content.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -73711,12 +79263,45 @@ fn codex_latest_user_message_ts_ms(content: &str) -> Option<i64> {
         if !content_has_user_input {
             continue;
         }
-        return entry
+        let text = payload
+            .get("content")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.get("type").and_then(|v| v.as_str()) == Some("input_text"))
+                    .filter_map(|c| c.get("text").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let ts = entry
             .get("timestamp")
             .and_then(|v| v.as_str())
             .and_then(parse_iso_to_ms);
+        return Some((ts, text));
     }
     None
+}
+
+// esc-strand-missed-arrow-in-message: Codex registers no prompt hook (a new
+// Codex hook event raises its "Hooks need review" prompt), so the host checks
+// each new user record as the rollout records it. Once per record: checked
+// later, an approval the agent has since committed would read as withdrawn.
+fn codex_last_checked_user_record_cell() -> &'static Mutex<Option<(String, i64)>> {
+    static CELL: OnceLock<Mutex<Option<(String, i64)>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+fn codex_user_record_is_new(path: &Path, ts: i64) -> bool {
+    let key = (path.to_string_lossy().into_owned(), ts);
+    let Ok(mut g) = codex_last_checked_user_record_cell().lock() else {
+        return false;
+    };
+    if g.as_ref() == Some(&key) {
+        return false;
+    }
+    *g = Some(key);
+    true
 }
 
 fn jsonl_completion_decision(
@@ -74026,11 +79611,19 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                 .ok()
                 .and_then(|g| g.as_ref().map(|s| s.user_ts_ms)),
         );
-    let latest_codex_user_ts_ms = if provider == JsonlCompletionProvider::Codex {
-        codex_latest_user_message_ts_ms(&content)
+    let latest_codex_user = if provider == JsonlCompletionProvider::Codex {
+        codex_latest_user_message(&content)
     } else {
         None
     };
+    let latest_codex_user_ts_ms = latest_codex_user.as_ref().and_then(|(ts, _)| *ts);
+    if let Some((Some(ts), text)) = &latest_codex_user {
+        if !is_subagent_transcript_path(path) && codex_user_record_is_new(path, *ts) {
+            if let Some(root) = project_root(Some(app)) {
+                note_prompt_for_withdrawn_approval(app, &root, text, "codex-user-record");
+            }
+        }
+    }
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -74181,6 +79774,8 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                     }
                 } else {
                     kill_current_claude_turn_with_finished(app, verb, elapsed);
+                    token_accounting::sample_turn_end(app, "claude", path);
+                    emit_session_context_changed(app);
                     // footer-says-proposing-new-item: a genuine (non-stale)
                     // turn end is one of the flag's clear triggers,
                     // independent of whether an inflight claim exists.
@@ -74198,6 +79793,8 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                     );
                 }
                 agent_status_emit_finished(app, provider_label, None, None, "jsonl-end-turn");
+                token_accounting::sample_turn_end(app, "codex", path);
+                emit_session_context_changed(app);
                 clear_proposing_flag(app, "turn-finished");
                 // issue-368: the addressed-turn window ends with the turn.
                 end_turn_context_unless_fresh(app, "jsonl-turn-end");
@@ -74511,6 +80108,21 @@ struct DelegatedBinding {
     session_id: String,
     #[serde(rename = "agentType", default)]
     agent_type: String,
+    // issue-478: the binding was checked against the subagent's description
+    // and brief (delegated_narrow_pending). Absent until then.
+    #[serde(
+        rename = "narrowChecked",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    narrow_checked: bool,
+    // The ids it held before narrowing; empty unless it narrowed.
+    #[serde(
+        rename = "narrowedFrom",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    narrowed_from: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -74725,12 +80337,25 @@ impl DelegatedBindings {
         if agent.is_empty() || ids.is_empty() {
             return false;
         }
-        let next = DelegatedBinding {
+        let mut next = DelegatedBinding {
             ids: sorted_id_set(ids.iter()),
             bound_at_ms: now_ms,
             session_id: session_id.to_string(),
             agent_type: agent_type.to_string(),
+            ..Default::default()
         };
+        // issue-478: never widen. A narrowed agent that rebinds (a resume)
+        // keeps only the ids it narrowed to, and stays narrowed.
+        if let Some(prev) = self.bindings.get(agent) {
+            if !prev.narrowed_from.is_empty() {
+                next.ids.retain(|id| prev.ids.contains(id));
+                if next.ids.is_empty() {
+                    return false;
+                }
+                next.narrow_checked = true;
+                next.narrowed_from = prev.narrowed_from.clone();
+            }
+        }
         if self.bindings.get(agent).map(|b| &b.ids) == Some(&next.ids) {
             return false;
         }
@@ -74900,6 +80525,331 @@ fn bind_locked(
     Some(ids)
 }
 
+// --- issue-478: a subagent binds to the item it was briefed on --------------
+//
+// bind_locked binds a subagent to the whole inheritable claim, so nothing it
+// works on is ever left unlocked. When one approval covers several items and
+// each subagent is sent to one, that bound every subagent to every item. So
+// once the evidence is readable, a binding narrows to the ids its subagent's
+// description (meta.json) or brief (the transcript's first record) names.
+// Narrow on evidence, never widen: a brief that names none of the bound ids,
+// or all of them, keeps the whole binding. Checked once per binding
+// (narrow_checked); a rebind of a narrowed agent keeps the narrowing
+// (DelegatedBindings::bind). Amends
+// docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md.
+
+#[derive(Clone, Debug, PartialEq)]
+enum NarrowDecision {
+    // The evidence isn't readable yet: check again on a later read.
+    Pending,
+    Narrow {
+        ids: Vec<String>,
+        source: &'static str,
+    },
+    Skip {
+        reason: &'static str,
+    },
+}
+
+fn worklist_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+// The candidate ids `text` names as whole ids: `foo` doesn't match inside
+// `foo-bar` or `my-foo`. Sorted, deduplicated.
+fn item_ids_named(text: &str, candidates: &[String]) -> Vec<String> {
+    let mut named: Vec<String> = Vec::new();
+    for id in candidates {
+        if id.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(id.as_str()) {
+            let at = from + pos;
+            let end = at + id.len();
+            let before = text[..at].chars().next_back();
+            let after = text[end..].chars().next();
+            if !before.map_or(false, worklist_id_char) && !after.map_or(false, worklist_id_char) {
+                named.push(id.clone());
+                break;
+            }
+            // `text[at..]` starts with the id's first character, which is
+            // ASCII, so at + 1 is a character boundary.
+            from = at + 1;
+        }
+    }
+    sorted_id_set(named.iter())
+}
+
+// What a binding of `bound` ids narrows to, given the subagent's description
+// and the text of its brief (None: not readable yet). The description is the
+// more deliberate label, so it decides when it names any bound id; the brief
+// decides otherwise.
+fn narrow_decision(
+    bound: &[String],
+    description: Option<&str>,
+    brief: Option<&str>,
+) -> NarrowDecision {
+    let bound = sorted_id_set(bound.iter());
+    if bound.len() <= 1 {
+        return NarrowDecision::Skip {
+            reason: "single-id",
+        };
+    }
+    let judge = |named: Vec<String>, source: &'static str| {
+        if named.len() == bound.len() {
+            NarrowDecision::Skip { reason: "all-ids" }
+        } else {
+            NarrowDecision::Narrow { ids: named, source }
+        }
+    };
+    let from_description = item_ids_named(description.unwrap_or(""), &bound);
+    if !from_description.is_empty() {
+        return judge(from_description, "description");
+    }
+    let Some(brief) = brief else {
+        return NarrowDecision::Pending;
+    };
+    let from_brief = item_ids_named(brief, &bound);
+    if from_brief.is_empty() {
+        return NarrowDecision::Skip { reason: "no-ids" };
+    }
+    judge(from_brief, "brief")
+}
+
+// The first record of a subagent transcript (its brief), once written whole.
+// A brief longer than the read window is matched on the part read.
+fn subagent_brief_text(jsonl_path: &Path) -> Option<String> {
+    const WINDOW: u64 = 64 * 1024;
+    let head = st_read_head(jsonl_path, WINDOW)?;
+    match head.find('\n') {
+        Some(nl) if nl > 0 => Some(head[..nl].to_string()),
+        Some(_) => None,
+        None if head.len() as u64 >= WINDOW => Some(head),
+        None => None,
+    }
+}
+
+// Apply a decision to one binding, as one transaction with the claim
+// reconciliation release_locked does: once no main turn runs and the claim
+// was only bound ids, the ids no binding holds any more retire from it.
+// Returns true when the binding narrowed.
+fn narrow_locked(
+    g: &ClaimGuard,
+    files: &ClaimFiles,
+    fx: &dyn ClaimEffects,
+    agent: &str,
+    decision: &NarrowDecision,
+) -> bool {
+    if *decision == NarrowDecision::Pending {
+        return false;
+    }
+    let mut b = read_delegated_bindings_at(&files.bindings);
+    let before = b.union_ids();
+    let Some(bind) = b.bindings.get_mut(agent) else {
+        return false;
+    };
+    if bind.narrow_checked {
+        return false;
+    }
+    bind.narrow_checked = true;
+    let from = bind.ids.clone();
+    let to: Vec<String> = match decision {
+        NarrowDecision::Narrow { ids, .. } => {
+            sorted_id_set(ids.iter().filter(|id| from.contains(id)))
+        }
+        _ => Vec::new(),
+    };
+    let narrowed = !to.is_empty() && to != from;
+    if narrowed {
+        bind.ids = to.clone();
+        bind.narrowed_from = from.clone();
+    }
+    if !write_delegated_bindings_at(&files.bindings, &b) {
+        return false;
+    }
+    match decision {
+        NarrowDecision::Narrow { source, .. } if narrowed => fx.trace(
+            "delegated",
+            &format!(
+                "op=narrow agent={} from={} to={} source={}",
+                agent,
+                ids_json_str(&from),
+                ids_json_str(&to),
+                source
+            ),
+        ),
+        NarrowDecision::Skip { reason } => fx.trace(
+            "delegated",
+            &format!("op=narrow-skipped agent={} reason={}", agent, reason),
+        ),
+        _ => fx.trace(
+            "delegated",
+            &format!("op=narrow-skipped agent={} reason=no-change", agent),
+        ),
+    }
+    if !narrowed {
+        return false;
+    }
+    let claim = read_inflight_claim_at(&files.claim).unwrap_or_default();
+    if !claim.ids.is_empty() && !fx.main_turn_open() && ids_subset(&claim.ids, &before) {
+        retire_claim_locked(g, files, fx, &claim.ids, Retire::Shrink, "narrow");
+    }
+    fx.signal("inflight-claim-changed");
+    fx.signal("worklist-changed");
+    true
+}
+
+// The subagent's transcript files, found the way the roster finds them.
+fn delegated_subagent_file(
+    sessions_dir: &Path,
+    agent: &str,
+    b: &DelegatedBinding,
+) -> Option<SubagentFile> {
+    let session = sessions_dir.join(format!("{}.jsonl", b.session_id));
+    st_subagent_files(&session)
+        .into_iter()
+        .find(|f| f.agent_id == agent)
+}
+
+// Why a binding stayed pending: the first of the three lookup steps that
+// came up empty, and the path it tried.
+#[derive(Debug, PartialEq)]
+struct NarrowPendingWhy {
+    reason: &'static str,
+    dir: String,
+}
+
+// The narrowing decision for one unchecked binding, from the sessions
+// directory lookup. The second value names the failed step when the
+// decision is Pending.
+fn delegated_binding_decision(
+    sessions_dir: Result<&Path, &str>,
+    agent: &str,
+    b: &DelegatedBinding,
+) -> (NarrowDecision, Option<NarrowPendingWhy>) {
+    if sorted_id_set(b.ids.iter()).len() <= 1 {
+        return (
+            NarrowDecision::Skip {
+                reason: "single-id",
+            },
+            None,
+        );
+    }
+    if b.session_id.is_empty() || !session_id_is_safe(&b.session_id) {
+        return (
+            NarrowDecision::Skip {
+                reason: "no-session",
+            },
+            None,
+        );
+    }
+    let dir = match sessions_dir {
+        Ok(d) => d,
+        Err(e) => {
+            return (
+                NarrowDecision::Pending,
+                Some(NarrowPendingWhy {
+                    reason: "no-sessions-dir",
+                    dir: e.to_string(),
+                }),
+            )
+        }
+    };
+    let session_file = dir.join(format!("{}.jsonl", b.session_id));
+    let Some(file) = delegated_subagent_file(dir, agent, b) else {
+        let (reason, tried) = if session_file.is_file() {
+            ("no-subagent-file", st_session_subagents_dir(&session_file))
+        } else {
+            ("no-session-file", Some(session_file))
+        };
+        return (
+            NarrowDecision::Pending,
+            Some(NarrowPendingWhy {
+                reason,
+                dir: tried.map(|p| p.display().to_string()).unwrap_or_default(),
+            }),
+        );
+    };
+    let meta = st_read_subagent_meta(&file.dir, agent);
+    let description = meta
+        .as_ref()
+        .and_then(|m| m.get("description"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let brief = subagent_brief_text(&file.jsonl_path);
+    (
+        narrow_decision(&b.ids, description.as_deref(), brief.as_deref()),
+        None,
+    )
+}
+
+// Agents whose pending state was already traced this process.
+static NARROW_PENDING_SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn trace_narrow_pending_once<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    agent: &str,
+    session: &str,
+    why: &NarrowPendingWhy,
+) {
+    let first = NARROW_PENDING_SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|mut set| set.insert(agent.to_string()))
+        .unwrap_or(false);
+    if first {
+        append_bram_trace_line(
+            app,
+            "delegated",
+            &format!(
+                "op=narrow-pending agent={} session={} reason={} dir={}",
+                agent, session, why.reason, why.dir
+            ),
+        );
+    }
+}
+
+// Check every binding not yet checked. Called where the evidence first
+// becomes readable: SubagentStart, the /__inflight read its bind triggers,
+// the roster's reads, and before a commit, drop or mutate checks bindings.
+// Never called with the claim lock held (it takes it per binding).
+fn delegated_narrow_pending<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let bindings = read_delegated_bindings(app);
+    let pending: Vec<(String, DelegatedBinding)> = bindings
+        .bindings
+        .into_iter()
+        .filter(|(_, b)| !b.narrow_checked)
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let Some(files) = claim_files(app) else {
+        return;
+    };
+    let sessions_dir = claude_sessions_dir_lookup(app)
+        .map(|l| l.chosen)
+        .map_err(|e| e.to_string());
+    for (agent, b) in pending {
+        let (decision, why) = delegated_binding_decision(
+            sessions_dir
+                .as_ref()
+                .map(|p| p.as_path())
+                .map_err(|e| e.as_str()),
+            &agent,
+            &b,
+        );
+        if decision == NarrowDecision::Pending {
+            if let Some(why) = why {
+                trace_narrow_pending_once(app, &agent, &b.session_id, &why);
+            }
+            continue;
+        }
+        let g = claim_lock();
+        narrow_locked(&g, &files, app, &agent, &decision);
+    }
+}
+
 // Which bindings a release removes.
 enum ReleaseScope<'a> {
     Agents(&'a [String]),
@@ -75008,6 +80958,8 @@ fn delegated_refusal_response<R: tauri::Runtime>(
     requested: &[String],
     category: &str,
 ) -> Option<(u16, &'static str, Vec<u8>)> {
+    // issue-478: an id a subagent wasn't briefed on isn't held by it.
+    delegated_narrow_pending(app);
     let bindings = read_delegated_bindings(app);
     let (ids, agents) = bindings.refusal(requested)?;
     if bram_trace_enabled() {
@@ -75035,6 +80987,260 @@ fn delegated_refusal_response<R: tauri::Runtime>(
         })
         .to_string()
         .into_bytes(),
+    ))
+}
+
+// start-waits-while-a-subagent-holds-shared-files: the files two items'
+// declarations share. A declared directory covers everything under it, as at
+// the commit gate (declared_covers); the more specific of the two entries
+// names the overlap.
+fn declared_shared_paths(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in a {
+        for y in b {
+            let hit = if declared_covers(x, y) {
+                Some(y)
+            } else if declared_covers(y, x) {
+                Some(x)
+            } else {
+                None
+            };
+            if let Some(p) = hit {
+                if !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// Pure decision: for each requested item that is not itself bound, the first
+// bound item whose files overlap its own, with the shared paths. The
+// same-item case is delegated_refusal_response's job. Returns
+// (requested id, busy id, shared paths).
+fn shared_files_busy_conflicts(
+    requested: &[String],
+    bound_ids: &[String],
+    items: &[serde_json::Value],
+) -> Vec<(String, String, Vec<String>)> {
+    let files_of = |id: &str| -> Vec<String> {
+        items
+            .iter()
+            .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(id))
+            .map(worklist_item_declared_paths)
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for id in requested {
+        if bound_ids.contains(id) {
+            continue;
+        }
+        let mine = files_of(id);
+        if mine.is_empty() {
+            continue;
+        }
+        for busy in bound_ids {
+            let shared = declared_shared_paths(&mine, &files_of(busy));
+            if !shared.is_empty() {
+                out.push((id.clone(), busy.clone(), shared));
+                break;
+            }
+        }
+    }
+    out
+}
+
+// The refusal message for Start / Start & commit on an item sharing files
+// with one a live subagent holds, or None. Traces under [delegated].
+fn shared_files_busy_refusal<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    requested: &[String],
+) -> Option<(String, serde_json::Value)> {
+    let bound = read_delegated_bindings(app).union_ids();
+    if bound.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = worklist_file(app)
+        .and_then(|p| std::fs::read_to_string(&p).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|doc| doc.get("items").and_then(|v| v.as_array().cloned()))
+        .unwrap_or_default();
+    let conflicts = shared_files_busy_conflicts(requested, &bound, &items);
+    let (id, busy, files) = conflicts.into_iter().next()?;
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "delegated",
+            &format!(
+                "op=refuse-shared-files-busy ids={} busy={} files={}",
+                ids_json_str(&[id.clone()]),
+                ids_json_str(&[busy.clone()]),
+                ids_json_str(&files)
+            ),
+        );
+    }
+    let message = format!(
+        "{} shares {} with {}, which a subagent is still working on. Start it after {} is committed.",
+        id,
+        files.join(", "),
+        busy,
+        busy
+    );
+    Some((
+        message.clone(),
+        serde_json::json!({
+            "error": message,
+            "op": "refuse-shared-files-busy",
+            "ids": [id],
+            "busy": [busy],
+            "files": files,
+        }),
+    ))
+}
+
+// issue-504-one-started-item-per-file: the general rule. An item that has
+// begun (host-stamped begunAtMs, or status applied) and is still on the board
+// owns its declared files; Start on another item declaring any of them is
+// refused, whether or not a subagent holds the first. Requested items that
+// overlap each other are refused too (`mutual`).
+#[derive(Debug, PartialEq)]
+struct StartedFilesConflict {
+    id: String,
+    busy: String,
+    files: Vec<String>,
+    mutual: bool,
+}
+
+fn worklist_item_has_begun(item: &serde_json::Value) -> bool {
+    item.get("begunAtMs").is_some()
+        || item.get("status").and_then(|v| v.as_str()) == Some("applied")
+}
+
+fn started_item_id(item: &serde_json::Value) -> &str {
+    item.get("id").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+// Pure decision. One conflict per requested item that is not itself begun:
+// the first begun item (other than itself) sharing a file, else the first
+// other requested not-begun item sharing a file.
+fn shared_files_started_conflicts(
+    requested: &[String],
+    items: &[serde_json::Value],
+) -> Vec<StartedFilesConflict> {
+    let find = |id: &str| items.iter().find(|it| started_item_id(it) == id);
+    let mut out = Vec::new();
+    for id in requested {
+        let Some(me) = find(id) else { continue };
+        if worklist_item_has_begun(me) {
+            continue;
+        }
+        let mine = worklist_item_declared_paths(me);
+        if mine.is_empty() {
+            continue;
+        }
+        let mut hit: Option<StartedFilesConflict> = None;
+        for other in items {
+            let oid = started_item_id(other);
+            if oid.is_empty() || oid == id || !worklist_item_has_begun(other) {
+                continue;
+            }
+            let shared = declared_shared_paths(&mine, &worklist_item_declared_paths(other));
+            if !shared.is_empty() {
+                hit = Some(StartedFilesConflict {
+                    id: id.clone(),
+                    busy: oid.to_string(),
+                    files: shared,
+                    mutual: false,
+                });
+                break;
+            }
+        }
+        if hit.is_none() {
+            for oid in requested {
+                if oid == id {
+                    continue;
+                }
+                let Some(other) = find(oid) else { continue };
+                if worklist_item_has_begun(other) {
+                    continue;
+                }
+                let shared = declared_shared_paths(&mine, &worklist_item_declared_paths(other));
+                if !shared.is_empty() {
+                    hit = Some(StartedFilesConflict {
+                        id: id.clone(),
+                        busy: oid.clone(),
+                        files: shared,
+                        mutual: true,
+                    });
+                    break;
+                }
+            }
+        }
+        out.extend(hit);
+    }
+    out
+}
+
+fn shared_files_started_message(c: &StartedFilesConflict) -> String {
+    let files = c.files.join(", ");
+    if c.mutual {
+        format!(
+            "{} and {} both change {}, so neither was started. Start one, and start the other after the first is committed.",
+            c.id, c.busy, files
+        )
+    } else {
+        format!(
+            "{} is being changed by {}. Commit or Drop that item first, or send this change as feedback on it.",
+            files, c.busy
+        )
+    }
+}
+
+fn worklist_doc_items<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_json::Value> {
+    worklist_file(app)
+        .and_then(|p| std::fs::read_to_string(&p).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|doc| doc.get("items").and_then(|v| v.as_array().cloned()))
+        .unwrap_or_default()
+}
+
+// Start / Start & commit refusal for any started item sharing a file, or
+// None. The live-subagent case keeps its own message and trace op.
+fn shared_files_started_refusal<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    requested: &[String],
+) -> Option<(String, serde_json::Value)> {
+    if let Some(r) = shared_files_busy_refusal(app, requested) {
+        return Some(r);
+    }
+    let items = worklist_doc_items(app);
+    let c = shared_files_started_conflicts(requested, &items)
+        .into_iter()
+        .next()?;
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "worklist-authorize",
+            &format!(
+                "op=refuse-shared-files-started ids={} busy={} files={}",
+                ids_json_str(requested),
+                ids_json_str(&[c.busy.clone()]),
+                ids_json_str(&c.files)
+            ),
+        );
+    }
+    let message = shared_files_started_message(&c);
+    Some((
+        message.clone(),
+        serde_json::json!({
+            "error": message,
+            "op": "refuse-shared-files-started",
+            "ids": [c.id],
+            "busy": [c.busy],
+            "files": c.files,
+        }),
     ))
 }
 
@@ -75198,6 +81404,9 @@ struct SubagentStartRecord {
     starts: u64,
     #[serde(rename = "lastStartMs", default)]
     last_start_ms: i64,
+    // Latest SubagentStop, deferred or not. Old files lack it (reads as 0).
+    #[serde(rename = "lastStopMs", default)]
+    last_stop_ms: i64,
 }
 
 fn read_subagent_starts_at(path: &Path) -> std::collections::BTreeMap<String, SubagentStartRecord> {
@@ -75217,24 +81426,65 @@ fn read_subagent_starts<R: tauri::Runtime>(
         .unwrap_or_default()
 }
 
-fn record_subagent_start_at(path: &Path, agent: &str, now_ms: i64) -> Option<u64> {
+// One lock for start and stop writes, so the two can't race on the file.
+fn subagent_starts_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _g = LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut map = read_subagent_starts_at(path);
-    let rec = map.entry(agent.to_string()).or_default();
-    rec.starts += 1;
-    rec.last_start_ms = now_ms;
-    let count = rec.starts;
-    map.retain(|_, r| now_ms.saturating_sub(r.last_start_ms) < SUBAGENT_STARTS_KEEP_MS);
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+// Prune on the newer of start and stop, so a stop-only entry isn't dropped.
+fn write_subagent_starts_at(
+    path: &Path,
+    mut map: std::collections::BTreeMap<String, SubagentStartRecord>,
+    now_ms: i64,
+) -> Option<()> {
+    map.retain(|_, r| {
+        now_ms.saturating_sub(r.last_start_ms.max(r.last_stop_ms)) < SUBAGENT_STARTS_KEEP_MS
+    });
     let body =
         serde_json::to_string_pretty(&serde_json::json!({ "version": 1, "agents": map })).ok()?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, format!("{}\n", body)).ok()?;
     std::fs::rename(&tmp, path).ok()?;
+    Some(())
+}
+
+fn record_subagent_start_at(path: &Path, agent: &str, now_ms: i64) -> Option<u64> {
+    let _g = subagent_starts_lock();
+    let mut map = read_subagent_starts_at(path);
+    let rec = map.entry(agent.to_string()).or_default();
+    rec.starts += 1;
+    rec.last_start_ms = now_ms;
+    let count = rec.starts;
+    write_subagent_starts_at(path, map, now_ms)?;
     Some(count)
+}
+
+// Starts are left unchanged; an absent entry is created with starts 0.
+fn record_subagent_stop_at(path: &Path, agent: &str, now_ms: i64) -> Option<()> {
+    let _g = subagent_starts_lock();
+    let mut map = read_subagent_starts_at(path);
+    map.entry(agent.to_string()).or_default().last_stop_ms = now_ms;
+    write_subagent_starts_at(path, map, now_ms)
+}
+
+fn record_subagent_stop<R: tauri::Runtime>(app: &AppHandle<R>, agent: &str, deferred: bool) {
+    let Some(path) = project_resource_path(app, SUBAGENT_STARTS_REL) else {
+        return;
+    };
+    match record_subagent_stop_at(&path, agent, unix_now_ms()) {
+        Some(()) => app.trace(
+            "delegated",
+            &format!("op=subagent-stop agent={} deferred={}", agent, deferred),
+        ),
+        None => app.trace(
+            "delegated",
+            &format!("op=subagent-stop-write-failed agent={}", agent),
+        ),
+    }
+    refresh_subagent_spine(app, "hook");
 }
 
 fn record_subagent_start<R: tauri::Runtime>(app: &AppHandle<R>, agent: &str) {
@@ -75251,6 +81501,7 @@ fn record_subagent_start<R: tauri::Runtime>(app: &AppHandle<R>, agent: &str) {
             &format!("op=subagent-start-write-failed agent={}", agent),
         ),
     }
+    refresh_subagent_spine(app, "hook");
 }
 
 fn handle_agent_subagent<R: tauri::Runtime>(
@@ -75296,6 +81547,9 @@ fn handle_agent_subagent<R: tauri::Runtime>(
                     )
                 })
                 .unwrap_or_default();
+            // issue-478: a resume (and often a first start) can already be
+            // narrowed from its meta and brief.
+            delegated_narrow_pending(app);
             (
                 200,
                 JSON,
@@ -75325,6 +81579,10 @@ fn handle_agent_subagent<R: tauri::Runtime>(
             };
             let (pending_any, pending, seen) =
                 pending_own_background_tasks(tasks, transcript.as_deref());
+            // Recorded for every stop, deferred or not: the roster reads a
+            // stop newer than the latest start, then silence, as the end.
+            // `deferred` is the decision below: the subagent's own tasks.
+            record_subagent_stop(app, &agent, pending > 0);
             if bram_trace_enabled() && !seen.is_empty() {
                 append_bram_trace_line(
                     app,
@@ -75580,6 +81838,289 @@ mod delegated_binding_tests {
             b.bind(agent, &s(ids), 2, "sess", "general-purpose");
         }
         assert!(write_delegated_bindings_at(&files.bindings, &b));
+    }
+
+    // ---- issue-478: narrowing to the briefed item -------------------------
+
+    #[test]
+    fn item_ids_match_whole_ids_only() {
+        let ids = s(&["foo", "foo-bar", "issue-478-x"]);
+        assert_eq!(
+            item_ids_named("work on foo-bar only", &ids),
+            s(&["foo-bar"])
+        );
+        assert_eq!(
+            item_ids_named("foo, then foo-bar", &ids),
+            s(&["foo", "foo-bar"])
+        );
+        assert!(item_ids_named("my-foo and foo_x and foobar", &ids).is_empty());
+        assert_eq!(item_ids_named("item `foo`.", &ids), s(&["foo"]));
+        assert_eq!(item_ids_named("é foo é", &ids), s(&["foo"]));
+        // JSON-escaped brief text still matches.
+        assert_eq!(
+            item_ids_named(r#"{"content":"Do \"issue-478-x\"\nnow"}"#, &ids),
+            s(&["issue-478-x"])
+        );
+        assert!(item_ids_named("", &ids).is_empty());
+    }
+
+    fn narrow_fixture(name: &str, description: &str, brief: &str) -> (PathBuf, DelegatedBinding) {
+        let root = std::env::temp_dir().join(format!(
+            "bram-narrow-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let subs = root.join(sid).join("subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        std::fs::write(root.join(format!("{}.jsonl", sid)), "{}\n").unwrap();
+        std::fs::write(subs.join("agent-X.jsonl"), format!("{}\n", brief)).unwrap();
+        std::fs::write(
+            subs.join("agent-X.meta.json"),
+            serde_json::json!({ "description": description }).to_string(),
+        )
+        .unwrap();
+        let b = DelegatedBinding {
+            ids: s(&["a-item", "b-item"]),
+            session_id: sid.to_string(),
+            ..Default::default()
+        };
+        (root, b)
+    }
+
+    #[test]
+    fn binding_decision_narrows_on_description_from_a_real_layout() {
+        let (root, b) = narrow_fixture("desc", "b-item: do the thing", r#"{"c":"brief"}"#);
+        assert!(delegated_subagent_file(&root, "X", &b).is_some());
+        let (d, why) = delegated_binding_decision(Ok(&root), "X", &b);
+        assert_eq!(
+            d,
+            NarrowDecision::Narrow {
+                ids: s(&["b-item"]),
+                source: "description"
+            }
+        );
+        assert!(why.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binding_decision_falls_back_to_the_brief() {
+        let (root, b) = narrow_fixture("brief", "Edits", r#"{"c":"Work on a-item only"}"#);
+        let (d, _) = delegated_binding_decision(Ok(&root), "X", &b);
+        assert_eq!(
+            d,
+            NarrowDecision::Narrow {
+                ids: s(&["a-item"]),
+                source: "brief"
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binding_decision_pending_names_the_missing_step() {
+        let (root, b) = narrow_fixture("pending", "a-item", "{}");
+        let (d, why) = delegated_binding_decision(Ok(&root), "Y", &b);
+        assert_eq!(d, NarrowDecision::Pending);
+        assert_eq!(why.unwrap().reason, "no-subagent-file");
+        let (d, why) = delegated_binding_decision(Ok(&root.join("nope")), "X", &b);
+        assert_eq!(d, NarrowDecision::Pending);
+        assert_eq!(why.unwrap().reason, "no-session-file");
+        let (d, why) = delegated_binding_decision(Err("no HOME"), "X", &b);
+        assert_eq!(d, NarrowDecision::Pending);
+        assert_eq!(why.unwrap().reason, "no-sessions-dir");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn narrow_decision_narrows_on_evidence_and_skips_otherwise() {
+        let bound = s(&["a-item", "b-item"]);
+        assert_eq!(
+            narrow_decision(&bound, Some("Edits for a-item"), None),
+            NarrowDecision::Narrow {
+                ids: s(&["a-item"]),
+                source: "description"
+            }
+        );
+        // The description names none: wait for the brief.
+        assert_eq!(
+            narrow_decision(&bound, Some("Edits"), None),
+            NarrowDecision::Pending
+        );
+        assert_eq!(
+            narrow_decision(&bound, Some("Edits"), Some("Work on b-item only")),
+            NarrowDecision::Narrow {
+                ids: s(&["b-item"]),
+                source: "brief"
+            }
+        );
+        assert_eq!(
+            narrow_decision(&bound, None, Some("Do the thing")),
+            NarrowDecision::Skip { reason: "no-ids" }
+        );
+        assert_eq!(
+            narrow_decision(&bound, None, Some("a-item and b-item")),
+            NarrowDecision::Skip { reason: "all-ids" }
+        );
+        // A description naming every id decides, whatever the brief says.
+        assert_eq!(
+            narrow_decision(&bound, Some("a-item + b-item"), Some("a-item")),
+            NarrowDecision::Skip { reason: "all-ids" }
+        );
+        assert_eq!(
+            narrow_decision(&s(&["a-item"]), Some("a-item"), None),
+            NarrowDecision::Skip {
+                reason: "single-id"
+            }
+        );
+    }
+
+    fn narrow(files: &ClaimFiles, agent: &str, d: NarrowDecision) -> bool {
+        let g = claim_lock();
+        narrow_locked(&g, files, &Fx::default(), agent, &d)
+    }
+
+    fn bound_ids(files: &ClaimFiles, agent: &str) -> Vec<String> {
+        read_delegated_bindings_at(&files.bindings).bindings[agent]
+            .ids
+            .clone()
+    }
+
+    #[test]
+    fn two_subagents_each_narrow_to_their_item() {
+        let files = temp_files("narrow-two");
+        seed(
+            &files,
+            &["a", "b"],
+            &[("a1", &["a", "b"]), ("a2", &["a", "b"])],
+        );
+        let to = |ids: &[&str]| NarrowDecision::Narrow {
+            ids: s(ids),
+            source: "brief",
+        };
+        assert!(narrow(&files, "a1", to(&["a"])));
+        assert!(narrow(&files, "a2", to(&["b"])));
+        assert_eq!(bound_ids(&files, "a1"), s(&["a"]));
+        assert_eq!(bound_ids(&files, "a2"), s(&["b"]));
+        assert_eq!(
+            read_delegated_bindings_at(&files.bindings).bindings["a1"].narrowed_from,
+            s(&["a", "b"])
+        );
+        // Both items are still held, one by each.
+        assert_eq!(claim_ids(&files), Some(s(&["a", "b"])));
+        // a1 finishing unlocks only its own row.
+        assert_eq!(release(&files, &["a1"], &Fx::default()), 1);
+        assert_eq!(claim_ids(&files), Some(s(&["b"])));
+        let b = read_delegated_bindings_at(&files.bindings);
+        assert!(b.refusal(&s(&["a"])).is_none());
+        assert!(b.refusal(&s(&["b"])).is_some());
+    }
+
+    #[test]
+    fn narrowing_the_only_binding_releases_the_other_ids_from_a_held_claim() {
+        let files = temp_files("narrow-one");
+        seed(&files, &["a", "b"], &[("a1", &["a", "b"])]);
+        assert!(narrow(
+            &files,
+            "a1",
+            NarrowDecision::Narrow {
+                ids: s(&["a"]),
+                source: "description"
+            }
+        ));
+        assert_eq!(claim_ids(&files), Some(s(&["a"])));
+    }
+
+    #[test]
+    fn narrowing_never_widens_and_runs_once() {
+        let files = temp_files("narrow-never-widen");
+        seed(&files, &["a", "b", "c"], &[("a1", &["a", "b"])]);
+        // An id outside the binding is ignored; nothing left means no change.
+        assert!(!narrow(
+            &files,
+            "a1",
+            NarrowDecision::Narrow {
+                ids: s(&["c"]),
+                source: "brief"
+            }
+        ));
+        assert_eq!(bound_ids(&files, "a1"), s(&["a", "b"]));
+        // Checked now: a later decision doesn't apply.
+        assert!(!narrow(
+            &files,
+            "a1",
+            NarrowDecision::Narrow {
+                ids: s(&["a"]),
+                source: "brief"
+            }
+        ));
+        assert_eq!(bound_ids(&files, "a1"), s(&["a", "b"]));
+        // A skip marks it checked without changing ids; Pending changes nothing.
+        let files = temp_files("narrow-skip");
+        seed(&files, &["a", "b"], &[("a1", &["a", "b"])]);
+        assert!(!narrow(&files, "a1", NarrowDecision::Pending));
+        assert!(!read_delegated_bindings_at(&files.bindings).bindings["a1"].narrow_checked);
+        assert!(!narrow(
+            &files,
+            "a1",
+            NarrowDecision::Skip { reason: "no-ids" }
+        ));
+        let got = &read_delegated_bindings_at(&files.bindings).bindings["a1"];
+        assert!(got.narrow_checked);
+        assert_eq!(got.ids, s(&["a", "b"]));
+    }
+
+    #[test]
+    fn a_narrowed_agent_that_rebinds_stays_narrowed() {
+        let mut b = DelegatedBindings::default();
+        b.bind("a1", &s(&["a", "b"]), 1, "sess", "t");
+        let e = b.bindings.get_mut("a1").unwrap();
+        e.ids = s(&["a"]);
+        e.narrowed_from = s(&["a", "b"]);
+        e.narrow_checked = true;
+        // A resume offering the whole claim back rebinds to its own id only.
+        assert!(!b.bind("a1", &s(&["a", "b", "c"]), 2, "sess", "t"));
+        assert_eq!(b.bindings["a1"].ids, s(&["a"]));
+        assert!(b.bindings["a1"].narrow_checked);
+        // An agent never narrowed rebinds as before.
+        b.bind("a2", &s(&["x"]), 1, "sess", "t");
+        assert!(b.bind("a2", &s(&["x", "y"]), 2, "sess", "t"));
+        assert_eq!(b.bindings["a2"].ids, s(&["x", "y"]));
+    }
+
+    #[test]
+    fn an_unnarrowed_binding_keeps_its_wire_shape() {
+        let mut b = DelegatedBindings::default();
+        b.bind("a1", &s(&["x"]), 10, "sess", "t");
+        let v = serde_json::to_value(&b.bindings["a1"]).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"ids":["x"],"boundAtMs":10,"sessionId":"sess","agentType":"t"})
+        );
+        // An old file without the new fields reads as unchecked.
+        let old: DelegatedBinding =
+            serde_json::from_value(serde_json::json!({"ids":["x"],"boundAtMs":1})).unwrap();
+        assert!(!old.narrow_checked && old.narrowed_from.is_empty());
+    }
+
+    #[test]
+    fn the_brief_is_the_first_whole_record() {
+        let dir = temp_bindings_path("brief").with_file_name("");
+        let p = dir.join("agent-x.jsonl");
+        std::fs::write(&p, "{\"brief\":\"a-item\"}\n{\"next\":1}\n").unwrap();
+        assert_eq!(
+            subagent_brief_text(&p).as_deref(),
+            Some("{\"brief\":\"a-item\"}")
+        );
+        // A first record still being written isn't read.
+        std::fs::write(&p, "{\"brief\":\"a-it").unwrap();
+        assert_eq!(subagent_brief_text(&p), None);
+        assert_eq!(subagent_brief_text(&dir.join("missing.jsonl")), None);
     }
 
     fn claim_ids(files: &ClaimFiles) -> Option<Vec<String>> {
@@ -75961,6 +82502,124 @@ mod delegated_binding_tests {
             &path,
             &DelegatedBindings::default()
         ));
+    }
+
+    #[test]
+    fn shared_files_busy_refuses_overlap_and_accepts_disjoint() {
+        let items = vec![
+            serde_json::json!({"id": "busy", "files": ["a.js", "docs/apis.md"]}),
+            serde_json::json!({"id": "over", "files": ["docs/apis.md", "z.rs"]}),
+            serde_json::json!({"id": "free", "files": ["other.rs"]}),
+            serde_json::json!({"id": "legacy", "file": "a.js"}),
+        ];
+        let bound = s(&["busy"]);
+        let got = shared_files_busy_conflicts(&s(&["over"]), &bound, &items);
+        assert_eq!(
+            got,
+            vec![("over".to_string(), "busy".to_string(), s(&["docs/apis.md"]))]
+        );
+        assert!(shared_files_busy_conflicts(&s(&["free"]), &bound, &items).is_empty());
+        assert_eq!(
+            shared_files_busy_conflicts(&s(&["legacy"]), &bound, &items).len(),
+            1
+        );
+        // the bound item itself is the same-item refusal's job
+        assert!(shared_files_busy_conflicts(&s(&["busy"]), &bound, &items).is_empty());
+        assert!(shared_files_busy_conflicts(&s(&["over"]), &[], &items).is_empty());
+    }
+
+    #[test]
+    fn shared_files_busy_directory_entry_covers_a_file_under_it() {
+        let items = vec![
+            serde_json::json!({"id": "busy", "files": ["app/tools/"]}),
+            serde_json::json!({"id": "a", "files": ["app/tools/x.xmlui"]}),
+            serde_json::json!({"id": "b", "files": ["app/toolsmith/x.xmlui"]}),
+        ];
+        let bound = s(&["busy"]);
+        let got = shared_files_busy_conflicts(&s(&["a"]), &bound, &items);
+        assert_eq!(got[0].2, s(&["app/tools/x.xmlui"]));
+        assert!(shared_files_busy_conflicts(&s(&["b"]), &bound, &items).is_empty());
+    }
+
+    fn started_items() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"id": "begun", "status": "proposed", "begunAtMs": 5, "files": ["src/a.rs", "docs/"]}),
+            serde_json::json!({"id": "applied", "status": "applied", "files": ["b.rs"]}),
+            serde_json::json!({"id": "eq", "status": "proposed", "files": ["src/a.rs"]}),
+            serde_json::json!({"id": "under", "status": "proposed", "files": ["docs/x.md"]}),
+            serde_json::json!({"id": "over", "status": "proposed", "files": ["src/"]}),
+            serde_json::json!({"id": "free", "status": "proposed", "files": ["z.rs"]}),
+            serde_json::json!({"id": "m1", "status": "proposed", "files": ["m.rs"]}),
+            serde_json::json!({"id": "m2", "status": "proposed", "files": ["m.rs"]}),
+        ]
+    }
+
+    #[test]
+    fn shared_files_started_equal_path_and_directories() {
+        let items = started_items();
+        let got = shared_files_started_conflicts(&s(&["eq"]), &items);
+        assert_eq!(
+            got,
+            vec![StartedFilesConflict {
+                id: "eq".into(),
+                busy: "begun".into(),
+                files: s(&["src/a.rs"]),
+                mutual: false
+            }]
+        );
+        // a declared directory covers a file under it
+        let got = shared_files_started_conflicts(&s(&["under"]), &items);
+        assert_eq!(got[0].files, s(&["docs/x.md"]));
+        // a file inside a declared directory of the requester
+        let got = shared_files_started_conflicts(&s(&["over"]), &items);
+        assert_eq!(got[0].busy, "begun");
+        assert_eq!(got[0].files, s(&["src/a.rs"]));
+        assert!(shared_files_started_conflicts(&s(&["free"]), &items).is_empty());
+    }
+
+    #[test]
+    fn shared_files_started_applied_counts_and_begun_requester_is_not_its_own_conflict() {
+        let mut items = started_items();
+        items.push(serde_json::json!({"id": "onb", "status": "proposed", "files": ["b.rs"]}));
+        let got = shared_files_started_conflicts(&s(&["onb"]), &items);
+        assert_eq!(got[0].busy, "applied");
+        assert!(shared_files_started_conflicts(&s(&["begun"]), &items).is_empty());
+        assert!(shared_files_started_conflicts(&s(&["applied"]), &items).is_empty());
+    }
+
+    #[test]
+    fn shared_files_started_requested_ids_overlapping_each_other() {
+        let items = started_items();
+        let got = shared_files_started_conflicts(&s(&["m1", "m2"]), &items);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].mutual);
+        assert_eq!(got[0].files, s(&["m.rs"]));
+        assert!(shared_files_started_message(&got[0]).contains("m.rs"));
+        // alone, neither conflicts
+        assert!(shared_files_started_conflicts(&s(&["m1"]), &items).is_empty());
+    }
+
+    #[test]
+    fn shared_files_started_message_names_row_and_file() {
+        let c = StartedFilesConflict {
+            id: "x".into(),
+            busy: "other-item".into(),
+            files: s(&["src/a.rs"]),
+            mutual: false,
+        };
+        assert_eq!(
+            shared_files_started_message(&c),
+            "src/a.rs is being changed by other-item. Commit or Drop that item first, or send this change as feedback on it."
+        );
+    }
+
+    #[test]
+    fn start_gate_ids_only_for_start_gates() {
+        let p = serde_json::json!({"kind":"approved","items":[
+            {"id":"a","gate":"to apply"},{"id":"b","gate":"to commit"},{"id":"c","gate":"apply-and-commit"}]});
+        assert_eq!(worklist_start_gate_ids(&p), s(&["a", "c"]));
+        let d = serde_json::json!({"kind":"drop","items":[{"id":"a","gate":"to apply"}]});
+        assert!(worklist_start_gate_ids(&d).is_empty());
     }
 
     #[test]
@@ -76638,7 +83297,7 @@ fn worklist_item_files(item: &serde_json::Value) -> Vec<String> {
 }
 
 fn git_changed_files(root: &Path) -> HashSet<String> {
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .args(["status", "--porcelain=v1"])
         .current_dir(root)
         .output();
@@ -76766,14 +83425,14 @@ fn authorization_rows<R: tauri::Runtime>(
         vec![
             serde_json::json!({
                 "signal": "Latest record",
-                "level": if pending_warn { "warn" } else { "ok" },
+                "level": if pending_warn { "none" } else { "ok" },
                 "state": state,
                 "detail": detail,
                 "seen": format_iso_utc_ms(record.issued_at_ms),
             }),
             serde_json::json!({
                 "signal": "Record age",
-                "level": if pending_warn { "warn" } else { "ok" },
+                "level": if pending_warn { "none" } else { "ok" },
                 "state": coordination_duration(age_ms),
                 "detail": modified,
                 "seen": modified,
@@ -76842,19 +83501,28 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
         let names = bundled_reference_names(app);
         if !names.is_empty() {
             let dir = proj.join(ENHANCE_REFERENCE_DIR_REL);
+            // In the source repo, build.rs writes these copies unstamped (they
+            // are the canonical text, not a seed), so compare against the
+            // unstamped source bytes. Elsewhere Setup stamps them.
             let stale: Vec<String> = names
                 .iter()
-                .filter(
-                    |n| match (std::fs::read(dir.join(n)), seeded_reference_bytes(app, n)) {
+                .filter(|n| {
+                    let expected = if is_source_repo {
+                        reference_source_bytes(app, n)
+                    } else {
+                        seeded_reference_bytes(app, n)
+                    };
+                    match (std::fs::read(dir.join(n)), expected) {
                         (Ok(disk), Some(expected)) => disk != expected,
                         _ => true,
-                    },
-                )
+                    }
+                })
                 .cloned()
                 .collect();
             rows.push(json!({
                 "signal": ENHANCE_REFERENCE_DIR_REL,
                 "level": if stale.is_empty() { "ok" } else { "warn" },
+                "action": if is_source_repo { "Rebuild Bram (make build-debug)" } else { "Run Setup" },
                 "state": if stale.is_empty() { "current" } else { "stale" },
                 "detail": if stale.is_empty() {
                     format!("{} reference files byte-match the bundle", names.len())
@@ -77065,7 +83733,7 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
         let signal = "~/.codex/config.toml (hook block)";
         match path_opt {
             None => rows.push(json!({
-                "signal": signal, "level": "warn", "state": "missing",
+                "signal": signal, "level": "none", "state": "missing",
                 "detail": "HOME unset; cannot locate Codex config.",
                 "seen": "",
             })),
@@ -77125,7 +83793,7 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
         let signal = "~/.codex/config.toml (developer_instructions)";
         match path_opt {
             None => rows.push(json!({
-                "signal": signal, "level": "warn", "state": "missing",
+                "signal": signal, "level": "none", "state": "missing",
                 "detail": "HOME unset; cannot locate Codex config.",
                 "seen": "",
             })),
@@ -77157,6 +83825,9 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
         }
     }
 
+    // Every remaining warning here is a Setup-managed file that Setup
+    // refreshes; the reference-docs row named its own action above.
+    set_missing_action(&mut rows, "Run Setup");
     rows
 }
 
@@ -77178,7 +83849,7 @@ fn search_index_status_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_
         Err(e) => {
             return vec![serde_json::json!({
                 "signal": "Index db",
-                "level": "warn",
+                "level": "none",
                 "state": "open failed",
                 "detail": e.to_string(),
                 "seen": "",
@@ -77332,6 +84003,7 @@ fn untracked_undeclared_row(
     serde_json::json!({
         "signal": "Untracked, undeclared",
         "level": if warn { "warn" } else if count == 0 { "ok" } else { "none" },
+        "action": "Add generated files to .gitignore",
         "state": format!("{} files", group_thousands(count)),
         "detail": detail,
         "seen": "",
@@ -77456,7 +84128,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         .as_ref()
         .map(|config| codex_hook_block_current(config, guard_link.as_deref()))
         .unwrap_or(false);
-    let hooks_rows = vec![
+    let mut hooks_rows = vec![
         serde_json::json!({
             "signal": "bram-guard link",
             "level": if guard_link.is_some() { "ok" } else { "warn" },
@@ -77479,6 +84151,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
             "seen": codex_config.as_ref().map(|p| file_modified_iso(p)).unwrap_or_default(),
         }),
     ];
+    set_missing_action(&mut hooks_rows, "Run Setup");
     let applied_items: Vec<&serde_json::Value> = items
         .iter()
         .filter(|item| {
@@ -77512,7 +84185,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
     let untracked_row = {
         let untracked: Vec<String> = project_root(Some(app))
             .and_then(|root| {
-                std::process::Command::new("git")
+                hidden_command("git")
                     .current_dir(root)
                     .args([
                         "ls-files",
@@ -77551,6 +84224,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         serde_json::json!({
             "signal": "Applied integrity",
             "level": if stale_applied.is_empty() { "ok" } else { "warn" },
+            "action": "Drop the stale items from the Worklist tab",
             "state": format!("{}/{} items match working tree", matched_applied, applied_items.len()),
             "detail": if stale_applied.is_empty() { "All applied items have uncommitted changes".to_string() } else { format!("Stale: {}", stale_applied.join(", ")) },
             "seen": "",
@@ -77629,6 +84303,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
     let port_row = serde_json::json!({
         "signal": "Port file",
         "level": port_level,
+        "action": "Relaunch Bram",
         "state": port_state,
         "detail": match (bound_port, file_port) {
             (Some(bound), Some(file)) => format!(
@@ -77648,6 +84323,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
     });
     let loopback_row = serde_json::json!({
         "signal": "Loopback HTTP",
+        "action": "Relaunch Bram",
         "level": match &file_port_probe {
             Some(PortStatus::Live) => "ok",
             Some(PortStatus::NotListening) | Some(PortStatus::Unresponsive(_)) => "warn",
@@ -77728,12 +84404,13 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         .as_ref()
         .map(|(_, _, written_at_ms)| format_iso_utc_ms(*written_at_ms))
         .unwrap_or_default();
-    let claim_level = if !claim_agrees {
-        "warn"
+    // A long-held claim or a db/file disagreement is a diagnostic, not
+    // something the user can fix (the Stranded claim row below is the
+    // actionable case), so neither warns.
+    let claim_level = if !claim_agrees || claim_age_ms > 120000 {
+        "none"
     } else if claim_ids.is_empty() {
         "ok"
-    } else if claim_age_ms > 120000 {
-        "warn"
     } else {
         "info"
     };
@@ -77776,7 +84453,6 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         .as_ref()
         .and_then(|c| worklist_state::claim_pair_counts(c).ok())
         .unwrap_or((0, 0, None));
-    let claim_pairs_warn = claim_writes > claim_clears + 1;
     // Both sides for the hover report: the ledger counts beside the trace
     // grep the row replaced — the old source kept honest as a comparator.
     let claim_pairs_sources = ws_conn.as_ref().map(|_| {
@@ -77931,7 +84607,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         }),
         serde_json::json!({
             "signal": "Divergences (this process)",
-            "level": if ws_divergence_count > 0 { "warn" } else { "ok" },
+            "level": if ws_divergence_count > 0 { "none" } else { "ok" },
             "state": format!("{}", ws_divergence_count),
             "detail": if ws_divergence_count > 0 {
                 "db/file mismatch observed by the /__worklist tripwire — see [state-mirror] op=divergence in bram-trace.log".to_string()
@@ -77989,12 +84665,6 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         },
         "sections": [
             {
-                "title": "Session",
-                "rows": [
-                    session_size_status_row(app)
-                ]
-            },
-            {
                 "title": "Send Ledger",
                 "rows": send_ledger_status_rows()
             },
@@ -78003,7 +84673,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                 "rows": [
                     {
                         "signal": "Renderer drift",
-                        "level": if startup_run["heartbeatMaxDrift"].as_i64().unwrap_or(0) > 1000 { "warn" } else if startup_run["heartbeatMaxDrift"].as_i64().unwrap_or(0) > 0 { "ok" } else { "none" },
+                        "level": if startup_run["heartbeatMaxDrift"].as_i64().unwrap_or(0) > 1000 { "none" } else if startup_run["heartbeatMaxDrift"].as_i64().unwrap_or(0) > 0 { "ok" } else { "none" },
                         "state": format!("{} ms max", startup_run["heartbeatMaxDrift"].as_i64().unwrap_or(0)),
                         "detail": format!(
                             "PTY {} chunks / {} KB over first {}s",
@@ -78015,7 +84685,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                     },
                     {
                         "signal": "Inspector export",
-                        "level": if startup_run["traceExportSize"].as_u64().unwrap_or(0) > 5_000_000 { "warn" } else if startup_run["traceExportSize"].as_u64().unwrap_or(0) > 0 { "ok" } else { "none" },
+                        "level": if startup_run["traceExportSize"].as_u64().unwrap_or(0) > 5_000_000 { "none" } else if startup_run["traceExportSize"].as_u64().unwrap_or(0) > 0 { "ok" } else { "none" },
                         "state": format!("{} KB", (startup_run["traceExportSize"].as_u64().unwrap_or(0) + 1023) / 1024),
                         "detail": startup_run["traceExportPath"].as_str().unwrap_or("No xs-trace export found in ~/Downloads"),
                         "seen": trace_export_seen,
@@ -78027,9 +84697,9 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                 "rows": [
                     {
                         "signal": "Current items",
-                        // Threshold on the active count (proposed + applied):
-                        // a small worklist is normal, not a warning.
-                        "level": if items.len() >= 10 { "error" } else if items.len() >= 5 { "warn" } else { "none" },
+                        // A long worklist has no single action to name, so it
+                        // is a count, not a warning.
+                        "level": "none",
                         "state": format!("{} active", items.len()),
                         "detail": format!("proposed {}, applied {}, committed {}, pruned {}", proposed_count, applied_count, committed_count, pruned_count),
                         "seen": last_history.get("iso").and_then(|v| v.as_str()).unwrap_or(""),
@@ -78058,7 +84728,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                     },
                     {
                         "signal": "Claim pairs",
-                        "level": if claim_pairs_warn { "warn" } else { "ok" },
+                        "level": "none",
                         "state": format!("{} writes / {} clears", claim_writes, claim_clears),
                         "detail": "Mirror ledger counts (claim-write vs claim-clear transitions) — replaces the old bram-trace.log grep, so it stays accurate across log rotation and when traces are off",
                         "seen": claim_pairs_last_ms.map(format_iso_utc_ms).unwrap_or_default(),
@@ -78066,7 +84736,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                     },
                     {
                         "signal": "Turn completion",
-                        "level": if claim_ids.is_empty() || completion_after_claim { "ok" } else { "warn" },
+                        "level": if claim_ids.is_empty() || completion_after_claim { "ok" } else { "none" },
                         "state": completion_state,
                         "detail": completion_detail,
                         "seen": if completion_monitor.seen_at_ms > 0 { format_iso_utc_ms(completion_monitor.seen_at_ms) } else { String::new() },
@@ -78098,14 +84768,14 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                 "rows": [
                     {
                         "signal": "Guard decisions",
-                        "level": if guard_warn { "warn" } else { "ok" },
+                        "level": if guard_warn { "none" } else { "ok" },
                         "state": format!("{} recent blocks", trace["guardBlocks"].as_i64().unwrap_or(0)),
                         "detail": if trace["guardBlocks"].as_i64().unwrap_or(0) > 0 { "Recent hook block records found in trace" } else { "No recent hook blocks found in trace" },
                         "seen": trace["lastGuard"].as_str().unwrap_or(""),
                     },
                     {
                         "signal": "Stale approvals",
-                        "level": if stale_reject_warn { "warn" } else { "ok" },
+                        "level": if stale_reject_warn { "none" } else { "ok" },
                         "state": format!("{} rejected stale", trace["staleRejects"].as_i64().unwrap_or(0)),
                         "detail": if trace["staleRejects"].as_i64().unwrap_or(0) > 0 { "Resolve staleness appeared in recent trace" } else { "No rejected_stale resolve records in recent trace" },
                         "seen": "",
@@ -78149,7 +84819,120 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         }
     }
 
+    // issue-498-launch-run-command: only when the repo names a launch command.
+    if let Some(proj) = project_root_path.as_ref() {
+        if let Some(row) = launch_run_status_row(&launch_run_view(app, proj)) {
+            if let Some(sections) = rows.get_mut("sections").and_then(|v| v.as_array_mut()) {
+                sections.push(serde_json::json!({
+                    "title": "Launch command",
+                    "rows": [row]
+                }));
+            }
+        }
+    }
+
+    if let Some(sections) = rows.get_mut("sections").and_then(|v| v.as_array_mut()) {
+        let demoted = enforce_status_actions(sections);
+        if !demoted.is_empty() {
+            append_bram_trace_line(
+                app,
+                "status",
+                &format!("op=warn-without-action demoted={}", demoted.join(",")),
+            );
+        }
+    }
     serde_json::to_vec(&rows).map_err(|e| e.to_string())
+}
+
+/// A Status row's level. `info` is the neutral "in progress" tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StatusLevel {
+    Ok,
+    Warn,
+    Error,
+    None,
+    Info,
+}
+
+/// The wire shape of a Status row (`/__coordination-status`). Rows are still
+/// built with `json!` at their many sites; this type is what the rule check
+/// reads them through. `action` is present only on `warn` / `error` rows.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusRow {
+    #[serde(default)]
+    signal: String,
+    level: StatusLevel,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    seen: String,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+impl StatusRow {
+    fn is_warning(&self) -> bool {
+        matches!(self.level, StatusLevel::Warn | StatusLevel::Error)
+    }
+    fn has_action(&self) -> bool {
+        self.action.as_deref().is_some_and(|a| !a.trim().is_empty())
+    }
+}
+
+/// Signals of rows at warn / error that name no action. The rule
+/// (docs/developing-bram.md, "Warning color is earned"): a warning without an
+/// action is not a warning.
+#[cfg(test)]
+fn status_rows_missing_action(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|v| serde_json::from_value::<StatusRow>(v.clone()).ok())
+        .filter(|r| r.is_warning() && !r.has_action())
+        .map(|r| r.signal)
+        .collect()
+}
+
+/// Give every warn / error row that has no action this one (rows share a
+/// remedy when Setup or a relaunch fixes them all).
+fn set_missing_action(rows: &mut [serde_json::Value], action: &str) {
+    for row in rows.iter_mut() {
+        let warn = matches!(row["level"].as_str(), Some("warn") | Some("error"));
+        let has = row["action"].as_str().is_some_and(|a| !a.trim().is_empty());
+        if warn && !has {
+            row["action"] = serde_json::json!(action);
+        }
+    }
+}
+
+/// The served-rows guard for the rule: a warn / error row with no action
+/// reads as `none` (N/A), and a row below warn carries no action. Returns the
+/// signals it demoted so the caller can trace them.
+fn enforce_status_actions(sections: &mut [serde_json::Value]) -> Vec<String> {
+    let mut demoted = Vec::new();
+    for section in sections.iter_mut() {
+        let Some(rows) = section.get_mut("rows").and_then(|r| r.as_array_mut()) else {
+            continue;
+        };
+        for row in rows.iter_mut() {
+            let Ok(typed) = serde_json::from_value::<StatusRow>(row.clone()) else {
+                continue;
+            };
+            let warn = typed.is_warning();
+            if warn && !typed.has_action() {
+                demoted.push(typed.signal.clone());
+                row["level"] = serde_json::json!(StatusLevel::None);
+            }
+            if !warn {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove("action");
+                }
+            }
+        }
+    }
+    demoted
 }
 
 trait IfEmpty {
@@ -78524,6 +85307,7 @@ mod pty_menu_tests {
             cache_source: None,
             at_host_ms: None,
             signature_source: None,
+            question_count: None,
         };
         assert_eq!(pty_menu_preview_source(&signatureless), "raw");
         assert_eq!(pty_menu_preview_chars(&signatureless), 0);
@@ -78531,6 +85315,7 @@ mod pty_menu_tests {
         let jsonl_backed = super::PtyMenu {
             tool_call_signature: Some(signature.clone()),
             signature_source: Some("jsonl"),
+            question_count: None,
             ..signatureless
         };
         assert_eq!(pty_menu_preview_source(&jsonl_backed), "jsonl");
@@ -78765,6 +85550,7 @@ mod pty_menu_tests {
             cache_source: None,
             at_host_ms: None,
             signature_source: None,
+            question_count: None,
         };
         let raw_grid = menu(None);
         let displayed = super::HookMenuDisplayed {
@@ -78795,6 +85581,7 @@ mod pty_menu_tests {
             cache_source: None,
             at_host_ms: None,
             signature_source: None,
+            question_count: None,
         };
         let current = super::HookMenuDisplayed {
             id_key: "sig:Bash(date +%s)".to_string(),
@@ -78884,6 +85671,83 @@ mod pty_menu_tests {
                 .to_string(),
         ];
         assert!(!super::grid_menu_is_codex_permission_box(&above, ""));
+    }
+
+    // codex-permission-menu-sync: Codex 0.172.0's MCP tool approval form, as
+    // Bram's grid reader saw it on 2026-11-24 08:10:34Z (the trace line
+    // op=hold-codex-nosig reason=no-codex-box) and as the upstream snapshot
+    // draws its generic header.
+    #[test]
+    fn grid_menu_codex_gate_accepts_mcp_tool_approval_form() {
+        let above = vec![
+            "• Calling filesystem.write_file".to_string(),
+            "+ Show details".to_string(),
+            "Field 1/1".to_string(),
+            "Allow the filesystem MCP server to run tool \"write_file\"?".to_string(),
+            "content: # Before Jon reports".to_string(),
+        ];
+        assert!(super::grid_menu_is_codex_permission_box(&above, ""));
+        assert_eq!(
+            super::grid_menu_codex_mcp_question(&above, "").as_deref(),
+            Some("Allow the filesystem MCP server to run tool \"write_file\"?")
+        );
+        assert!(super::grid_menu_is_codex_permission_box(
+            &[],
+            "Allow this request?"
+        ));
+        assert!(super::grid_menu_codex_mcp_question(&["Field 1/1".to_string()], "").is_none());
+    }
+
+    #[test]
+    fn codex_mcp_form_rows_answer_with_a_digit_or_esc() {
+        let opt = |key: &str, label: &str| super::MenuOption {
+            key: key.to_string(),
+            label: label.to_string(),
+            answer_keys: None,
+            description: None,
+        };
+        let rows = super::codex_mcp_form_answer_keys(vec![
+            opt("1", "Allow   Run the tool and continue"),
+            opt(
+                "2",
+                "Allow for this session  Run the tool and remember this choice for this session",
+            ),
+            opt("3", "Cancel  Cancel this tool call"),
+        ]);
+        let keys: Vec<&str> = rows
+            .iter()
+            .map(|o| o.answer_keys.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(keys, vec!["1", "2", "\u{1b}"]);
+    }
+
+    #[test]
+    fn codex_permission_request_builds_mcp_allow_cancel_menu() {
+        let payload = serde_json::json!({
+            "provider": "codex",
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "mcp__filesystem__write_file",
+            "tool_input": {"content": "x", "path": "/tmp/a.json"},
+            "permission_mode": "default"
+        });
+        let menu = super::permission_request_to_menu(&payload).unwrap();
+        assert_eq!(menu.tool, "mcp__filesystem__write_file");
+        assert_eq!(
+            menu.text,
+            "Allow the filesystem MCP server to run tool \"write_file\"?\n/tmp/a.json"
+        );
+        let rows: Vec<(&str, &str)> = menu
+            .options
+            .iter()
+            .map(|o| (o.label.as_str(), o.answer_keys.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(rows, vec![("Allow", "1"), ("Cancel", "\u{1b}")]);
+        assert!(super::menu_option_matches_input(&menu.options[0], "1"));
+        assert!(!super::menu_option_matches_input(&menu.options[0], "y"));
+        assert_eq!(
+            menu.tool_call_signature.as_deref(),
+            Some("mcp__filesystem__write_file(/tmp/a.json)")
+        );
     }
 
     #[test]
@@ -79002,6 +85866,7 @@ mod pty_menu_tests {
             cache_source: None,
             at_host_ms: None,
             signature_source: None,
+            question_count: None,
         };
         let after = super::PtyMenu {
             tool_call_signature: Some("Bash(touch /tmp/x.txt)".to_string()),
@@ -79024,6 +85889,7 @@ mod pty_menu_tests {
             cache_source: None,
             at_host_ms: None,
             signature_source: Some("pty"),
+            question_count: None,
         };
         let after = super::PtyMenu {
             options: vec![
@@ -79066,6 +85932,7 @@ mod pty_menu_tests {
             cache_source: None,
             at_host_ms: None,
             signature_source: Some("pty"),
+            question_count: None,
         };
         let same = base.clone();
         let different_signature = super::PtyMenu {
@@ -79114,6 +85981,7 @@ mod pty_menu_tests {
             cache_source: Some("setAgentMenuFromEvent".to_string()),
             at_host_ms: Some(1781386752695),
             signature_source: Some("pty"),
+            question_count: None,
         };
         let mut state = super::TurnState::idle();
         state.provider = Some("codex".to_string());
@@ -79616,9 +86484,11 @@ mod turn_completion_tests {
 #[cfg(test)]
 mod sessions_discovery_tests {
     use super::{
+        canonical_path_string, claude_adopt_leaf, encode_claude_project_dir,
         encode_path_for_filename, encode_path_for_filename_ascii_lossy,
         find_existing_claude_sessions_dir,
     };
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
     fn temp_projects_root(name: &str) -> PathBuf {
@@ -79699,7 +86569,8 @@ mod sessions_discovery_tests {
 
         assert!(lookup.found);
         assert_eq!(lookup.chosen, actual);
-        assert_eq!(lookup.tried.len(), 3);
+        // Claude's encoding, strict, ASCII-lossy, then the scanned match.
+        assert_eq!(lookup.tried.len(), 4);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -79708,7 +86579,8 @@ mod sessions_discovery_tests {
         let root = temp_projects_root("strict-before-scan");
         let project = Path::new("/Users/Måns/Projekt");
         let strict = root.join(encode_path_for_filename(project));
-        let scanned = root.join("-Users-M-ns-Projekt");
+        // Not any encoding of the project: found only by its cwd.
+        let scanned = root.join("-elsewhere");
         std::fs::create_dir_all(&strict).expect("strict dir should be created");
         std::fs::create_dir_all(&scanned).expect("scanned dir should be created");
         std::fs::write(
@@ -79736,7 +86608,8 @@ mod sessions_discovery_tests {
         let lookup = find_existing_claude_sessions_dir(&root, project);
 
         assert!(!lookup.found);
-        assert_eq!(lookup.chosen, root.join(encode_path_for_filename(project)));
+        // The guess is Claude Code's own name for the folder it will create.
+        assert_eq!(lookup.chosen, root.join("-Users-M-ns-Projekt"));
         assert_eq!(lookup.tried.len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -79751,6 +86624,118 @@ mod sessions_discovery_tests {
         assert!(!lookup.found);
         assert_eq!(lookup.tried.len(), 1);
         assert_eq!(lookup.chosen, root.join("-Users-jon-bram"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // claude-session-dir-dotted-and-late: Claude Code's folder names.
+    #[test]
+    fn claude_encoding_turns_every_non_alphanumeric_into_a_dash() {
+        let enc = |p: &str| encode_claude_project_dir(Path::new(p));
+        assert_eq!(enc("/Users/jonudell/p5.js"), "-Users-jonudell-p5-js");
+        assert_eq!(enc("/Users/me/my project_v2"), "-Users-me-my-project-v2");
+        // Windows spellings, as plain strings so every platform checks them.
+        assert_eq!(enc(r"C:\Users\jon\p5.js"), "C--Users-jon-p5-js");
+        // Per UTF-16 unit, as Claude Code's JavaScript replace does.
+        assert_eq!(enc("/a/\u{1F600}"), "-a---");
+        assert_eq!(enc("/Users/Måns"), "-Users-M-ns");
+    }
+
+    // The p5.js receipt: a dotted project whose folder doesn't exist yet. The
+    // guess must be the name Claude will create, not the strict encoding.
+    #[test]
+    fn claude_sessions_lookup_guesses_claudes_name_for_a_dotted_project() {
+        let root = temp_projects_root("dotted-missing");
+        let project = Path::new("/Users/jonudell/p5.js");
+
+        let lookup = find_existing_claude_sessions_dir(&root, project);
+
+        assert!(!lookup.found);
+        assert_eq!(lookup.chosen, root.join("-Users-jonudell-p5-js"));
+        assert_eq!(lookup.tried[0], root.join("-Users-jonudell-p5-js"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn claude_sessions_lookup_prefers_claudes_encoding_over_strict() {
+        let root = temp_projects_root("claude-over-strict");
+        let project = Path::new("/Users/jonudell/p5.js");
+        let strict = root.join(encode_path_for_filename(project));
+        let claude = root.join("-Users-jonudell-p5-js");
+        std::fs::create_dir_all(&strict).expect("strict dir should be created");
+        std::fs::create_dir_all(&claude).expect("claude dir should be created");
+
+        let lookup = find_existing_claude_sessions_dir(&root, project);
+
+        assert!(lookup.found);
+        assert_eq!(lookup.chosen, claude);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn write_session(dir: &Path, cwd: Option<&str>) {
+        std::fs::create_dir_all(dir).expect("leaf should be created");
+        let line = match cwd {
+            // Serialized, not formatted: a Windows cwd's backslashes made the
+            // formatted line invalid JSON (v0.8.10 windows-latest, 2026-11-17).
+            Some(c) => format!("{}\n", serde_json::json!({ "type": "user", "cwd": c })),
+            None => "{\"type\":\"summary\"}\n".to_string(),
+        };
+        std::fs::write(dir.join("s.jsonl"), line).expect("session should be written");
+    }
+
+    // The watcher's adopt step: a leaf created after launch is recognized as
+    // this project's, by name or by cwd; a foreign leaf is remembered and
+    // never re-read; a leaf with no cwd yet is retried on its next write.
+    #[test]
+    fn adopt_step_classifies_late_leaves() {
+        let root = temp_projects_root("adopt");
+        let project = root.join("work").join("p5.js");
+        std::fs::create_dir_all(&project).expect("project should be created");
+        let cwd = canonical_path_string(&project);
+        let mut foreign = HashSet::new();
+
+        // By Claude Code's folder name.
+        let named = root.join(encode_claude_project_dir(&project));
+        write_session(&named, None);
+        assert_eq!(
+            claude_adopt_leaf(&root, &project, &cwd, &named.join("s.jsonl"), &mut foreign),
+            Some(named.clone())
+        );
+
+        // Another project's leaf: not ours, and not read again.
+        let other = root.join("-elsewhere");
+        write_session(&other, Some("/somewhere/else"));
+        assert_eq!(
+            claude_adopt_leaf(&root, &project, &cwd, &other.join("s.jsonl"), &mut foreign),
+            None
+        );
+        assert!(foreign.contains(&other));
+
+        // A shortened or otherwise unexpected name: cwd decides, and a leaf
+        // with no cwd record yet is retried rather than written off.
+        let odd = root.join("-shortened-abc123");
+        write_session(&odd, None);
+        assert_eq!(
+            claude_adopt_leaf(&root, &project, &cwd, &odd.join("s.jsonl"), &mut foreign),
+            None
+        );
+        assert!(!foreign.contains(&odd));
+        write_session(&odd, Some(&project.display().to_string()));
+        assert_eq!(
+            claude_adopt_leaf(&root, &project, &cwd, &odd.join("s.jsonl"), &mut foreign),
+            Some(odd.clone())
+        );
+
+        // Nothing outside the projects root is adopted.
+        assert_eq!(
+            claude_adopt_leaf(
+                &root,
+                &project,
+                &cwd,
+                Path::new("/tmp/x.jsonl"),
+                &mut foreign
+            ),
+            None
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
@@ -79959,6 +86944,28 @@ mod session_turn_tests {
                 r#"{"type":"user","message":{"content":"[Request interrupted by user]"}}"#
             ),
             None
+        );
+        // esc-notice-skips-tool-results: a Claude tool result is a user
+        // record but not a delivery (shape from demo session 499354bb).
+        assert_eq!(
+            super::send_ledger_line_delivers(
+                r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"README.md\ndemo/"}]}}"#
+            ),
+            None
+        );
+        // Text beside a tool result still delivers.
+        assert_eq!(
+            super::send_ledger_line_delivers(
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"x"},{"type":"text","text":"hello there"}]}}"#
+            ),
+            Some(false)
+        );
+        // A text-block user record still delivers.
+        assert_eq!(
+            super::send_ledger_line_delivers(
+                r#"{"type":"user","message":{"content":[{"type":"text","text":"hello there"}]}}"#
+            ),
+            Some(false)
         );
         assert_eq!(
             super::send_ledger_line_delivers(
@@ -80309,6 +87316,21 @@ mod session_turn_tests {
         let turns = st_parse_lines_to_turns(content);
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0]["images"][0], "/tmp/object-image.webp");
+    }
+
+    #[test]
+    fn codex_async_question_survives_turn_completion() {
+        let jsonl = r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"call_1","delivery":"async","questions":[{"title":"Which check?","options":["Files","Approval"]},{"title":"Any details?"}]}}}
+{"type":"event_msg","payload":{"type":"task_complete"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"? Which check?\n  • Files\n  • Approval"}}"#;
+        let turns = st_parse_lines_to_turns(jsonl);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["asyncQuestion"]["id"], "call_1");
+        assert_eq!(
+            turns[0]["asyncQuestion"]["questions"][0]["options"][1],
+            "Approval"
+        );
+        assert!(turns[1].get("asyncQuestion").is_none());
     }
 
     #[test]
@@ -80701,7 +87723,7 @@ fn needs_you_forge_login<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String
             project_root(Some(app))
                 .filter(|_| project_forge(app) == Forge::GitHub)
                 .and_then(|root| {
-                    std::process::Command::new("gh")
+                    hidden_command("gh")
                         .current_dir(&root)
                         .args(["api", "/user", "--jq", ".login"])
                         .output()
@@ -83750,6 +90772,29 @@ fn stamp_worklist_items_begun<R: tauri::Runtime>(app: &AppHandle<R>, ids: &[Stri
     }
 }
 
+// Ids in an approval payload whose gate is Start or Start & commit.
+fn worklist_start_gate_ids(payload: &serde_json::Value) -> Vec<String> {
+    if payload.get("kind").and_then(|v| v.as_str()) != Some("approved") {
+        return Vec::new();
+    }
+    payload
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter(|it| {
+                    matches!(
+                        it.get("gate").and_then(|v| v.as_str()),
+                        Some("to apply") | Some("apply-and-commit")
+                    )
+                })
+                .filter_map(|it| it.get("id").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // issue-395-claim-capture-timed: off the main thread. A non-async command
 // runs ON the main thread (https://v2.tauri.app/develop/calling-rust/ --
 // "Commands without the async keyword are executed on the main thread unless
@@ -83765,6 +90810,14 @@ fn record_worklist_action_authorization<R: tauri::Runtime>(
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let parsed = parse_worklist_authorization_payload(&payload)?;
+    // start-waits-while-a-subagent-holds-shared-files: refuse before anything
+    // is written, so the running item's approval isn't displaced.
+    let start_ids = worklist_start_gate_ids(&payload);
+    if !start_ids.is_empty() {
+        if let Some((message, _)) = shared_files_started_refusal(&app, &start_ids) {
+            return Err(message);
+        }
+    }
     let record = write_worklist_authorization_record(&app, parsed, "worklist-action-command")?;
     if !record.ids.is_empty() {
         write_inflight_claim_sentinel(&app, &record.ids, &record.kind);
@@ -83841,9 +90894,10 @@ fn stranded_approval_row<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::V
             serde_json::json!({
                 "signal": "Stranded approval",
                 "level": "warn",
+                "action": "Tell the agent to proceed, or select the item and send it a message",
                 "state": format!("{} approved, agent not notified", sorted.join(", ")),
                 "detail": format!(
-                    "An approved authorization ({}s old) has no inflight claim and no agent activity since it was issued — the gate click's turn never reached the agent (#350). Recovery: tell the agent to proceed with the item, or Refine it with a note; the authorization is still valid.",
+                    "An approved authorization ({}s old) has no inflight claim and no agent activity since it was issued — the click's turn never reached the agent. Tell the agent to proceed, or select the item and send it a message; the approval is still valid.",
                     age_ms / 1000
                 ),
                 "seen": "",
@@ -84033,6 +91087,7 @@ fn stranded_claim_row<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Valu
             serde_json::json!({
                 "signal": "Stranded claim",
                 "level": "warn",
+                "action": "Send any message; the turn it starts clears the claim",
                 "state": format!("{} claimed, agent quiet", sorted.join(", ")),
                 "detail": format!(
                     "An inflight claim ({}s old) has had no agent activity for {}s, so every gate button and all row selection are disabled with nothing running. Recovery: send any message — the turn it starts ends, and the turn ending clears the claim. Observe-only for now; see stranded-claim-is-detected-not-endured.",
@@ -85284,7 +92339,7 @@ fn worklist_history_commit_status<R: tauri::Runtime>(app: &AppHandle<R>, raw_url
     let Some(root) = project_root(Some(app)) else {
         return String::new();
     };
-    match std::process::Command::new("git")
+    match hidden_command("git")
         .current_dir(&root)
         .args(["merge-base", "--is-ancestor", &sha, "HEAD"])
         .status()
@@ -85669,7 +92724,7 @@ fn issue_close_containing_remote_branches<R: tauri::Runtime>(
         return Vec::new();
     };
     let default_ref = origin_default_ref(app, &root);
-    let out = match std::process::Command::new("git")
+    let out = match hidden_command("git")
         .current_dir(&root)
         .args([
             "branch",
@@ -85707,7 +92762,7 @@ fn issue_close_queue_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathB
 // Stable patch-id for a commit: `git show <sha> | git patch-id --stable`.
 // Content-derived, so it survives the SHA rewrite of a rebase.
 fn git_commit_patch_id(root: &Path, sha: &str) -> Option<String> {
-    let show = std::process::Command::new("git")
+    let show = hidden_command("git")
         .current_dir(root)
         .args(["show", sha])
         .output()
@@ -85715,7 +92770,7 @@ fn git_commit_patch_id(root: &Path, sha: &str) -> Option<String> {
     if !show.status.success() {
         return None;
     }
-    let mut child = std::process::Command::new("git")
+    let mut child = hidden_command("git")
         .current_dir(root)
         .args(["patch-id", "--stable"])
         .stdin(std::process::Stdio::piped())
@@ -85748,7 +92803,7 @@ fn find_origin_commit_by_patch_id(
     limit: usize,
 ) -> Option<String> {
     let range = format!("origin/{}", branch);
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .current_dir(root)
         .args(["log", &range, &format!("-n{}", limit), "--format=%H"])
         .output()
@@ -86308,7 +93363,7 @@ fn enqueue_issue_closes_from_auth<R: tauri::Runtime>(
 // falling back to any-ref visibility.
 fn origin_default_ref<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Option<String> {
     let symbolic = |root: &Path| -> Option<String> {
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .current_dir(root)
             .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
             .output()
@@ -86323,7 +93378,7 @@ fn origin_default_ref<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Opt
         return Some(r);
     }
     // repair the missing local ref once, then retry
-    let _ = std::process::Command::new("git")
+    let _ = hidden_command("git")
         .current_dir(root)
         .args(["remote", "set-head", "origin", "--auto"])
         .output();
@@ -86333,7 +93388,7 @@ fn origin_default_ref<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Opt
     // last resort: ask the forge
     let name = forge_adapter(app).default_branch(root)?;
     let candidate = format!("refs/remotes/origin/{}", name);
-    let ok = std::process::Command::new("git")
+    let ok = hidden_command("git")
         .current_dir(root)
         .args(["rev-parse", "--verify", "--quiet", &candidate])
         .output()
@@ -86344,7 +93399,7 @@ fn origin_default_ref<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Opt
 fn commit_on_origin_default<R: tauri::Runtime>(app: &AppHandle<R>, sha: &str) -> Option<bool> {
     let root = project_root(Some(app))?;
     let default_ref = origin_default_ref(app, &root)?;
-    let anc = std::process::Command::new("git")
+    let anc = hidden_command("git")
         .current_dir(&root)
         .args(["merge-base", "--is-ancestor", sha, &default_ref])
         .status()
@@ -86381,7 +93436,7 @@ fn gh_merged_pr_for_commit<R: tauri::Runtime>(
 ) -> Option<(u64, String)> {
     let root = project_root(Some(app))?;
     let path = format!("repos/{}/commits/{}/pulls", repo_slug, sha);
-    let out = std::process::Command::new("gh")
+    let out = hidden_command("gh")
         .current_dir(&root)
         .args(["api", &path])
         .output()
@@ -87930,6 +94985,38 @@ fn route_request<R: tauri::Runtime>(
     path: &str,
     query: &str,
 ) -> (u16, &'static str, Vec<u8>) {
+    // context-stack-viewer: GET /__context-stack[?provider=&id=] is the
+    // stack the model is sent (src/context_stack.rs); /__context-stack/block
+    // with i=N is one block's exact text. The session resolves as /__turns
+    // resolves it.
+    if path == "__context-stack" || path == "__context-stack/block" {
+        let mut provider: Option<SessionProvider> = None;
+        let mut session_id = String::new();
+        let mut block: Option<usize> = None;
+        let mut record_key = None;
+        for pair in query.split('&') {
+            if let Some(v) = pair.strip_prefix("provider=") {
+                provider = SessionProvider::from_str(&percent_decode(v));
+            } else if let Some(v) = pair.strip_prefix("id=") {
+                session_id = percent_decode(v);
+            } else if let Some(v) = pair.strip_prefix("i=") {
+                block = percent_decode(v).parse::<usize>().ok();
+            } else if let Some(v) = pair.strip_prefix("key=") {
+                record_key = (!v.is_empty()).then_some(v);
+            }
+        }
+        if path == "__context-stack/block" && block.is_none() {
+            return (400, "text/plain; charset=utf-8", b"i required".to_vec());
+        }
+        return match context_stack_response(app, &session_id, provider, block, record_key) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[http /__context-stack] {}", e);
+                (500, "text/plain; charset=utf-8", e.into_bytes())
+            }
+        };
+    }
+
     if path == "__context/list" {
         let mut provider: Option<SessionProvider> = None;
         for pair in query.split('&') {
@@ -87956,16 +95043,24 @@ fn route_request<R: tauri::Runtime>(
                 key = percent_decode(v);
             }
         }
-        let content = if key.is_empty() {
+        let conn = if key.is_empty() {
             None
         } else {
-            search_index_db_path(app)
-                .and_then(|db| search_index::open(&db.to_string_lossy()).ok())
-                .and_then(|conn| search_index::get_doc(&conn, &key).ok().flatten())
+            search_index_db_path(app).and_then(|db| search_index::open(&db.to_string_lossy()).ok())
         };
-        let body =
-            serde_json::to_vec(&serde_json::json!({ "content": content.unwrap_or_default() }))
-                .unwrap_or_default();
+        let content = conn
+            .as_ref()
+            .and_then(|conn| search_index::get_doc(conn, &key).ok().flatten());
+        // The original source file is gone; the content is the indexed copy.
+        let gone_at = conn
+            .as_ref()
+            .and_then(|conn| search_index::get_source_gone(conn, &key).ok().flatten());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "content": content.unwrap_or_default(),
+            "sourceGone": gone_at.is_some(),
+            "sourceGoneAt": gone_at,
+        }))
+        .unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
     }
 
@@ -88120,6 +95215,8 @@ fn route_request<R: tauri::Runtime>(
                     "key": h.key,
                     "id": id,
                     "provider": provider,
+                    "sourceGone": h.source_gone_at.is_some(),
+                    "sourceGoneAt": h.source_gone_at,
                     // Self-contained detail parsed to JSON (history rows carry
                     // the WorklistHistoryGroup); null for buckets fetched live.
                     "extra": if h.extra.is_empty() {
@@ -88288,6 +95385,28 @@ fn route_request<R: tauri::Runtime>(
     // more-files-tree-view: the Files page's listing. Tracked plus untracked
     // files that aren't ignored, as flat Tree rows (repo_tree_rows_with_lazy, plus Bram's ignored state).
     if path == "__repo/tree" {
+        // files-tab-without-git: a folder with no repository is listed by a
+        // capped walk instead, with Bram's state added the same way.
+        if let Some(root) = project_root(Some(app)).filter(|r| git_toplevel_of(r).is_none()) {
+            let (mut paths, capped) = plain_folder_paths(&root, REPO_TREE_PLAIN_CAP);
+            let (state_files, state_dirs) = bram_state_present(&root);
+            for f in state_files {
+                if !paths.contains(&f) {
+                    paths.push(f);
+                }
+            }
+            let body = serde_json::json!({
+                "rows": repo_tree_rows_with_lazy(&paths, &state_dirs),
+                "files": paths.len(),
+                "source": "walk",
+                "capped": capped,
+            });
+            return (
+                200,
+                "application/json; charset=utf-8",
+                serde_json::to_vec(&body).unwrap_or_default(),
+            );
+        }
         let out = git_run(
             app,
             &[
@@ -88318,6 +95437,7 @@ fn route_request<R: tauri::Runtime>(
                 serde_json::json!({
                     "rows": repo_tree_rows_with_lazy(&paths, &state_dirs),
                     "files": paths.len(),
+                    "source": "git",
                 })
             }
             Err(e) => serde_json::json!({ "rows": [], "error": "not-a-git-repo", "detail": e }),
@@ -88396,22 +95516,25 @@ fn route_request<R: tauri::Runtime>(
             serde_json::json!({ "hits": [], "total": 0, "capped": false })
         } else {
             let per_file = format!("--max-count={}", REPO_GREP_PER_FILE);
-            let out = git_run_allow_exit(
-                app,
-                &[
-                    "grep",
-                    "-n",
-                    "-I",
-                    "-i",
-                    "-F",
-                    "-z",
-                    "--untracked",
-                    &per_file,
-                    "-e",
-                    &q,
-                ],
-            )
-            .unwrap_or_default();
+            // files-tab-without-git: outside a repository, `--no-index`
+            // searches the plain folder with the same output format. No
+            // ignore list keeps Bram's entries out there, so exclude them
+            // (the state pass below searches them), as the Files walk does.
+            let no_repo = project_root(Some(app))
+                .map(|r| git_toplevel_of(&r).is_none())
+                .unwrap_or(false);
+            let untracked = if no_repo { "--no-index" } else { "--untracked" };
+            let mut args: Vec<&str> = vec![
+                "grep", "-n", "-I", "-i", "-F", "-z", untracked, &per_file, "-e", &q,
+            ];
+            if no_repo {
+                args.extend([
+                    "--",
+                    ":(exclude,glob)**/.bram*",
+                    ":(exclude,glob)**/.bram*/**",
+                ]);
+            }
+            let out = git_run_allow_exit(app, &args).unwrap_or_default();
             // files-tab-lists-bram-state-in-resources: the same search over
             // the small, current state paths, which are ignored and so
             // skipped above. Same output format, so the two concatenate.
@@ -88422,7 +95545,7 @@ fn route_request<R: tauri::Runtime>(
                 "-i",
                 "-F",
                 "-z",
-                "--untracked",
+                untracked,
                 "--no-exclude-standard",
                 &per_file,
                 "-e",
@@ -88516,6 +95639,32 @@ fn route_request<R: tauri::Runtime>(
             let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
             if !meta.is_file() {
                 return Err("Not a regular file.".to_string());
+            }
+            let is_image = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| ST_IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+                .unwrap_or(false);
+            if is_image {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("File")
+                    .to_string();
+                let repo_path = path
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "path": path.to_string_lossy(),
+                    "displayPath": path.to_string_lossy(),
+                    "repoPath": repo_path,
+                    "name": name,
+                    "title": name,
+                    "renderMode": "image",
+                    "size": meta.len()
+                }));
             }
             let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
             let mut bytes = Vec::new();
@@ -88627,6 +95776,24 @@ fn route_request<R: tauri::Runtime>(
             // issue-414: where a person opens this project's app, so an agent
             // or a start script can say exactly where to go. null when the
             // project has no target app.
+            // local-file-links-open-in-browser: the per-process token the
+            // pane appends (as `t`) to /__file links.
+            obj.insert(
+                "fileToken".to_string(),
+                serde_json::Value::String(file_token().to_string()),
+            );
+            // The pane lives at tauri://localhost, so it cannot read the loopback
+            // port or the home folder from its own location; /__file links
+            // need the port, and `~/` links need the home folder.
+            if let Some(port) = LOOPBACK_PORT.get() {
+                obj.insert("loopbackPort".to_string(), serde_json::json!(port));
+            }
+            if let Some(home) = home_dir() {
+                obj.insert(
+                    "homeDir".to_string(),
+                    serde_json::Value::String(home.to_string_lossy().into_owned()),
+                );
+            }
             obj.insert(
                 "targetAppUrl".to_string(),
                 target_app_browser_url(app)
@@ -88873,6 +96040,16 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__commits" {
+        // freestyle-mode-host: a project folder with no repository has no
+        // commits, not an error. The Commits tab mounts its DataSource
+        // whatever the mode, and git's "not a git repository" as a 500 was
+        // the one console error on a bare folder's first wake (2026-11-22).
+        let bare = project_root(Some(app))
+            .map(|root| git_toplevel_of(&root).is_none())
+            .unwrap_or(false);
+        if bare {
+            return (200, "application/json; charset=utf-8", b"[]".to_vec());
+        }
         return match commits_list_cached(app, 100) {
             Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
             Err(e) => {
@@ -88880,6 +96057,10 @@ fn route_request<R: tauri::Runtime>(
                 (500, "text/plain; charset=utf-8", e.into_bytes())
             }
         };
+    }
+
+    if path == "__git/worktree" {
+        return handle_git_worktree(app);
     }
 
     if path == "__git/status" {
@@ -89139,6 +96320,9 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
+    // Pasted screenshots and captures (the pane's /__file?path= shim). The
+    // token-gated browser route is /__open-file, answered earlier in
+    // handle_http; never give it this name (open-file-route-stops-shadowing-file).
     if path == "__file" {
         let mut file_path = String::new();
         for pair in query.split('&') {
@@ -89615,29 +96799,6 @@ fn route_request<R: tauri::Runtime>(
         return serve_needs_you(app);
     }
 
-    // issue-327 scoped diff: serve one scope's interval patch for one path,
-    // fetched lazily when the Diff tab's scope selector leaves "All changes".
-    if path == "__worklist/interval-diff" {
-        let mut id = String::new();
-        let mut fpath = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("id=") {
-                id = percent_decode(v);
-            } else if let Some(v) = pair.strip_prefix("path=") {
-                fpath = percent_decode(v);
-            }
-        }
-        if id.is_empty() || fpath.is_empty() {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                br#"{"error":"id and path required"}"#.to_vec(),
-            );
-        }
-        let body = serde_json::to_vec(&claim_interval_diff(app, &id, &fpath)).unwrap_or_default();
-        return (200, "application/json; charset=utf-8", body);
-    }
-
     // issue-425-retire-replay (Codex review): what committing the ticked
     // items TOGETHER would take. Per-row willCommit assumes each item commits
     // alone; a selection can route differently (both owners of a file
@@ -89668,28 +96829,6 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", body);
     }
 
-    // issue-327 independence: measured per-claimant separability for one path,
-    // fetched on demand when a file expander renders its Ownership summary.
-    if path == "__worklist/independence" {
-        let mut fpath = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("path=") {
-                fpath = percent_decode(v);
-            }
-        }
-        if fpath.is_empty() {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                br#"{"error":"path required"}"#.to_vec(),
-            );
-        }
-        let body =
-            serde_json::to_vec(&claim_interval_independence(app, &fpath)).unwrap_or_default();
-        return (200, "application/json; charset=utf-8", body);
-    }
-
-    // /__worklist — same shape as /resources/worklist.json but enriched
     // per item with change activity (changedFiles / changeSummary, rung 1)
     // and a `diff` field whenever the item's files carry uncommitted
     // changes (rung 2: evidence follows disk state, not status — TO APPLY
@@ -90197,34 +97336,16 @@ fn route_request<R: tauri::Runtime>(
         // is deleted). The pane reads runs from `membership.byPath[*].runs`.
         {
             // will-commit-matches-the-button: per begun item, the headline
-            // number computed the way worklist-commit EXECUTES — per path,
-            // whole-file stat where this item is the only begun claimant
-            // (unattributed lines ride along), its own interval take where
-            // the path is entangled. The old header summed interval patches
-            // across all paths and undercounted the button (live case
-            // 2026-09-04: "Will commit +185 −1" while an exclusive
-            // Inbox.xmlui alone carried +32 −15 its commit would take).
-            // issue-425-gate-routes-by-membership: the prediction must follow
-            // the routing the gate now uses. The gate decides entanglement by
-            // line-level membership, REQUEST-WIDE: if any declared path has
-            // lines a begun outside item owns, every path is interval-staged;
-            // otherwise every path is taken whole-file, unowned lines included.
-            // Routing this per path from the replay (as before) predicted an
-            // interval take the gate no longer makes — the gate-425-r2 demo,
-            // 2026-10-06, whose agent wrote its message from that expectation.
+            // number is what worklist-commit takes: whole files, each path's
+            // own added/removed counts. A file another started item also
+            // changes is refused at the gate, and the pane reads that from
+            // `commitDependsOn` below.
             // Display tolerates a stale partition; with none, no take is
             // served and the pane says ownership is pending.
             let wc_partition = membership_partition(app).map(|(p, _)| p);
             // issue-430: the HEAD the precheck cache and refusal records key on.
             let wc_head = git_run(app, &["rev-parse", "HEAD"])
                 .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            // issue-425-retire-replay: part of the precheck key below; the
-            // interval patch is built from this record.
-            let wc_intervals_raw = project_root(Some(app))
-                .and_then(|r| {
-                    std::fs::read_to_string(resource_relative_path(&r, CLAIM_INTERVALS_REL)).ok()
-                })
                 .unwrap_or_default();
             if let Some(items) = doc.get_mut("items").and_then(|v| v.as_array_mut()) {
                 // Begun the way the gate counts it (handle_worklist_commit's
@@ -90267,85 +97388,18 @@ fn route_request<R: tauri::Runtime>(
                             }
                             _ => Vec::new(),
                         };
-                    // issue-425-retire-replay: an entangled item is
-                    // interval-staged, so its take is what that staging
-                    // produces: the precheck applies the same patch to a
-                    // scratch index and reads the result's numstat. Keyed on
-                    // what the patch is built from (HEAD, the claim record,
-                    // the item's current per-file diffs), so a serve re-runs
-                    // git only when one of them moved. When the patch doesn't
-                    // apply (issue-430's dependent case) the gate refuses;
-                    // the strip then shows membership's own lines for the item.
-                    let precheck: Option<
-                        Result<std::collections::BTreeMap<String, (usize, usize)>, Vec<String>>,
-                    > = if item_entangled == Some(true) {
-                        use std::hash::{Hash, Hasher};
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        wc_intervals_raw.hash(&mut h);
-                        // The real content, never the display-capped
-                        // `diffByFile` (Codex review: a capped placeholder can
-                        // survive an edit unchanged).
-                        if let Some(idx) = change_index.as_ref() {
-                            precheck_content_hash(idx, &declared).hash(&mut h);
-                        }
-                        declared.hash(&mut h);
-                        // A re-anchor changes what the patch is built from
-                        // without moving HEAD or the file (same bytes, new
-                        // base), so it has to move the key itself.
-                        REANCHOR_EPOCH
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            .hash(&mut h);
-                        let key = format!("{}|{:016x}", wc_head, h.finish());
-                        Some(commit_precheck_cached(app, &id, &declared, &key))
-                    } else {
-                        None
-                    };
-                    let own_lines = |path: &str| -> (usize, usize) {
-                        wc_partition
-                            .as_ref()
-                            .and_then(|p| p.get(path))
-                            .and_then(|b| b.per_item.get(&vec![id.clone()]))
-                            .copied()
-                            .unwrap_or((0, 0))
-                    };
                     let Some(records) = item.get_mut("changedFiles").and_then(|v| v.as_array_mut())
                     else {
                         continue;
                     };
                     let mut wc = (0usize, 0usize);
-                    let mut interval_paths: Vec<String> = Vec::new();
-                    // issue-273: paths whose interval-take was forced not by
-                    // another begun item (entanglement) but by residue no
-                    // claim ever covered — tracked separately so the trace
-                    // line names which reason applied, and summed below into
-                    // a per-item figure the strip can render.
                     for rec in records.iter_mut() {
-                        let Some(path) = rec.get("path").and_then(|v| v.as_str()).map(String::from)
-                        else {
-                            continue;
-                        };
-                        // No partition: nothing is entangled, and no take is
-                        // served (below); the pane says ownership is pending.
-                        let entangled = item_entangled.unwrap_or(false);
-                        // issue-273 postscript: the residue-driven interval
-                        // branch (and its two successor corrections) were
-                        // withdrawn the same evening they shipped — three
-                        // renders, three different wrong numbers. Whole-file
-                        // on non-entangled paths is the honest pre-existing
-                        // behavior until the attribution model itself is
-                        // re-grounded (see the drawing-board design item).
-                        let (a, r) = if entangled {
-                            interval_paths.push(path.clone());
-                            match &precheck {
-                                Some(Ok(take)) => take.get(&path).copied().unwrap_or((0, 0)),
-                                Some(Err(_)) | None => own_lines(&path),
-                            }
-                        } else {
-                            (
-                                rec.get("added").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                                rec.get("removed").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-                            )
-                        };
+                        // The gate commits whole files, so the take is the
+                        // file's whole-file count.
+                        let (a, r) = (
+                            rec.get("added").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                            rec.get("removed").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        );
                         wc.0 += a;
                         wc.1 += r;
                         // The per-row take, so the CHANGES column can show the
@@ -90360,76 +97414,37 @@ fn route_request<R: tauri::Runtime>(
                             }
                         }
                     }
-                    if !interval_paths.is_empty() {
-                        let line = format!(
-                            "op=will-commit item={} take=+{}-{} interval_paths={}",
-                            id,
-                            wc.0,
-                            wc.1,
-                            interval_paths.join(",")
-                        );
-                        append_bram_trace_line(app, "claim-interval", &line);
-                    }
-                    // issue-430-dependent-commit-offer: an entangled item is
-                    // interval-staged, and the gate refuses a patch that does
-                    // not apply to HEAD on its own. The precheck above ran that
-                    // same check, so the pane can withhold the single-item
-                    // Commit and name what it depends on.
-                    let depends_on: Option<(Vec<String>, Vec<String>)> = match &precheck {
-                        Some(Err(failing)) => {
-                            let owners: Vec<String> = wc_partition
-                                .as_ref()
-                                .map(|p| {
-                                    let outside: std::collections::HashSet<String> =
-                                        begun.iter().filter(|b| **b != id).cloned().collect();
-                                    let mut o: Vec<String> = Vec::new();
-                                    for (path, owner) in membership_entangling_owners(
-                                        p,
-                                        &declared,
-                                        &[id.clone()],
-                                        &outside,
-                                    ) {
-                                        if (failing.is_empty() || failing.contains(&path))
-                                            && !o.contains(&owner)
-                                        {
-                                            o.push(owner);
-                                        }
-                                    }
-                                    o
-                                })
-                                .unwrap_or_default();
-                            Some((owners, failing.clone()))
-                        }
-                        _ => None,
+                    // The started items that own lines in this item's files:
+                    // the gate refuses a commit of one without them, so the
+                    // pane withholds the single-item Commit and names them.
+                    let depends_on: Vec<String> = if item_entangled == Some(true) {
+                        wc_partition
+                            .as_ref()
+                            .map(|p| {
+                                let outside: std::collections::HashSet<String> =
+                                    begun.iter().filter(|b| **b != id).cloned().collect();
+                                let mut o: std::collections::BTreeSet<String> = Default::default();
+                                for (_path, owner) in membership_entangling_owners(
+                                    p,
+                                    &declared,
+                                    &[id.clone()],
+                                    &outside,
+                                ) {
+                                    o.insert(owner);
+                                }
+                                o.into_iter().collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
                     };
-                    // gate-names-the-outside-commit-that-strands-an-item: a
-                    // failing patch may be stranded by a commit made outside
-                    // the gate after the item began, not by a sibling's
-                    // uncommitted lines. Name those commits so the pane can
-                    // say what happened instead of "commit that first".
-                    let stranded: Vec<StrandingCommit> =
-                        match (&depends_on, item.get("begunAtMs").and_then(|v| v.as_i64())) {
-                            (Some((_, failing)), Some(begun_ms)) if begun_ms > 0 => {
-                                let paths: Vec<String> = if failing.is_empty() {
-                                    declared.to_vec()
-                                } else {
-                                    failing.clone()
-                                };
-                                stranded_by_cached(app, &id, begun_ms, &paths, &wc_head)
-                            }
-                            _ => Vec::new(),
-                        };
                     let refusal = last_commit_refusal_for(&id, &wc_head);
                     if let Some(obj) = item.as_object_mut() {
-                        if let Some((owners, failing)) = &depends_on {
-                            obj.insert("commitDependsOn".to_string(), serde_json::json!(owners));
+                        if !depends_on.is_empty() {
                             obj.insert(
-                                "commitCheckFailedPaths".to_string(),
-                                serde_json::json!(failing),
+                                "commitDependsOn".to_string(),
+                                serde_json::json!(depends_on),
                             );
-                        }
-                        if !stranded.is_empty() {
-                            obj.insert("commitStrandedBy".to_string(), stranding_json(&stranded));
                         }
                         if let Some((at_ms, reason)) = &refusal {
                             obj.insert(
@@ -90460,41 +97475,6 @@ fn route_request<R: tauri::Runtime>(
                                         .map(|(p, a, r)| {
                                             serde_json::json!({ "path": p, "added": a, "removed": r })
                                         })
-                                        .collect(),
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-            // avoid-futile-joint-commit: per-item `jointWith` — the other item
-            // ids a declared path's joint attribution ties this one to, so the
-            // pane (and its RadioGroup split option) can rule out a per-item
-            // commit BEFORE the user clicks it and hits op=refuse-joint-interval.
-            // Runs over every item with declared files, not only begun ones:
-            // a joint run only ever exists on a path a begun item's capture
-            // touched, so an unbegun item's files simply never match.
-            // issue-432: from membership, the model the gate's refusal now
-            // reads, so pane and gate agree.
-            let joint_owners_by_path = wc_partition
-                .as_ref()
-                .map(membership_joint_owners)
-                .unwrap_or_default();
-            if let Some(items) = doc.get_mut("items").and_then(|v| v.as_array_mut()) {
-                for item in items.iter_mut() {
-                    let Some(id) = item.get("id").and_then(|v| v.as_str()).map(String::from) else {
-                        continue;
-                    };
-                    let files = worklist_item_files(item);
-                    let joint_with = item_joint_with(&id, &files, &joint_owners_by_path);
-                    if !joint_with.is_empty() {
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert(
-                                "jointWith".to_string(),
-                                serde_json::Value::Array(
-                                    joint_with
-                                        .into_iter()
-                                        .map(serde_json::Value::String)
                                         .collect(),
                                 ),
                             );
@@ -90644,6 +97624,8 @@ fn route_request<R: tauri::Runtime>(
     // `inflight-claim-changed` Tauri event and derives spinner state
     // from the response (`ids` array, `kind`, `claimedAt`).
     if path == "__inflight" {
+        // issue-478: narrow before reading, so the rows and the claim agree.
+        delegated_narrow_pending(app);
         let body = match inflight_claim_file(app) {
             Some(p) => std::fs::read_to_string(&p).unwrap_or_else(|_| "{}".to_string()),
             None => "{}".to_string(),
@@ -90719,6 +97701,43 @@ fn route_request<R: tauri::Runtime>(
         );
     }
 
+    if path == "__compaction-points" {
+        return (
+            200,
+            "application/json; charset=utf-8",
+            token_accounting::compaction_points_route(app, query),
+        );
+    }
+
+    // /__token-accounting[?since=<ISO>&session=<provider>:<id>&calls=1] —
+    // issue-486-token-accounting-instrument: per-call token readings from the
+    // agents' transcripts, joined to the claim ledger. `bram
+    // --token-accounting <root>` prints the same JSON.
+    if path == "__token-accounting" {
+        return (
+            200,
+            "application/json; charset=utf-8",
+            token_accounting::route(app, query),
+        );
+    }
+
+    // /__session-reads?session=<provider>:<id> — the project files one agent
+    // session read, uncapped, for the Files tab's "read in this session" mark.
+    if path == "__session-reads" {
+        if token_accounting::session_reads_param(query).is_none() {
+            return (
+                400,
+                "application/json; charset=utf-8",
+                br#"{"error":"session=<provider>:<id> required"}"#.to_vec(),
+            );
+        }
+        return (
+            200,
+            "application/json; charset=utf-8",
+            token_accounting::session_reads_route(app, query),
+        );
+    }
+
     // /__story/lines?since=<ISO> — issue-473-readable-launch-log: the lines
     // the Status tab's Log narrator (helpers.js) tells episodes from. The host
     // only selects; the pane does the telling, so wording changes are a pane
@@ -90757,6 +97776,38 @@ fn route_request<R: tauri::Runtime>(
                 eprintln!("[http /__coordination-status] {}", e);
                 (500, "text/plain; charset=utf-8", e.into_bytes())
             }
+        };
+    }
+
+    // /__companion-app — companion-app-settings: Settings' Companion App
+    // section, each value with where it came from.
+    if path == "__companion-app" {
+        let Some(root) = project_root(Some(app)) else {
+            return (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            );
+        };
+        return match serde_json::to_vec(&companion_app_view(&root)) {
+            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
+        };
+    }
+
+    // /__launch-run — issue-498-launch-run-command: the repo's launch command,
+    // this machine's decision about it, and how its last run went.
+    if path == "__launch-run" {
+        let Some(root) = project_root(Some(app)) else {
+            return (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            );
+        };
+        return match serde_json::to_vec(&launch_run_view(app, &root)) {
+            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
         };
     }
 
@@ -91015,6 +98066,20 @@ fn route_request<R: tauri::Runtime>(
     match std::fs::read(&full) {
         Ok(bytes) => (200, mime_for(&full), bytes),
         Err(_) => {
+            // loopback-serves-directory-index: a directory URL serves its
+            // index.html, as any static server does. The orientation site's
+            // own links are `diagrams/` and `overview/`, and until this they
+            // were 404 here (Indigo, 2026-11-21).
+            if let Some(dir_index) = directory_index_for(&proj, path) {
+                if let Ok(bytes) = std::fs::read(&dir_index) {
+                    append_bram_trace_line(
+                        app,
+                        "project-serve",
+                        &format!("op=dir-index path={}", path),
+                    );
+                    return (200, mime_for(&dir_index), bytes);
+                }
+            }
             if spa_fallback_eligible(path) {
                 if let Ok(bytes) = std::fs::read(&index) {
                     append_bram_trace_line(
@@ -91036,6 +98101,20 @@ fn route_request<R: tauri::Runtime>(
 fn spa_fallback_eligible(path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or(path);
     !last.is_empty() && !last.contains('.')
+}
+
+// loopback-serves-directory-index: the index.html a directory URL stands
+// for, when the request names an existing directory under the project (with
+// or without a trailing slash) that has one. None otherwise, so a directory
+// without an index and a plain missing path keep their 404 or SPA fallback.
+// `path` has already passed project_path_refusal. Pure and unit-tested.
+fn directory_index_for(proj: &Path, path: &str) -> Option<PathBuf> {
+    let dir = proj.join(path.trim_end_matches('/'));
+    if !dir.is_dir() {
+        return None;
+    }
+    let index = dir.join("index.html");
+    index.is_file().then_some(index)
 }
 
 // loopback-root-serves-dotgit: why a project-relative path must not be
@@ -91125,6 +98204,41 @@ mod spa_fallback_tests {
         // Trailing slash: final segment empty — not a fallback candidate
         // (the bare root is handled before the predicate).
         assert!(!spa_fallback_eligible("details/"));
+    }
+
+    // loopback-serves-directory-index: the orientation site's `diagrams/`
+    // link was 404 because nothing tried the directory's index.html.
+    #[test]
+    fn a_directory_url_resolves_to_its_index_and_nothing_else_does() {
+        use super::directory_index_for;
+        let proj = std::env::temp_dir().join(format!(
+            "bram-dir-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let diagrams = proj.join("orientation").join("diagrams");
+        std::fs::create_dir_all(&diagrams).unwrap();
+        std::fs::create_dir_all(proj.join("empty")).unwrap();
+        std::fs::write(diagrams.join("index.html"), "<p>d</p>").unwrap();
+        let want = diagrams.join("index.html");
+        // With and without the trailing slash.
+        assert_eq!(
+            directory_index_for(&proj, "orientation/diagrams/").as_deref(),
+            Some(want.as_path())
+        );
+        assert_eq!(
+            directory_index_for(&proj, "orientation/diagrams").as_deref(),
+            Some(want.as_path())
+        );
+        // A directory with no index, a missing path, and an asset typo give
+        // nothing, so the SPA fallback and the honest 404 are unchanged.
+        assert_eq!(directory_index_for(&proj, "empty/"), None);
+        assert_eq!(directory_index_for(&proj, "nosuch/"), None);
+        assert_eq!(directory_index_for(&proj, "img/missing.png"), None);
+        let _ = std::fs::remove_dir_all(&proj);
     }
 }
 
@@ -91269,6 +98383,37 @@ mod state_url_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // settings-fold-keeps-team-keys: an untracked root file with any team key
+    // stays at the root, personal keys beside it included; one with only
+    // personal keys still folds.
+    #[test]
+    fn fold_leaves_a_root_file_that_declares_team_settings() {
+        let root = fold_repo();
+        let body =
+            r#"{"greeting":{"file":"docs/welcome.md"},"launch":{"minimized":true},"ui":{"a":1}}"#;
+        std::fs::write(root.join(".bram.json"), body).unwrap();
+        assert_eq!(
+            super::fold_untracked_root_settings(&root).unwrap(),
+            "op=settings-fold-skipped reason=team-keys keys=greeting,launch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".bram.json")).unwrap(),
+            body
+        );
+        assert!(!root.join(".bram/settings.json").exists());
+        std::fs::write(root.join(".bram.json"), r#"{"server":{"port":1}}"#).unwrap();
+        assert_eq!(
+            super::fold_untracked_root_settings(&root).unwrap(),
+            "op=settings-fold-skipped reason=team-keys keys=server"
+        );
+        std::fs::write(root.join(".bram.json"), r#"{"ui":{"a":1}}"#).unwrap();
+        assert_eq!(
+            super::fold_untracked_root_settings(&root).unwrap(),
+            "op=settings-folded how=rename keys=ui backup=none"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn fold_waits_for_the_move() {
         let root = std::env::temp_dir().join(format!("bram-fold-{}", uuid::Uuid::new_v4()));
@@ -91316,6 +98461,16 @@ mod state_url_tests {
         std::fs::write(root.join(".bram.json"), "{\"server\":{\"port\":1}}\n").unwrap();
         git(&["add", ".bram.json"]);
         git(&["commit", "-q", "-m", "team"]);
+        assert_eq!(super::head_settings_personal_keys(&root), Some(vec![]));
+        // settings-fold-keeps-team-keys: launch and greeting are team keys,
+        // so a HEAD holding them alongside server still reads as team-only
+        // (recipe `restore`, never "move them into private settings").
+        std::fs::write(
+            root.join(".bram.json"),
+            "{\"server\":{\"port\":1},\"launch\":{\"minimized\":true},\"greeting\":{\"file\":\"w.md\"}}\n",
+        )
+        .unwrap();
+        git(&["commit", "-q", "-am", "repo intent"]);
         assert_eq!(super::head_settings_personal_keys(&root), Some(vec![]));
         std::fs::write(
             root.join(".bram.json"),
@@ -91656,6 +98811,11 @@ fn guard_selftest_fixture() -> Result<PathBuf, String> {
         }
         std::fs::write(&p, body).map_err(|e| e.to_string())
     };
+    // guard-selftest-fixture-marks-state-folder: mark the state folder the
+    // way a new project's is (`ensure_new_state_dir`), or the guard reads it
+    // as someone else's `.bram/` (#469, is_bram_state_dir) and allows every
+    // uncovered write, failing the deny cases.
+    w(&bram_state_rel(&dir, ".gitignore"), "*\n")?; // owned-entries: not state (the folder's ownership marker in a throwaway fixture, as ensure_new_state_dir writes it)
     w(
         &bram_state_rel(&dir, "worklist.json"),
         r#"{"version":1,"items":[{"id":"selftest-covered","status":"proposed","files":["src/covered.txt"]}]}"#,
@@ -91666,12 +98826,7 @@ fn guard_selftest_fixture() -> Result<PathBuf, String> {
     )?;
     w("src/covered.txt", "x\n")?;
     std::fs::create_dir_all(dir.join(".agents")).map_err(|e| e.to_string())?;
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .current_dir(&dir)
-            .args(args)
-            .output()
-    };
+    let git = |args: &[&str]| hidden_command("git").current_dir(&dir).args(args).output();
     git(&["init", "-q"]).map_err(|e| format!("git init: {}", e))?;
     git(&[
         "remote",
@@ -91712,13 +98867,23 @@ fn guard_selftest_run_case(
             }
         }
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                "error".to_string(),
-                format!("could not run the guard: {}", e),
-            )
+    // ETXTBSY (26): on Linux a script just written can be briefly "busy" while
+    // a concurrently forked child still holds its write fd
+    // (rust-lang/rust#114554). Retry a few times before calling it an error.
+    let mut attempt = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(c) => break c,
+            Err(e) if cfg!(unix) && e.raw_os_error() == Some(26) && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                return (
+                    "error".to_string(),
+                    format!("could not run the guard: {}", e),
+                )
+            }
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -92225,6 +99390,19 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
 mod guard_selftest_tests {
     use super::*;
 
+    // guard-selftest-fixture-marks-state-folder: the fixture's state folder
+    // must read as Bram's to the guard, or every uncovered-write case passes
+    // as allow (the 0.8.7 Status false alarm, after 4abe1c83).
+    #[test]
+    fn fixture_state_folder_reads_as_brams() {
+        let dir = guard_selftest_fixture().expect("fixture");
+        assert!(
+            guard_policy::is_bram_state_dir(&dir),
+            "fixture .bram/ lacks Bram's marker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // A guard that can't be run must read as an error, never as a decision:
     // a dead chain has to fail the self-test, not pass it as "allow".
     #[test]
@@ -92279,10 +99457,8 @@ mod guard_selftest_tests {
             ("deny".to_string(), "Blocked: uncovered".to_string())
         );
         let allow = fake("allow", r#"echo '{"decision":"allow","message":""}'"#);
-        assert_eq!(
-            guard_selftest_run_case(&allow, "opencode-worklist", &payload).0,
-            "allow"
-        );
+        let got = guard_selftest_run_case(&allow, "opencode-worklist", &payload);
+        assert_eq!(got.0, "allow", "message: {}", got.1);
         let silent = fake("silent", "exit 0");
         assert_eq!(
             guard_selftest_run_case(&silent, "opencode-worklist", &payload).0,
@@ -92320,10 +99496,8 @@ mod guard_selftest_tests {
             ("deny".to_string(), "Blocked: uncovered".to_string())
         );
         let allow = fake("allow", r#"echo '{"decision":"allow"}'"#);
-        assert_eq!(
-            guard_selftest_run_case(&allow, "antigravity-worklist", &payload).0,
-            "allow"
-        );
+        let got = guard_selftest_run_case(&allow, "antigravity-worklist", &payload);
+        assert_eq!(got.0, "allow", "message: {}", got.1);
         let silent = fake("silent", "exit 0");
         assert_eq!(
             guard_selftest_run_case(&silent, "antigravity-worklist", &payload).0,
@@ -92563,11 +99737,11 @@ fn validate_worklist_plan_steps(
     if steps.iter().any(|s| plan_step_verb(s) == "feedback")
         && steps
             .iter()
-            .any(|s| matches!(plan_step_verb(s), "commit" | "start"))
+            .any(|s| matches!(plan_step_verb(s), "commit" | "start" | "resume"))
     {
         return Err(
-            "a plan can't both send feedback and commit or start: each starts an agent turn, \
-             so post them as separate plans"
+            "a plan can't both send feedback and commit, start or resume: each starts an agent \
+             turn, so post them as separate plans"
                 .to_string(),
         );
     }
@@ -92576,12 +99750,19 @@ fn validate_worklist_plan_steps(
     // (commit_too) is record-wide. So a start may share a plan only with
     // commits of applied items, which need no apply-and-commit consent;
     // otherwise the started item would gain consent to commit.
-    let has_start = steps.iter().any(|s| plan_step_verb(s) == "start");
+    // plan-resume-step: a resume goes as the same approval a start does (the
+    // row's Resume is the Start button on begun work), so it shares a start's
+    // mixing rules. Provider-neutral: plans and Do recommended are host and
+    // pane mechanics, the same for every agent.
+    let has_start = steps
+        .iter()
+        .any(|s| matches!(plan_step_verb(s), "start" | "resume"));
     for step in steps {
         let verb = plan_step_verb(step);
-        if verb != "drop" && verb != "commit" && verb != "feedback" && verb != "start" {
+        if !matches!(verb, "drop" | "commit" | "feedback" | "start" | "resume") {
             return Err(format!(
-                "step verb must be \"drop\", \"commit\", \"feedback\" or \"start\", got {:?}",
+                "step verb must be \"drop\", \"commit\", \"feedback\", \"start\" or \"resume\", \
+                 got {:?}",
                 verb
             ));
         }
@@ -92627,16 +99808,30 @@ fn validate_worklist_plan_steps(
                 if has_start && !applied {
                     return Err(format!(
                         "{} isn't applied, so committing it needs apply-and-commit consent that \
-                         a start in the same plan would share; post the commit first and the \
-                         start as its own plan",
+                         a start or resume in the same plan would share; post the commit first \
+                         and the start or resume as its own plan",
                         id
                     ));
                 }
             }
-            // Start is for work not yet begun; a begun item resumes from its row.
+            // Start is for work not yet begun; a begun item resumes.
             if verb == "start" && (applied || begun) {
                 return Err(format!(
-                    "{} has already begun, so there is nothing to start",
+                    "{} has already begun, so resume it instead of starting it",
+                    id
+                ));
+            }
+            // plan-resume-step: resume is for begun work that isn't applied yet
+            // (the row's Resume); an applied item's next step is commit.
+            if verb == "resume" && applied {
+                return Err(format!(
+                    "{} is applied, so there is nothing to resume; commit it",
+                    id
+                ));
+            }
+            if verb == "resume" && !begun {
+                return Err(format!(
+                    "{} hasn't begun, so there is nothing to resume; start it",
                     id
                 ));
             }
@@ -92646,6 +99841,36 @@ fn validate_worklist_plan_steps(
             clean_steps.push(serde_json::json!({ "verb": verb, "ids": ids, "text": text }));
         } else {
             clean_steps.push(serde_json::json!({ "verb": verb, "ids": ids }));
+        }
+    }
+    // issue-504-one-started-item-per-file: a start step on a file another
+    // started item declares (or another start step in this plan declares) is
+    // refused, as Start is at the gate.
+    if has_start {
+        let start_ids: Vec<String> = steps
+            .iter()
+            .filter(|s| plan_step_verb(s) == "start")
+            .flat_map(|s| {
+                s.get("ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_else(Vec::new)
+            })
+            .collect();
+        let items: Vec<serde_json::Value> = doc
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(c) = shared_files_started_conflicts(&start_ids, &items)
+            .into_iter()
+            .next()
+        {
+            return Err(shared_files_started_message(&c));
         }
     }
     Ok((clean_steps, summary_parts))
@@ -92740,6 +99965,68 @@ mod validate_worklist_plan_steps_tests {
         ]));
         assert!(fb.unwrap_err().contains("separate plans"));
     }
+
+    // plan-resume-step
+    #[test]
+    fn resume_steps_name_begun_unapplied_items_with_starts_rules() {
+        let b = json!({"version": 3, "items": [
+            {"id": "a", "status": "proposed"},
+            {"id": "b", "status": "applied"},
+            {"id": "c", "status": "proposed", "begunAtMs": 1},
+            {"id": "e", "status": "proposed", "begunAtMs": 2},
+            {"id": "f", "status": "applied", "begunAtMs": 3}
+        ]});
+        let check = |steps: serde_json::Value| {
+            super::validate_worklist_plan_steps(steps.as_array().unwrap(), &b).map(|(s, _)| s)
+        };
+        assert!(check(json!([{"verb": "resume", "ids": ["c", "e"]}])).is_ok());
+        let unbegun = check(json!([{"verb": "resume", "ids": ["a"]}])).unwrap_err();
+        assert!(unbegun.contains("hasn't begun"), "{unbegun}");
+        let applied = check(json!([{"verb": "resume", "ids": ["f"]}])).unwrap_err();
+        assert!(applied.contains("is applied"), "{applied}");
+        // Mixing: a plain commit of an applied item is fine beside a resume,
+        // and so is a start; a commit of begun-unapplied work and feedback
+        // are refused, as beside a start.
+        assert!(
+            check(json!([{"verb": "commit", "ids": ["b"]}, {"verb": "resume", "ids": ["c"]}]))
+                .is_ok()
+        );
+        assert!(
+            check(json!([{"verb": "resume", "ids": ["c"]}, {"verb": "start", "ids": ["a"]}]))
+                .is_ok()
+        );
+        let consent =
+            check(json!([{"verb": "commit", "ids": ["e"]}, {"verb": "resume", "ids": ["c"]}]));
+        assert!(consent.unwrap_err().contains("apply-and-commit"));
+        let fb = check(json!([
+            {"verb": "resume", "ids": ["c"]},
+            {"verb": "feedback", "ids": ["a"], "text": "x"}
+        ]));
+        assert!(fb.unwrap_err().contains("separate plans"));
+        // The start refusal on begun work now points at resume.
+        let begun = check(json!([{"verb": "start", "ids": ["c"]}])).unwrap_err();
+        assert!(begun.contains("resume it"), "{begun}");
+    }
+
+    // issue-504-one-started-item-per-file
+    #[test]
+    fn start_step_on_a_shared_file_is_refused() {
+        let b = json!({"version": 3, "items": [
+            {"id": "busy", "status": "proposed", "begunAtMs": 1, "files": ["src/a.rs"]},
+            {"id": "x", "status": "proposed", "files": ["src/a.rs"]},
+            {"id": "y", "status": "proposed", "files": ["m.rs"]},
+            {"id": "z", "status": "proposed", "files": ["m.rs"]},
+            {"id": "free", "status": "proposed", "files": ["q.rs"]}
+        ]});
+        let check = |steps: serde_json::Value| {
+            super::validate_worklist_plan_steps(steps.as_array().unwrap(), &b).map(|(s, _)| s)
+        };
+        let err = check(json!([{"verb": "start", "ids": ["x"]}])).unwrap_err();
+        assert!(err.contains("src/a.rs is being changed by busy"), "{err}");
+        let err = check(json!([{"verb": "start", "ids": ["y", "z"]}])).unwrap_err();
+        assert!(err.contains("m.rs"), "{err}");
+        assert!(check(json!([{"verb": "start", "ids": ["free"]}])).is_ok());
+    }
 }
 
 fn handle_worklist_plan<R: tauri::Runtime>(
@@ -92818,6 +100105,204 @@ fn handle_worklist_plan<R: tauri::Runtime>(
         serde_json::to_vec(&serde_json::json!({ "ok": true, "version": version }))
             .unwrap_or_default(),
     )
+}
+
+// next-move-requires-plan: a multi-item "What's my next move? (a, b)" is
+// answered in chat AND with a posted plan (Do recommended). Agents missed the
+// plan (2026-11-25), so when a turn ends the host checks, and sends the agent
+// ONE follow-up per question. Provider-neutral: it hooks
+// end_turn_context_unless_fresh, which every provider's turn end calls.
+#[derive(Debug, Clone, PartialEq)]
+struct NextMoveQuestion {
+    /// The send-ledger id of the question; keys the sent-once latch.
+    ledger_id: String,
+    injected_at_ms: i64,
+    ids: Vec<String>,
+}
+
+/// The slice of `.worklist-plan.json` this check reads.
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PlanRecord {
+    posted_at_ms: i64,
+    steps: Vec<PlanRecordStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+#[serde(default)]
+struct PlanRecordStep {
+    ids: Vec<String>,
+}
+
+/// The ids in a gate-bar question text ("What's my next move? (a, b)"), found
+/// anywhere in the text since host notes may precede it.
+fn parse_next_move_ids(text: &str) -> Option<Vec<String>> {
+    const Q: &str = "What's my next move? (";
+    let rest = &text[text.find(Q)? + Q.len()..];
+    let inner = &rest[..rest.find(')')?];
+    let ids: Vec<String> = inner
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() {
+        None
+    } else {
+        Some(ids)
+    }
+}
+
+/// Pure decision: the follow-up text to send, or None. A plan covers the
+/// question when it was posted at or after the question was delivered and
+/// names at least one of its items (a plan may rightly leave some out).
+fn next_move_follow_up(
+    question: Option<&NextMoveQuestion>,
+    plan: Option<&PlanRecord>,
+    already_sent: bool,
+) -> Option<String> {
+    let q = question?;
+    if already_sent || q.ids.len() < 2 || next_move_plan_covers(q, plan) {
+        return None;
+    }
+    Some(format!(
+        // Not in the `[bram: …]` form: agents read that as a fact, never a request.
+        "Bram follow-up: you answered What's my next move? for {} without posting a plan, so Do recommended isn't showing. Post one now (.claude/bram-reference/worklist-mechanics.md, Recommending next steps), or say in one line why none applies.",
+        q.ids.join(", ")
+    ))
+}
+
+fn next_move_plan_covers(q: &NextMoveQuestion, plan: Option<&PlanRecord>) -> bool {
+    plan.map_or(false, |p| {
+        p.posted_at_ms >= q.injected_at_ms
+            && p.steps
+                .iter()
+                .any(|st| st.ids.iter().any(|id| q.ids.contains(id)))
+    })
+}
+
+fn next_move_question_from_ledger<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<(NextMoveQuestion, &'static str)> {
+    let e = send_ledger_cell().lock().ok()?.last()?.clone();
+    let text = if e.kind == "framed" {
+        let path = outbound_turn_path(&outbound_turns_dir(app)?, &e.id)?;
+        let env: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        env.get("text")?.as_str()?.to_string()
+    } else {
+        e.payload.clone()
+    };
+    let ids = parse_next_move_ids(&text)?;
+    // Landing is confirmed by the JSONL showing the send, so a turn end seen
+    // before it can't be the answer to this question.
+    let verdict = if e.state != "landed" {
+        "not-landed"
+    } else if unix_now_ms().saturating_sub(e.injected_at_ms) < 2000 {
+        "too-fresh"
+    } else {
+        ""
+    };
+    Some((
+        NextMoveQuestion {
+            ledger_id: e.id,
+            injected_at_ms: e.injected_at_ms,
+            ids,
+        },
+        verdict,
+    ))
+}
+
+fn next_move_check_at_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) {
+    static SENT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let Some((q, not_ready)) = next_move_question_from_ledger(app) else {
+        return;
+    };
+    let ids = q.ids.join(",");
+    let trace = |msg: String| append_bram_trace_line(app, "next-move-plan", &msg);
+    if !not_ready.is_empty() {
+        trace(format!(
+            "op=skip reason={} id={} source={}",
+            not_ready, q.ledger_id, source
+        ));
+        return;
+    }
+    if q.ids.len() < 2 {
+        trace(format!(
+            "op=skip reason=single-item id={} ids={}",
+            q.ledger_id, ids
+        ));
+        return;
+    }
+    let plan: Option<PlanRecord> = project_resource_path(app, WORKLIST_PLAN_FILE)
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let set = SENT.get_or_init(|| Mutex::new(HashSet::new()));
+    let already = set.lock().map_or(true, |g| g.contains(&q.ledger_id));
+    match next_move_follow_up(Some(&q), plan.as_ref(), already) {
+        None if already => trace(format!(
+            "op=skip reason=already-sent id={} ids={}",
+            q.ledger_id, ids
+        )),
+        None => trace(format!("op=covered id={} ids={}", q.ledger_id, ids)),
+        Some(text) => {
+            if let Ok(mut g) = set.lock() {
+                g.insert(q.ledger_id.clone());
+            }
+            trace(format!(
+                "op=follow-up id={} ids={} source={}",
+                q.ledger_id, ids, source
+            ));
+            // A short wait lets the CLI redraw its idle composer first.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let state = app.state::<AppState>();
+                let _ = write_pty_turn_intent(&app, &state, &text);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod next_move_requires_plan_tests {
+    use super::*;
+
+    fn q(ids: &[&str]) -> NextMoveQuestion {
+        NextMoveQuestion {
+            ledger_id: "1-inline".into(),
+            injected_at_ms: 1000,
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    fn plan(at: i64, ids: &[&str]) -> PlanRecord {
+        PlanRecord {
+            posted_at_ms: at,
+            steps: vec![PlanRecordStep {
+                ids: ids.iter().map(|s| s.to_string()).collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn follow_up_cases() {
+        let two = q(&["a", "b"]);
+        let text = next_move_follow_up(Some(&two), None, false).unwrap();
+        assert!(text.contains("a, b"), "{text}");
+        assert!(next_move_follow_up(Some(&two), Some(&plan(2000, &["a", "b"])), false).is_none());
+        // a plan from before the question does not count
+        assert!(next_move_follow_up(Some(&two), Some(&plan(500, &["a", "b"])), false).is_some());
+        assert!(next_move_follow_up(Some(&two), None, true).is_none());
+        assert!(next_move_follow_up(Some(&q(&["a"])), None, false).is_none());
+        assert!(next_move_follow_up(None, None, false).is_none());
+    }
+
+    #[test]
+    fn parses_ids_after_host_notes() {
+        assert_eq!(
+            parse_next_move_ids("[bram: x]\nWhat's my next move? (a, b-c)"),
+            Some(vec!["a".to_string(), "b-c".to_string()])
+        );
+        assert_eq!(parse_next_move_ids("What's my next move?"), None);
+    }
 }
 
 // message-box-on-draft-editor-pattern: the message box's draft file, under
@@ -93010,33 +100495,6 @@ fn handle_queue_save<R: tauri::Runtime>(
 // with a transport=fetch-fallback field, so a line arriving here is itself
 // evidence of which channel died. Same sink and redaction as the invoke
 // command (log_from_right_pane_impl).
-// pane-idle-flush-when-degraded: POST /__pane/flush. The degraded, idle pane
-// asks for a forced reload; it goes through the same deferral as every other
-// forced reload (emit_or_defer_tools_pane_reload), so a turn in flight holds
-// it until the claim clears. Refused when ui.paneIdleFlush is explicitly
-// false (a missing key reads as on). Workaround
-// route; judell/bram#482 for the underlying leak.
-fn handle_pane_flush<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
-    const JSON: &str = "application/json; charset=utf-8";
-    let enabled = project_root(Some(app))
-        .and_then(|root| load_project_config(&root))
-        .and_then(|c| c.ui)
-        .and_then(|u| u.pane_idle_flush)
-        .unwrap_or(true);
-    if !enabled {
-        return (
-            409,
-            JSON,
-            br#"{"ok":false,"error":"ui.paneIdleFlush is off"}"#.to_vec(),
-        );
-    }
-    if bram_trace_enabled() {
-        append_bram_trace_line(app, "tools-pane-reload", "op=requested source=pane-flush");
-    }
-    emit_or_defer_tools_pane_reload(app, true);
-    (200, JSON, br#"{"ok":true}"#.to_vec())
-}
-
 fn handle_trace_pane<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
@@ -93138,13 +100596,24 @@ fn handle_audit_direct_edit<R: tauri::Runtime>(
 // as chat (nothing ticked) that is plainly feedback on an item on the board:
 // POST {"op":"flag-chat","turnRef","id"}       the agent; turnRef is the
 //                                     running chat turn's outbound record
-//                                     (<ms>-turn), the newest one; id is on
-//                                     the board
+//                                     (<ms>-turn), the newest one, or for a
+//                                     short chat sent inline its send-ledger
+//                                     id (<ms>-inline), the newest send; id
+//                                     is on the board
 // POST {"op":"resend-as-feedback","turnRef"}   the pane's button; must be the
 //                                     pending ref; returns the turn's text,
 //                                     images and a note to send as feedback
 // The pending flag carries its kind ("feedback", "chat" or "item"); GET names
 // a chat flag's ref as turnRef.
+//
+// flag-chat accepts when the running turn is chat. Chat turns delete
+// .turn-context.json, so an absent file (or kind general / turn-end, or no
+// addressedIds) reads as chat; only a present context with addressed ids and
+// another kind (iterate, approved, drop) refuses, because feedback and gate
+// turns write no outbound record and the newest record may be an older chat
+// message. The record must be a plain message (empty mode, so not
+// skip-worklist), the newest, with no `<ms>-inline` ledger send after it
+// (those write no record). See misaddressed_flag_chat_verdict.
 //
 // footer-selection-label-follows-selection: a third kind. Feedback ticked on
 // item X that is plainly about item Y (typically the work Y's subagent is
@@ -93170,6 +100639,191 @@ fn misaddressed_turn_ref_ok(turn_ref: &str) -> bool {
         Some(ms) => !ms.is_empty() && ms.chars().all(|c| c.is_ascii_digit()),
         None => false,
     }
+}
+
+// The running turn's addressing, as emit_turn_context writes it. The file is
+// absent for a chat turn (no ids), so absence reads as chat.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct TurnContextFile {
+    kind: String,
+    addressed_ids: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum FlagChatRefusal {
+    BadRef,
+    NoTurn,
+    NotChat,
+    NotNewest,
+    NotChatTurn,
+    NotOnBoard,
+}
+
+impl FlagChatRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::BadRef => "bad-ref",
+            Self::NoTurn => "no-turn",
+            Self::NotChat => "not-chat",
+            Self::NotNewest => "not-newest",
+            Self::NotChatTurn => "not-chat-turn",
+            Self::NotOnBoard => "not-on-board",
+        }
+    }
+    fn status(self) -> u16 {
+        if self == Self::BadRef {
+            400
+        } else {
+            409
+        }
+    }
+    fn error(self) -> &'static str {
+        match self {
+            Self::BadRef => "bad turnRef",
+            Self::NoTurn => "no outbound turn with that ref",
+            Self::NotChat => "that turn was not sent as chat",
+            Self::NotNewest => "that is not the message being answered",
+            Self::NotChatTurn => "the running turn is not a chat turn",
+            Self::NotOnBoard => "that item is not on the board",
+        }
+    }
+}
+
+// True when a ledger entry of an inline send (`<ms>-inline`, which writes no
+// outbound-turns record) was injected after the turnRef's `<ms>`: the flagged
+// ref is then not the message being answered. `entries` is (id, injected ms).
+fn misaddressed_newer_inline_send(turn_ref: &str, entries: &[(String, i64)]) -> bool {
+    let Some(ms) = turn_ref
+        .strip_suffix("-turn")
+        .and_then(|m| m.parse::<i64>().ok())
+    else {
+        return false;
+    };
+    entries
+        .iter()
+        .any(|(id, at)| id.ends_with("-inline") && *at > ms)
+}
+
+// Whether flag-chat accepts. A chat turn is the outbound record being a plain
+// message (no mode, so not skip-worklist), the newest record with no inline
+// send after it, and the running turn not addressed: the turn-context file
+// is absent (chat turns delete it), "general" or "turn-end", or has no ids.
+fn misaddressed_flag_chat_verdict(
+    turn_ref: &str,
+    record: Option<&serde_json::Value>,
+    newest: Option<&str>,
+    ctx: Option<&TurnContextFile>,
+    on_board: bool,
+    newer_send: bool,
+) -> Result<(), FlagChatRefusal> {
+    if !misaddressed_turn_ref_ok(turn_ref) {
+        return Err(FlagChatRefusal::BadRef);
+    }
+    let Some(record) = record else {
+        return Err(FlagChatRefusal::NoTurn);
+    };
+    let is_chat = record.get("kind").and_then(|v| v.as_str()) == Some("message")
+        && record
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty();
+    if !is_chat {
+        return Err(FlagChatRefusal::NotChat);
+    }
+    if newest != Some(turn_ref) || newer_send {
+        return Err(FlagChatRefusal::NotNewest);
+    }
+    misaddressed_flag_chat_tail(ctx, on_board)
+}
+
+// The checks both flag-chat verdicts end with: the running turn is not
+// addressed, and the item is on the board.
+fn misaddressed_flag_chat_tail(
+    ctx: Option<&TurnContextFile>,
+    on_board: bool,
+) -> Result<(), FlagChatRefusal> {
+    if let Some(c) = ctx {
+        if !c.addressed_ids.is_empty() && c.kind != "general" && c.kind != "turn-end" {
+            return Err(FlagChatRefusal::NotChatTurn);
+        }
+    }
+    if !on_board {
+        return Err(FlagChatRefusal::NotOnBoard);
+    }
+    Ok(())
+}
+
+// flag-chat-inline-sends: a short one-line chat goes to the PTY inline and
+// writes no outbound record, so its ref is its send-ledger id `<ms>-inline`.
+fn misaddressed_inline_ref_ok(turn_ref: &str) -> bool {
+    match turn_ref.strip_suffix("-inline") {
+        Some(ms) => !ms.is_empty() && ms.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+// The user's words in an inline send's ledger payload, or None when the send
+// is not chat. Host notes prepended to a plain message (`[bram: …]`, collapsed
+// onto the same line) are stripped; a note may hold brackets (ids as JSON), so
+// its end is found by depth. Gate and lifecycle lines, and the gate bar's own
+// sends, are not chat.
+fn inline_chat_text(payload: &str) -> Option<String> {
+    let mut t = payload.trim_start();
+    while let Some(rest) = t.strip_prefix("[bram: ") {
+        let mut depth = 1usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        t = rest[end? + 1..].trim_start();
+    }
+    const NOT_CHAT: [&str; 4] = [
+        "What's my next move?",
+        "save-task:",
+        "voice-setup:",
+        "new-session:",
+    ];
+    if t.is_empty() || !turn_accepts_host_notes(t) || NOT_CHAT.iter().any(|p| t.starts_with(p)) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+// Whether flag-chat accepts an inline ref. `entry` is the ledger entry's
+// (mode, payload); `newest` is the newest ledger id. Every pane send, framed
+// or inline, has a ledger entry, so newest-in-ledger means no later send.
+fn misaddressed_flag_inline_verdict(
+    turn_ref: &str,
+    entry: Option<(&str, &str)>,
+    newest: Option<&str>,
+    ctx: Option<&TurnContextFile>,
+    on_board: bool,
+) -> Result<(), FlagChatRefusal> {
+    if !misaddressed_inline_ref_ok(turn_ref) {
+        return Err(FlagChatRefusal::BadRef);
+    }
+    let Some((mode, payload)) = entry else {
+        return Err(FlagChatRefusal::NoTurn);
+    };
+    if !mode.is_empty() || inline_chat_text(payload).is_none() {
+        return Err(FlagChatRefusal::NotChat);
+    }
+    if newest != Some(turn_ref) {
+        return Err(FlagChatRefusal::NotNewest);
+    }
+    misaddressed_flag_chat_tail(ctx, on_board)
 }
 
 // The note sent with a chat message resent as feedback, so the item's
@@ -93410,89 +101064,11 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if !misaddressed_turn_ref_ok(&turn_ref) {
-                trace("op=flag-chat-refused reason=bad-ref".to_string());
-                return misaddressed_json(400, serde_json::json!({ "error": "bad turnRef" }));
-            }
-            // The turn must be a plain chat message (not skip-worklist, not a
-            // gate action), and the newest one: the message being answered.
-            let dir = outbound_turns_dir(app);
-            let record = dir
-                .as_ref()
-                .and_then(|d| std::fs::read_to_string(d.join(format!("{}.json", turn_ref))).ok())
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-            let Some(record) = record else {
-                trace(format!(
-                    "op=flag-chat-refused reason=no-turn ref={}",
-                    turn_ref
-                ));
-                return misaddressed_json(
-                    409,
-                    serde_json::json!({ "error": "no outbound turn with that ref" }),
-                );
-            };
-            let is_chat = record.get("kind").and_then(|v| v.as_str()) == Some("message")
-                && record
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .is_empty();
-            if !is_chat {
-                trace(format!(
-                    "op=flag-chat-refused reason=not-chat ref={}",
-                    turn_ref
-                ));
-                return misaddressed_json(
-                    409,
-                    serde_json::json!({ "error": "that turn was not sent as chat" }),
-                );
-            }
-            let newest = dir
-                .as_ref()
-                .and_then(|d| std::fs::read_dir(d).ok())
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .filter_map(|e| {
-                            let n = e.file_name().to_string_lossy().to_string();
-                            let stem = n.strip_suffix(".json")?.to_string();
-                            let ms: u64 = stem.strip_suffix("-turn")?.parse().ok()?;
-                            Some((ms, stem))
-                        })
-                        .max_by_key(|(ms, _)| *ms)
-                        .map(|(_, stem)| stem)
-                })
-                .unwrap_or(None);
-            if newest.as_deref() != Some(turn_ref.as_str()) {
-                trace(format!(
-                    "op=flag-chat-refused reason=not-newest ref={}",
-                    turn_ref
-                ));
-                return misaddressed_json(
-                    409,
-                    serde_json::json!({ "error": "that is not the message being answered" }),
-                );
-            }
-            let ctx_general = project_root(Some(app))
+            let ctx = project_root(Some(app))
                 .and_then(|root| {
                     std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()
                 })
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|c| {
-                    c.get("kind")
-                        .and_then(|k| k.as_str())
-                        .map(|k| k == "general")
-                })
-                .unwrap_or(false);
-            if !ctx_general {
-                trace(format!(
-                    "op=flag-chat-refused reason=not-chat-turn ref={}",
-                    turn_ref
-                ));
-                return misaddressed_json(
-                    409,
-                    serde_json::json!({ "error": "the running turn is not a chat turn" }),
-                );
-            }
+                .and_then(|s| serde_json::from_str::<TurnContextFile>(&s).ok());
             let on_board = worklist_file(app)
                 .and_then(|p| std::fs::read(p).ok())
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -93503,15 +101079,92 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                         })
                     })
                 })
-                .unwrap_or(false);
-            if item_id.is_empty() || !on_board {
-                trace(format!(
-                    "op=flag-chat-refused reason=not-on-board ref={} item={}",
-                    turn_ref, item_id
-                ));
+                .unwrap_or(false)
+                && !item_id.is_empty();
+            let verdict = if turn_ref.ends_with("-inline") {
+                // flag-chat-inline-sends: the ref is a send-ledger id.
+                let (entry, newest) = send_ledger_cell()
+                    .lock()
+                    .ok()
+                    .map(|ledger| {
+                        let entry = ledger
+                            .iter()
+                            .find(|e| e.id == turn_ref)
+                            .map(|e| (e.mode.clone(), e.payload.clone()));
+                        let newest = ledger
+                            .iter()
+                            .max_by_key(|e| e.injected_at_ms)
+                            .map(|e| e.id.clone());
+                        (entry, newest)
+                    })
+                    .unwrap_or((None, None));
+                misaddressed_flag_inline_verdict(
+                    &turn_ref,
+                    entry.as_ref().map(|(m, p)| (m.as_str(), p.as_str())),
+                    newest.as_deref(),
+                    ctx.as_ref(),
+                    on_board,
+                )
+            } else {
+                let dir = outbound_turns_dir(app);
+                let record = dir
+                    .as_ref()
+                    .and_then(|d| {
+                        std::fs::read_to_string(d.join(format!("{}.json", turn_ref))).ok()
+                    })
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let newest = dir
+                    .as_ref()
+                    .and_then(|d| std::fs::read_dir(d).ok())
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .filter_map(|e| {
+                                let n = e.file_name().to_string_lossy().to_string();
+                                let stem = n.strip_suffix(".json")?.to_string();
+                                let ms: u64 = stem.strip_suffix("-turn")?.parse().ok()?;
+                                Some((ms, stem))
+                            })
+                            .max_by_key(|(ms, _)| *ms)
+                            .map(|(_, stem)| stem)
+                    })
+                    .unwrap_or(None);
+                // None when the ledger can't be read: don't refuse on this ground.
+                let newer_send = send_ledger_cell()
+                    .lock()
+                    .ok()
+                    .map(|ledger| {
+                        let ids: Vec<(String, i64)> = ledger
+                            .iter()
+                            .map(|e| (e.id.clone(), e.injected_at_ms))
+                            .collect();
+                        misaddressed_newer_inline_send(&turn_ref, &ids)
+                    })
+                    .unwrap_or(false);
+                misaddressed_flag_chat_verdict(
+                    &turn_ref,
+                    record.as_ref(),
+                    newest.as_deref(),
+                    ctx.as_ref(),
+                    on_board,
+                    newer_send,
+                )
+            };
+            if let Err(refusal) = verdict {
+                if refusal == FlagChatRefusal::NotOnBoard {
+                    trace(format!(
+                        "op=flag-chat-refused reason=not-on-board ref={} item={}",
+                        turn_ref, item_id
+                    ));
+                } else {
+                    trace(format!(
+                        "op=flag-chat-refused reason={} ref={}",
+                        refusal.reason(),
+                        turn_ref
+                    ));
+                }
                 return misaddressed_json(
-                    409,
-                    serde_json::json!({ "error": "that item is not on the board" }),
+                    refusal.status(),
+                    serde_json::json!({ "error": refusal.error() }),
                 );
             }
             if let Ok(mut g) = misaddressed_cell().lock() {
@@ -93543,10 +101196,35 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     serde_json::json!({ "error": "that ref is not the pending flag" }),
                 );
             };
-            let record = outbound_turns_dir(app)
-                .and_then(|d| std::fs::read_to_string(d.join(format!("{}.json", p.fref))).ok())
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-            let Some(record) = record else {
+            // An inline ref's text comes from its send-ledger entry (inline
+            // sends carry no images); a framed ref's from its outbound record.
+            let found = if p.fref.ends_with("-inline") {
+                send_ledger_cell().lock().ok().and_then(|ledger| {
+                    ledger
+                        .iter()
+                        .find(|e| e.id == p.fref)
+                        .and_then(|e| inline_chat_text(&e.payload))
+                        .map(|t| (t, serde_json::json!([])))
+                })
+            } else {
+                outbound_turns_dir(app)
+                    .and_then(|d| std::fs::read_to_string(d.join(format!("{}.json", p.fref))).ok())
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .map(|record| {
+                        let text = record
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let images = record
+                            .get("images")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([]));
+                        (text, images)
+                    })
+            };
+            let Some((text, images)) = found else {
                 trace(format!(
                     "op=resend-as-feedback-refused reason=turn-gone ref={}",
                     p.fref
@@ -93556,16 +101234,6 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     serde_json::json!({ "error": "the chat turn's record is gone" }),
                 );
             };
-            let text = record
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let images = record
-                .get("images")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
             if let Ok(mut g) = misaddressed_cell().lock() {
                 *g = None;
             }
@@ -93728,6 +101396,151 @@ mod misaddressed_feedback_tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    use super::{
+        inline_chat_text, misaddressed_flag_chat_verdict, misaddressed_flag_inline_verdict,
+        misaddressed_newer_inline_send, FlagChatRefusal, TurnContextFile,
+    };
+
+    // flag-chat-inline-sends. Host notes ride a chat payload only when one is
+    // queued, which a demo can't summon on demand, so the stripping is pinned
+    // here; the rest is checked on a demo instance.
+    #[test]
+    fn inline_chat_text_strips_host_notes_and_refuses_gate_lines() {
+        assert_eq!(
+            inline_chat_text("make it blue").as_deref(),
+            Some("make it blue")
+        );
+        assert_eq!(
+            inline_chat_text(r##"[bram: closes withdrawn ["#12"]] [bram: b] make it blue"##)
+                .as_deref(),
+            Some("make it blue")
+        );
+        assert_eq!(inline_chat_text("[bram: unterminated make it blue"), None);
+        assert_eq!(inline_chat_text(r#"approved: {"items":[]}"#), None);
+        assert_eq!(inline_chat_text(r#"iterate: {"items":[]}"#), None);
+        assert_eq!(inline_chat_text("What's my next move? (a, b)"), None);
+        assert_eq!(inline_chat_text("skip-worklist: do it"), None);
+    }
+
+    #[test]
+    fn flag_inline_refuses_bad_ref_and_older_send() {
+        let r = "1795659321508-inline";
+        let e = Some(("", "make it blue"));
+        assert_eq!(
+            misaddressed_flag_inline_verdict(r, e, Some(r), None, true),
+            Ok(())
+        );
+        assert_eq!(
+            misaddressed_flag_inline_verdict("../1-inline", e, Some(r), None, true),
+            Err(FlagChatRefusal::BadRef)
+        );
+        assert_eq!(
+            misaddressed_flag_inline_verdict(r, e, Some("1795659399999-turn"), None, true),
+            Err(FlagChatRefusal::NotNewest)
+        );
+    }
+
+    const REF: &str = "1795637875585-turn";
+
+    fn chat_record() -> serde_json::Value {
+        serde_json::json!({ "kind": "message", "mode": "" })
+    }
+
+    fn ctx(kind: &str, ids: &[&str]) -> TurnContextFile {
+        TurnContextFile {
+            kind: kind.to_string(),
+            addressed_ids: ids.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn verdict(
+        record: Option<&serde_json::Value>,
+        newest: Option<&str>,
+        c: Option<&TurnContextFile>,
+        on_board: bool,
+        newer_send: bool,
+    ) -> Result<(), FlagChatRefusal> {
+        misaddressed_flag_chat_verdict(REF, record, newest, c, on_board, newer_send)
+    }
+
+    #[test]
+    fn flag_chat_accepts_chat_turn_with_no_turn_context() {
+        let r = chat_record();
+        assert_eq!(verdict(Some(&r), Some(REF), None, true, false), Ok(()));
+    }
+
+    #[test]
+    fn flag_chat_accepts_general_context() {
+        let r = chat_record();
+        let c = ctx("general", &[]);
+        assert_eq!(verdict(Some(&r), Some(REF), Some(&c), true, false), Ok(()));
+        let c = ctx("turn-end", &[]);
+        assert_eq!(verdict(Some(&r), Some(REF), Some(&c), true, false), Ok(()));
+    }
+
+    #[test]
+    fn flag_chat_refuses_iterate_context_with_ids() {
+        let r = chat_record();
+        let c = ctx("iterate", &["item-x"]);
+        let e = verdict(Some(&r), Some(REF), Some(&c), true, false).unwrap_err();
+        assert_eq!(e, FlagChatRefusal::NotChatTurn);
+        assert_eq!(e.reason(), "not-chat-turn");
+        assert_eq!(e.status(), 409);
+    }
+
+    #[test]
+    fn flag_chat_refuses_stale_ref() {
+        let r = chat_record();
+        let e = verdict(Some(&r), Some("1795637875999-turn"), None, true, false).unwrap_err();
+        assert_eq!(e, FlagChatRefusal::NotNewest);
+        assert_eq!(e.reason(), "not-newest");
+    }
+
+    #[test]
+    fn flag_chat_refuses_when_a_newer_inline_send_exists() {
+        let r = chat_record();
+        let entries = vec![
+            ("1795637875000-inline".to_string(), 1795637875000),
+            ("1795637880000-inline".to_string(), 1795637880000),
+        ];
+        let newer = misaddressed_newer_inline_send(REF, &entries);
+        assert!(newer);
+        assert_eq!(
+            verdict(Some(&r), Some(REF), None, true, newer),
+            Err(FlagChatRefusal::NotNewest)
+        );
+        assert!(!misaddressed_newer_inline_send(
+            REF,
+            &[("1795637875000-inline".to_string(), 1795637875000)]
+        ));
+    }
+
+    #[test]
+    fn flag_chat_refuses_skip_worklist_mode() {
+        let r = serde_json::json!({ "kind": "message", "mode": "skip-worklist" });
+        assert_eq!(
+            verdict(Some(&r), Some(REF), None, true, false),
+            Err(FlagChatRefusal::NotChat)
+        );
+    }
+
+    #[test]
+    fn flag_chat_refuses_item_not_on_board_and_bad_inputs() {
+        let r = chat_record();
+        let e = verdict(Some(&r), Some(REF), None, false, false).unwrap_err();
+        assert_eq!(e, FlagChatRefusal::NotOnBoard);
+        assert_eq!(e.reason(), "not-on-board");
+        assert_eq!(
+            verdict(None, Some(REF), None, true, false),
+            Err(FlagChatRefusal::NoTurn)
+        );
+        assert_eq!(
+            misaddressed_flag_chat_verdict("../x", None, None, None, true, false),
+            Err(FlagChatRefusal::BadRef)
+        );
+        assert_eq!(FlagChatRefusal::BadRef.status(), 400);
     }
 
     #[test]
@@ -94277,6 +102090,455 @@ fn commit_message_closing_keyword(message: &str) -> Option<String> {
     None
 }
 
+// git-tab-freestyle: the Git tab's two host routes. Working-tree state for
+// the pane, and a user-click commit that stages exactly the ticked paths
+// through a temporary index, so the user's own staged work is never swept in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum WorktreeState {
+    Untracked,
+    Modified,
+    Deleted,
+    Staged,
+    StagedModified,
+    Renamed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeEntry {
+    path: String,
+    state: WorktreeState,
+    staged: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeStatus {
+    branch: String,
+    entries: Vec<WorktreeEntry>,
+    raw: String,
+    /// What `git ls-files` lists: the paths now tracked (Jon, 2026-11-23:
+    /// "a git ls-files option to see what is now tracked").
+    tracked: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GitTabCommitRequest {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    message: String,
+}
+
+fn git_in(root: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    let mut cmd = hidden_command("git");
+    cmd.current_dir(root).args(args);
+    if let Some(i) = index {
+        cmd.env("GIT_INDEX_FILE", i);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn parse_worktree_entry(xy: &str, path: &str) -> WorktreeEntry {
+    let mut it = xy.chars();
+    let x = it.next().unwrap_or(' ');
+    let y = it.next().unwrap_or(' ');
+    let (state, staged) = match (x, y) {
+        ('?', '?') => (WorktreeState::Untracked, false),
+        ('R', _) | ('C', _) if y == ' ' => (WorktreeState::Renamed, true),
+        ('D', ' ') => (WorktreeState::Deleted, true),
+        (' ', 'D') => (WorktreeState::Deleted, false),
+        (' ', _) => (WorktreeState::Modified, false),
+        (_, ' ') => (WorktreeState::Staged, true),
+        (_, _) => (WorktreeState::StagedModified, true),
+    };
+    WorktreeEntry {
+        path: path.replace('\\', "/"),
+        state,
+        staged,
+    }
+}
+
+// `git status --porcelain=v1 -z`: "XY path\0"; a rename or copy carries the
+// old name as a second NUL-terminated field.
+fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeEntry> {
+    let mut out = Vec::new();
+    let mut fields = raw.split('\0').filter(|f| !f.is_empty());
+    while let Some(f) = fields.next() {
+        if f.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&f[..2], &f[3..]);
+        if xy.starts_with('R') || xy.starts_with('C') {
+            let _old = fields.next();
+        }
+        out.push(parse_worktree_entry(xy, path));
+    }
+    out
+}
+
+fn git_worktree_status(root: &Path) -> Result<WorktreeStatus, String> {
+    let porcelain = git_in(
+        root,
+        None,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let raw = git_in(root, None, &["status"]).unwrap_or_default();
+    let branch = git_in(root, None, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .or_else(|_| git_in(root, None, &["rev-parse", "--short", "HEAD"]))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let tracked: Vec<String> = git_in(root, None, &["ls-files", "-z"])
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    Ok(WorktreeStatus {
+        branch,
+        entries: parse_worktree_porcelain(&porcelain),
+        raw,
+        tracked,
+    })
+}
+
+// A path from the pane: relative, inside the repo, no `..`. Judged by
+// spelling so Windows absolutes are refused on every platform.
+fn git_tab_clean_path(p: &str) -> Result<String, String> {
+    let folded = p.trim().replace('\\', "/");
+    let b = folded.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if folded.is_empty()
+        || folded.starts_with('/')
+        || drive
+        || Path::new(&folded).is_absolute()
+        || folded.split('/').any(|s| s == ".." || s == ".")
+    {
+        return Err(format!("path outside the repository: {}", p));
+    }
+    Ok(folded)
+}
+
+// Commit exactly `paths` (working-tree content) on top of HEAD without
+// touching the real index's staged state beyond those paths.
+fn git_tab_commit(
+    root: &Path,
+    paths: &[String],
+    message: &str,
+) -> Result<(String, String), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let clean: Vec<String> = paths
+        .iter()
+        .map(|p| git_tab_clean_path(p))
+        .collect::<Result<_, _>>()?;
+    let rel = git_in(
+        root,
+        None,
+        &[
+            "rev-parse",
+            "--git-path",
+            &format!(
+                "index.bram-git-tab-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+        ],
+    )?;
+    let idx = {
+        let p = PathBuf::from(rel.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            root.join(p)
+        }
+    };
+    let _ = std::fs::remove_file(&idx);
+    let result = (|| -> Result<(String, String), String> {
+        let has_head = git_has_head(root);
+        let base = git_base_rev(root);
+        git_in(root, Some(&idx), &["read-tree", base.as_str()])?;
+        let mut add: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
+        add.extend(clean.iter().map(|s| s.as_str()));
+        git_in(root, Some(&idx), &add)?;
+        let tree = git_in(root, Some(&idx), &["write-tree"])?
+            .trim()
+            .to_string();
+        let head_tree = if has_head {
+            git_in(root, None, &["rev-parse", "HEAD^{tree}"])?
+                .trim()
+                .to_string()
+        } else {
+            git_base_rev(root)
+        };
+        if tree == head_tree {
+            return Err("nothing to commit: the chosen files match the last commit".to_string());
+        }
+        let msg = message.trim_end();
+        let sha = if has_head {
+            git_in(root, None, &["commit-tree", &tree, "-p", "HEAD", "-m", msg])?
+        } else {
+            git_in(root, None, &["commit-tree", &tree, "-m", msg])?
+        }
+        .trim()
+        .to_string();
+        let subject = msg.lines().next().unwrap_or("").to_string();
+        let log = format!("commit: {}", subject);
+        git_in(root, None, &["update-ref", "-m", &log, "HEAD", &sha])?;
+        // The real index still lacks these paths' new content; bring just
+        // them level with the new HEAD. Other staged work stays as it was.
+        let mut reset: Vec<&str> = vec!["--literal-pathspecs", "reset", "-q", "--"];
+        reset.extend(clean.iter().map(|s| s.as_str()));
+        let _ = git_in(root, None, &reset);
+        Ok((sha, subject))
+    })();
+    let _ = std::fs::remove_file(&idx);
+    result
+}
+
+fn git_tab_init(root: &Path) -> Result<String, String> {
+    if git_toplevel_of(root).is_some() {
+        return Err("already a git repository".to_string());
+    }
+    git_in(root, None, &["init", "-q"])?;
+    let branch = git_in(root, None, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    Ok(branch)
+}
+
+fn handle_git_init<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
+    const TEXT: &str = "text/plain; charset=utf-8";
+    let Some(root) = project_root(Some(app)) else {
+        return (500, TEXT, b"no project root".to_vec());
+    };
+    match git_tab_init(&root) {
+        Ok(branch) => {
+            emit_replayable_signal(app, "git-status-changed");
+            emit_replayable_signal(app, "enhance-status-changed");
+            append_bram_trace_line(
+                app,
+                "git-init",
+                &format!("op=init branch={} source=git-tab", branch),
+            );
+            (
+                200,
+                "application/json; charset=utf-8",
+                serde_json::json!({ "ok": true, "branch": branch })
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        Err(e) if e == "already a git repository" => (409, TEXT, e.into_bytes()),
+        Err(e) => (500, TEXT, e.into_bytes()),
+    }
+}
+
+fn handle_git_worktree<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    let t0 = std::time::Instant::now();
+    let Some(root) = project_root(Some(app)) else {
+        return (
+            200,
+            JSON,
+            serde_json::json!({ "error": "not-a-git-repo" })
+                .to_string()
+                .into_bytes(),
+        );
+    };
+    match git_worktree_status(&root) {
+        Ok(status) => {
+            append_bram_trace_line(
+                app,
+                "git-worktree",
+                &format!(
+                    "op=read entries={} ms={}",
+                    status.entries.len(),
+                    t0.elapsed().as_millis()
+                ),
+            );
+            (200, JSON, serde_json::to_vec(&status).unwrap_or_default())
+        }
+        Err(e) => (
+            200,
+            JSON,
+            serde_json::json!({ "error": "not-a-git-repo", "detail": e })
+                .to_string()
+                .into_bytes(),
+        ),
+    }
+}
+
+fn handle_git_commit<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    const TEXT: &str = "text/plain; charset=utf-8";
+    let bad = |m: &str| (400, TEXT, m.as_bytes().to_vec());
+    let req: GitTabCommitRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return bad(&format!("invalid JSON body: {}", e)),
+    };
+    if req.paths.is_empty() {
+        return bad("no paths to commit");
+    }
+    if req.message.trim().is_empty() {
+        return bad("commit message is empty");
+    }
+    if let Some(phrase) = commit_message_closing_keyword(&req.message) {
+        return bad(&format!(
+            "commit message contains the forge closing keyword \"{}\" — the forge would auto-close that issue at push, bypassing the close-on-commit dialog. Rephrase as \"Refs #N\" (closing is decided in the dialog) and retry.",
+            phrase
+        ));
+    }
+    if guard_policy::contains_session_url(&req.message) {
+        return bad(
+            "commit message contains an agent session URL or Claude-Session trailer — session links are private telemetry and must not enter repository history. Remove the trailer/URL and retry.",
+        );
+    }
+    let Some(root) = project_root(Some(app)) else {
+        return (500, TEXT, b"no project root".to_vec());
+    };
+    match git_tab_commit(&root, &req.paths, &req.message) {
+        Ok((sha, subject)) => {
+            emit_replayable_signal(app, "git-status-changed");
+            append_bram_trace_line(
+                app,
+                "git-commit",
+                &format!(
+                    "op=committed sha={} paths={} source=git-tab",
+                    &sha[..sha.len().min(7)],
+                    req.paths.len()
+                ),
+            );
+            (
+                200,
+                "application/json; charset=utf-8",
+                serde_json::json!({ "ok": true, "sha": sha, "subject": subject })
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        Err(e) if e.starts_with("nothing to commit") || e.starts_with("path outside") => bad(&e),
+        Err(e) => {
+            eprintln!("[http /__git/commit] {}", e);
+            (500, TEXT, e.into_bytes())
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_tab_tests {
+    use super::*;
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        git_in(dir, None, args).unwrap_or_else(|e| panic!("git {:?}: {}", args, e))
+    }
+
+    fn temp_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bram-git-tab-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        g(&dir, &["init", "-q"]);
+        g(&dir, &["config", "user.email", "t@example.com"]);
+        g(&dir, &["config", "user.name", "T"]);
+        g(&dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        g(&dir, &["add", "base.txt"]);
+        g(&dir, &["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn worktree_status_maps_states() {
+        let dir = temp_repo("status");
+        std::fs::write(dir.join("base.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        std::fs::write(dir.join("staged.txt"), "s\n").unwrap();
+        g(&dir, &["add", "staged.txt"]);
+        let st = git_worktree_status(&dir).unwrap();
+        let find = |p: &str| st.entries.iter().find(|e| e.path == p).cloned().unwrap();
+        assert_eq!(find("new.txt").state, WorktreeState::Untracked);
+        assert!(!find("new.txt").staged);
+        assert_eq!(find("base.txt").state, WorktreeState::Modified);
+        assert!(!find("base.txt").staged);
+        assert_eq!(find("staged.txt").state, WorktreeState::Staged);
+        assert!(find("staged.txt").staged);
+        assert!(!st.branch.is_empty());
+        assert!(st.raw.contains("new.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_takes_only_given_paths() {
+        let dir = temp_repo("commit");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("other.txt"), "o\n").unwrap();
+        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
+        g(&dir, &["add", "pre.txt"]);
+        let (sha, subject) = git_tab_commit(&dir, &["a.txt".to_string()], "Add a\n\nbody").unwrap();
+        assert_eq!(subject, "Add a");
+        assert_eq!(g(&dir, &["rev-parse", "HEAD"]).trim(), sha);
+        let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(tree.contains("a.txt") && tree.contains("base.txt"));
+        assert!(!tree.contains("other.txt") && !tree.contains("pre.txt"));
+        let st = git_worktree_status(&dir).unwrap();
+        let find = |p: &str| st.entries.iter().find(|e| e.path == p).cloned();
+        assert_eq!(find("other.txt").unwrap().state, WorktreeState::Untracked);
+        assert_eq!(find("pre.txt").unwrap().state, WorktreeState::Staged);
+        assert!(find("a.txt").is_none());
+        // no stray temp index
+        let leftovers = std::fs::read_dir(dir.join(".git"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("bram-git-tab"))
+            .count();
+        assert_eq!(leftovers, 0);
+        assert!(git_tab_commit(&dir, &["../x".to_string()], "m").is_err());
+        assert!(git_tab_commit(&dir, &["a.txt".to_string()], "m")
+            .unwrap_err()
+            .starts_with("nothing to commit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_creates_repo_once() {
+        let dir = std::env::temp_dir().join(format!("bram-git-tab-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let branch = git_tab_init(&dir).unwrap();
+        assert!(!branch.is_empty());
+        assert!(dir.join(".git").exists());
+        assert_eq!(git_tab_init(&dir).unwrap_err(), "already a git repository");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_shape_pinned() {
+        let e = WorktreeEntry {
+            path: "a.py".into(),
+            state: WorktreeState::StagedModified,
+            staged: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"path":"a.py","state":"staged-modified","staged":true}"#
+        );
+    }
+}
+
 #[cfg(test)]
 mod remote_to_html_tests {
     use super::remote_to_html;
@@ -94344,6 +102606,18 @@ fn staged_path_covered_by(approved: &str, staged: &str) -> bool {
                 .map_or(false, |rest| rest.starts_with('/')))
 }
 
+// commit-reports-skipped-files: of the declared paths `git add` couldn't
+// match, the ones the commit still leaves out — those with nothing staged
+// under them. A deletion staged earlier matches nothing for `add` but is
+// staged, so the commit carries it and it isn't reported.
+fn skipped_files_left_out(unmatched: &[String], staged: &[String]) -> Vec<String> {
+    unmatched
+        .iter()
+        .filter(|f| !staged.iter().any(|s| staged_path_covered_by(f, s)))
+        .cloned()
+        .collect()
+}
+
 fn ensure_no_unrelated_staged_files(
     staged: &[String],
     approved_files: &[String],
@@ -94365,33 +102639,6 @@ fn ensure_no_unrelated_staged_files(
             unrelated.join(", ")
         ))
     }
-}
-
-// issue-425-retire-replay: what the precheck cache key hashes for an item:
-// the full `git diff HEAD` body of each declared tracked path, and the bytes
-// of each declared untracked one. Never the display-capped `diffByFile`, whose
-// placeholders (generated files, patches over 200 KB) can survive an edit.
-fn precheck_content_hash(idx: &WorklistChangeIndex, declared: &[String]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut covered: Vec<&String> = idx
-        .head_diff_by_path
-        .keys()
-        .chain(idx.status_by_path.keys())
-        .filter(|p| declared.iter().any(|d| declared_covers(d, p)))
-        .collect();
-    covered.sort();
-    covered.dedup();
-    for p in covered {
-        p.hash(&mut h);
-        match idx.head_diff_by_path.get(p) {
-            Some(body) => body.hash(&mut h),
-            None => std::fs::read(idx.root.join(p))
-                .unwrap_or_default()
-                .hash(&mut h),
-        }
-    }
-    h.finish()
 }
 
 // count-changed-files-rung1: per-item change activity derived from disk.
@@ -94440,52 +102687,6 @@ struct WorklistChangeIndex {
     // Display-only disk listings; never used as commit pathspecs or membership input.
     ignored_entries: std::collections::HashMap<String, WorklistIgnoredEntry>,
     spawns: usize,
-}
-
-#[cfg(test)]
-mod precheck_content_hash_tests {
-    use super::{cap_patch, precheck_content_hash, WorklistChangeIndex};
-    use std::collections::HashMap;
-
-    fn idx(path: &str, body: &str) -> WorklistChangeIndex {
-        let mut head = HashMap::new();
-        head.insert(path.to_string(), body.to_string());
-        WorklistChangeIndex {
-            root: std::env::temp_dir(),
-            status_by_path: HashMap::new(),
-            counts: HashMap::new(),
-            hunks_by_path: HashMap::new(),
-            diff_by_path: HashMap::new(),
-            head_diff_by_path: head,
-            ignored_paths: std::collections::HashSet::new(),
-            ignored_entries: std::collections::HashMap::new(),
-            spawns: 0,
-        }
-    }
-
-    // Codex review of issue-425-retire-replay: two edits to a generated file
-    // cap to the same placeholder, so a key built from the capped patch would
-    // not change. The content hash must.
-    #[test]
-    fn edits_hidden_by_the_display_cap_still_change_the_key() {
-        let path = "app/vendor/bundle.min.js";
-        let before = "@@ -1 +1 @@\n-a\n+b\n";
-        let after = "@@ -1 +1 @@\n-a\n+c\n";
-        assert_eq!(
-            cap_patch(path, before.to_string()),
-            cap_patch(path, after.to_string())
-        );
-        let declared = vec![path.to_string()];
-        assert_ne!(
-            precheck_content_hash(&idx(path, before), &declared),
-            precheck_content_hash(&idx(path, after), &declared)
-        );
-        // Undeclared paths don't move it.
-        assert_eq!(
-            precheck_content_hash(&idx(path, before), &["other.txt".to_string()]),
-            precheck_content_hash(&idx(path, after), &["other.txt".to_string()])
-        );
-    }
 }
 
 // worklist-new-directory-entry-counts-zero: -uall so a wholly untracked
@@ -94619,7 +102820,7 @@ fn worklist_ignored_declared(
     candidates: &[String],
 ) -> std::collections::HashSet<String> {
     use std::io::Write;
-    let mut child = match std::process::Command::new("git")
+    let mut child = match hidden_command("git")
         .current_dir(root)
         .args(["check-ignore", "-z", "--stdin"])
         .stdin(std::process::Stdio::piped())
@@ -94684,7 +102885,7 @@ fn worklist_ignored_entry_with_limits(
     if !target.starts_with(&root_canon) {
         return None;
     }
-    let mut child = std::process::Command::new("git")
+    let mut child = hidden_command("git")
         .current_dir(root)
         .args([
             "ls-files",
@@ -94971,7 +103172,7 @@ fn git_staged_files<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<String>
     // drops the old path and the deletion half of the rename strands in
     // the index (Worklist2 -> Worklist rename, 2026-08-20: 7b0b79b added
     // the new file, e331fc4 had to hand-commit the stranded deletion).
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .current_dir(&root)
         .args([
             "diff",
@@ -94996,7 +103197,7 @@ fn git_staged_files<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<String>
 
 fn git_run_owned<R: tauri::Runtime>(app: &AppHandle<R>, args: &[String]) -> Result<String, String> {
     let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .current_dir(&root)
         .args(args)
         .output()
@@ -95303,6 +103504,89 @@ fn worklist_item_landed_never_begun<R: tauri::Runtime>(
     worklist_item_landed_since(app, item, paths, None, first_seen_ms, Some(id))
 }
 
+// Declared paths covered by `touched`: an exact match, or a file under a
+// declared directory.
+fn landed_paths_covered(paths: &[String], touched: &[String]) -> usize {
+    paths
+        .iter()
+        .filter(|p| {
+            let dir = format!("{}/", p.trim_end_matches('/'));
+            touched.iter().any(|t| t == *p || t.starts_with(&dir))
+        })
+        .count()
+}
+
+// issue-497: a merge whose tree equals its FIRST parent on the item's paths is
+// dropped by git's default history simplification, so the ordinary pathspec
+// query never sees it (and `--name-only` lists nothing for a merge anyway).
+// Find merges since `since_s` whose message names `id`, with no pathspec, then
+// diff each against every parent and take the union of the item's paths that
+// differ. Returns (sha, subject, covered) for the newest merge with a
+// non-empty union. `is_gate` skips commits the Worklist made itself.
+// `since_s` must be a real epoch: git reads `--since=@0` as now, not 1970.
+fn landed_by_merge_in(
+    root: &Path,
+    since_s: i64,
+    id: &str,
+    paths: &[String],
+    is_gate: &dyn Fn(&str) -> bool,
+) -> Option<(String, String, usize)> {
+    if id.is_empty() || paths.is_empty() {
+        return None;
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let out = hidden_command("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let since = format!("--since=@{}", since_s);
+    let grep = format!("--grep={}", id);
+    let listing = git(&[
+        "log",
+        "--merges",
+        since.as_str(),
+        "--fixed-strings",
+        grep.as_str(),
+        "--format=%H",
+    ])?;
+    for sha in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if is_gate(sha) {
+            continue;
+        }
+        let Some(parents_line) = git(&["rev-list", "--parents", "-n", "1", sha]) else {
+            continue;
+        };
+        let parents: Vec<&str> = parents_line.split_whitespace().skip(1).collect();
+        let mut touched: Vec<String> = Vec::new();
+        for parent in parents {
+            let mut args = vec!["diff", "--name-only", parent, sha, "--"];
+            args.extend(paths.iter().map(|p| p.as_str()));
+            if let Some(out) = git(&args) {
+                touched.extend(
+                    out.lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty()),
+                );
+            }
+        }
+        if touched.is_empty() {
+            continue;
+        }
+        let covered = landed_paths_covered(paths, &touched);
+        let subject = git(&["log", "-1", "--format=%s", sha])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        return Some((sha.to_string(), subject, covered));
+    }
+    None
+}
+
 // The landed check proper: `paths` clean against HEAD, and a commit since
 // `since_ms` that the gate didn't make touched them. `must_name`, when set,
 // also requires that commit's message to contain that string (git log
@@ -95369,7 +103653,37 @@ fn worklist_item_landed_since<R: tauri::Runtime>(
                 .filter(|l| !l.is_empty()),
         );
     }
-    let (sha, subject) = newest?;
+    let Some((sha, subject)) = newest else {
+        // issue-497: no ordinary commit qualified. A merge that names the item
+        // and changed its files against either parent counts as landing it.
+        // The interval no-work veto is deliberately NOT applied here: merge
+        // resolution is often done by `git merge` before the claim's capture
+        // tree is taken, so the intervals can see no change even though the
+        // work landed. The id in the message is the positive evidence.
+        let id = item.get("id").and_then(|v| v.as_str())?;
+        let root = project_root(Some(app))?;
+        let (sha, subject, covered) =
+            landed_by_merge_in(&root, since_ms / 1000, id, paths, &|s: &str| {
+                is_gate_sha(app, s)
+            })?;
+        append_bram_trace_line(
+            app,
+            "worklist",
+            &format!(
+                "op=landed-by-merge id={} sha={} covered={}/{}",
+                id,
+                sha,
+                covered,
+                paths.len()
+            ),
+        );
+        return Some(LandedInfo {
+            sha,
+            subject,
+            covered,
+            planned: paths.len(),
+        });
+    };
     // landed-detector-needs-item-work: a commit touching the item's files is
     // not evidence that the item did the work. Without this, a begun item
     // that never changed anything (issue-406-chat-commit-everything-ready,
@@ -95382,13 +103696,7 @@ fn worklist_item_landed_since<R: tauri::Runtime>(
     if item_interval_changed_paths(app, id, paths) == Some(false) {
         return None;
     }
-    let covered = paths
-        .iter()
-        .filter(|p| {
-            let dir = format!("{}/", p.trim_end_matches('/'));
-            touched.iter().any(|t| t == *p || t.starts_with(&dir))
-        })
-        .count();
+    let covered = landed_paths_covered(paths, &touched);
     Some(LandedInfo {
         sha,
         subject,
@@ -95537,179 +103845,6 @@ fn landed_seen_cell() -> &'static Mutex<HashSet<String>> {
 // at call time and prunes nothing else; the pane's "Clear them" button and an
 // agent asked in chat ("clear those") both use it. Ids that aren't landed are
 // refused and listed.
-// gate-names-the-outside-commit-that-strands-an-item: `POST
-// /__worklist/reanchor { ids }`. For each begun item whose interval patch no
-// longer applies to HEAD, record a re-anchor for every failing declared path
-// whose uncommitted lines membership credits to that item alone (see
-// REANCHORS_KEY). Nothing in the worktree, the index or history moves; the
-// next precheck and commit build that path's chunk from `git diff HEAD`. 409
-// with every refusal named when nothing could be re-anchored. Authorization:
-// none beyond the loopback gate. It grants nothing and commits nothing; it
-// changes only how an already-begun item's own lines are cut into a patch,
-// under a condition the commit re-verifies.
-fn handle_worklist_reanchor<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    body: &[u8],
-) -> (u16, &'static str, Vec<u8>) {
-    let _mutate_guard = worklist_mutate_cell().lock();
-    let req: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return worklist_json_error(400, format!("invalid JSON: {}", e)),
-    };
-    let ids = worklist_json_ids(&req, "ids");
-    if ids.is_empty() {
-        return worklist_json_error(400, "ids[] required");
-    }
-    let items: Vec<serde_json::Value> = worklist_file(app)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("items").and_then(|i| i.as_array()).cloned())
-        .unwrap_or_default();
-    let Some((partition, _fresh)) = membership_partition(app) else {
-        return worklist_json_error(503, "membership has no partition yet; retry shortly");
-    };
-    let head = match git_run(app, &["rev-parse", "HEAD"]) {
-        Ok(h) => h.trim().to_string(),
-        Err(e) => return worklist_json_error(500, format!("rev-parse HEAD failed: {}", e)),
-    };
-    let short: String = head.chars().take(7).collect();
-    let mut recorded: Vec<serde_json::Value> = Vec::new();
-    let mut refused: Vec<serde_json::Value> = Vec::new();
-    let mut new_records: Vec<serde_json::Value> = Vec::new();
-    let now = unix_now_ms();
-    let refuse = |id: &str, path: &str, reason: &str, refused: &mut Vec<serde_json::Value>| {
-        append_bram_trace_line(
-            app,
-            "worklist-commit",
-            &format!(
-                "op=reanchor id={} path={} head={} outcome=refused reason={}",
-                id,
-                if path.is_empty() { "-" } else { path },
-                short,
-                reason
-            ),
-        );
-        refused.push(serde_json::json!({ "id": id, "path": path, "reason": reason }));
-    };
-    for id in &ids {
-        let Some(item) = items
-            .iter()
-            .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-        else {
-            refuse(id, "", "unknown-item", &mut refused);
-            continue;
-        };
-        let begun = item.get("status").and_then(|v| v.as_str()) == Some("applied")
-            || item.get("begunAtMs").and_then(|v| v.as_i64()).unwrap_or(0) > 0;
-        if !begun {
-            refuse(id, "", "not-begun", &mut refused);
-            continue;
-        }
-        let files = worklist_item_files(item);
-        let mut fmap: std::collections::HashMap<String, Vec<String>> = Default::default();
-        fmap.insert(id.clone(), files.clone());
-        let failing = match interval_commit_precheck(app, &[id.clone()], &fmap) {
-            Ok(_) => {
-                refuse(id, "", "already-applies", &mut refused);
-                continue;
-            }
-            Err(f) => f,
-        };
-        let candidates: Vec<String> = partition
-            .keys()
-            .filter(|p| files.iter().any(|d| declared_covers(d, p)))
-            .filter(|p| failing.is_empty() || failing.contains(p))
-            .cloned()
-            .collect();
-        if candidates.is_empty() {
-            refuse(id, "", "no-failing-path", &mut refused);
-            continue;
-        }
-        for path in candidates {
-            let Some(bucket) = partition.get(&path) else {
-                continue;
-            };
-            if let Some(reason) = reanchor_refusal_reason(bucket, id) {
-                refuse(id, &path, &reason, &mut refused);
-                continue;
-            }
-            if git_run(app, &["cat-file", "-e", &format!("HEAD:{}", path)]).is_err() {
-                refuse(id, &path, "untracked", &mut refused);
-                continue;
-            }
-            let blob = match git_run(app, &["hash-object", "--", &path]) {
-                Ok(b) => b.trim().to_string(),
-                Err(_) => {
-                    refuse(id, &path, "hash-failed", &mut refused);
-                    continue;
-                }
-            };
-            let own_patch = claim_interval_diff(app, id, &path)
-                .get("patch")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if own_patch.trim().is_empty() {
-                refuse(id, &path, "no-window-patch", &mut refused);
-                continue;
-            }
-            if let Err(reason) = reanchor_verified_blob(app, &path, &own_patch, &blob) {
-                refuse(id, &path, &reason, &mut refused);
-                continue;
-            }
-            append_bram_trace_line(
-                app,
-                "worklist-commit",
-                &format!(
-                    "op=reanchor id={} path={} head={} outcome=recorded",
-                    id, path, short
-                ),
-            );
-            new_records.push(serde_json::json!({
-                "id": id, "path": path, "head": head, "blob": blob, "atMs": now,
-            }));
-            recorded.push(serde_json::json!({ "id": id, "path": path }));
-        }
-    }
-    if !new_records.is_empty() {
-        let Some((sidecar, mut doc)) = claim_intervals_doc(app) else {
-            return worklist_json_error(500, "claim-intervals sidecar unreadable");
-        };
-        let mut arr: Vec<serde_json::Value> = doc
-            .get(REANCHORS_KEY)
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        // One record per (id, path): a repeat re-anchor replaces the old one.
-        arr.retain(|r| {
-            !new_records
-                .iter()
-                .any(|n| n.get("id") == r.get("id") && n.get("path") == r.get("path"))
-        });
-        arr.extend(new_records);
-        if let Some(obj) = doc.as_object_mut() {
-            obj.insert(REANCHORS_KEY.to_string(), serde_json::Value::Array(arr));
-        }
-        if !write_claim_intervals_doc(&sidecar, &doc) {
-            return worklist_json_error(500, "claim-intervals sidecar write failed");
-        }
-        REANCHOR_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        emit_replayable_signal(app, "worklist-changed");
-    }
-    let status = if recorded.is_empty() { 409 } else { 200 };
-    let body = serde_json::json!({
-        "ok": !recorded.is_empty(),
-        "head": short,
-        "reanchored": recorded,
-        "refused": refused,
-    });
-    (
-        status,
-        "application/json; charset=utf-8",
-        serde_json::to_vec(&body).unwrap_or_default(),
-    )
-}
-
 fn handle_worklist_clear_landed<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
@@ -95839,6 +103974,7 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
         return worklist_json_error(500, format!("write failed: {}", e));
     }
     prune_claim_intervals(app);
+    prune_worklist_wait_to_board(app);
     append_bram_trace_line(
         app,
         "worklist",
@@ -96223,6 +104359,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     // lost their last live owner are now retirable.
     if op == "prune" && !affected.is_empty() {
         prune_claim_intervals(app);
+        prune_worklist_wait_to_board(app);
     }
 
     // Successful mutate is the mechanical completion point for approved/drop
@@ -96311,7 +104448,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
 // items. The agent supplies ids + message; the host verifies approved auth,
 // stages only the approved files, commits only those pathspecs, then prunes via
 // the same mutate path used by the legacy agent-driven commit flow.
-// commit-refusal-clears-claim: a commit refused by interval staging did no
+// commit-refusal-clears-claim: a refused commit did no
 // work and consumed no authorization, but the approval click already raised
 // the inflight sentinel — so the refusal used to leave the row spinning and
 // its selection locked, recoverable only by a manual POST /__worklist/end
@@ -96453,10 +104590,11 @@ fn gate_membership_observe<R: tauri::Runtime>(
 // display, as for willCommit), begun = `applied` or `begunAtMs`, and
 // `membership_entangling_owners` over the selection's declared files with
 // every begun item outside the selection as a possible owner.
-// - entangled -> interval staging: the precheck's staged numstat for the
-//   whole selection, or the paths whose combined patch doesn't apply;
-// - otherwise -> whole files: each changed declared path's HEAD-diff universe,
-//   plus the unowned lines that ride along (what `unownedTaken` will report).
+// - entangled -> the gate refuses ("commit them together"): not ready, with
+//   `entangledWith` naming the other owners;
+// - either way the take is whole files: each changed declared path's HEAD-diff
+//   universe, plus the unowned lines that ride along (what `unownedTaken`
+//   will report).
 fn worklist_selection_prediction<R: tauri::Runtime>(
     app: &AppHandle<R>,
     ids: &[String],
@@ -96466,9 +104604,6 @@ fn worklist_selection_prediction<R: tauri::Runtime>(
     };
     let mut begun: std::collections::HashSet<String> = Default::default();
     let mut files_map: std::collections::HashMap<String, Vec<String>> = Default::default();
-    // The earliest start among the requested items bounds the outside-commit
-    // search (gate-names-the-outside-commit-that-strands-an-item).
-    let mut since_ms: Option<i64> = None;
     if let Some(wf) = worklist_file(app) {
         if let Some(doc) = std::fs::read_to_string(&wf)
             .ok()
@@ -96490,13 +104625,6 @@ fn worklist_selection_prediction<R: tauri::Runtime>(
                 }
                 if ids.iter().any(|r| r == id) {
                     files_map.insert(id.to_string(), worklist_item_files(it));
-                    if let Some(b) = it
-                        .get("begunAtMs")
-                        .and_then(|v| v.as_i64())
-                        .filter(|b| *b > 0)
-                    {
-                        since_ms = Some(since_ms.map_or(b, |s: i64| s.min(b)));
-                    }
                 }
             }
         }
@@ -96511,36 +104639,13 @@ fn worklist_selection_prediction<R: tauri::Runtime>(
         let mut entangled_with: Vec<String> = owners.into_iter().map(|(_, o)| o).collect();
         entangled_with.sort();
         entangled_with.dedup();
-        return match interval_commit_precheck(app, ids, &files_map) {
-            Ok(take) => {
-                let (a, r) = take
-                    .values()
-                    .fold((0, 0), |acc, v| (acc.0 + v.0, acc.1 + v.1));
-                serde_json::json!({
-                    "ready": true, "stale": !fresh, "stateKey": state_key, "mode": "interval",
-                    "added": a, "removed": r, "entangledWith": entangled_with,
-                })
-            }
-            Err(paths) => {
-                let stranded = match since_ms {
-                    Some(s) => outside_commits_touching(
-                        app,
-                        s,
-                        if paths.is_empty() {
-                            &requested_files
-                        } else {
-                            &paths
-                        },
-                    ),
-                    None => Vec::new(),
-                };
-                serde_json::json!({
-                    "ready": true, "stale": !fresh, "stateKey": state_key, "mode": "interval",
-                    "dependentPaths": paths, "entangledWith": entangled_with,
-                    "strandedBy": stranding_json(&stranded),
-                })
-            }
-        };
+        // The gate commits whole files and refuses this selection as it
+        // stands: the answer is the whole-file take, not ready, naming who
+        // else is changing these files.
+        let mut v = selection_whole_file_json(&partition, fresh, state_key, &requested_files);
+        v["ready"] = serde_json::json!(false);
+        v["entangledWith"] = serde_json::json!(entangled_with);
+        return v;
     }
     selection_whole_file_json(&partition, fresh, state_key, &requested_files)
 }
@@ -96614,10 +104719,10 @@ mod selection_prediction_tests {
 }
 
 // issue-425-gate-routes-by-membership: the begun items OUTSIDE the request
-// that membership credits with lines on a requested path. Non-empty routes
-// the whole request to interval staging (staging is request-wide: one
-// entangled path sends every requested file through interval patches). A
-// replay "owner" with no lines here routes nothing — the 21-of-21 #419 shape.
+// that membership credits with lines on a requested path. Non-empty makes the
+// gate refuse the commit ("commit them together"), since a whole-file commit
+// would take that item's lines. A replay "owner" with no lines here refuses
+// nothing — the 21-of-21 #419 shape.
 fn membership_entangling_owners(
     partition: &std::collections::BTreeMap<String, MembershipPathBuckets>,
     requested_files: &[String],
@@ -96639,74 +104744,6 @@ fn membership_entangling_owners(
         }
     }
     out
-}
-
-// issue-432: the same-click joint refusal (#356), decided by membership — the
-// model the gate already routes by — instead of the replay's joint runs. A
-// membership joint entry is a `per_item` key with more than one member and
-// nonzero lines; members are begun items that declare the path, and lines
-// already committed are not in the diff, so a joint whose owner committed
-// (#432) or a partner with no changes there has nothing to charge. Refuse
-// only when the entry holds a REQUESTED id and an outside begun id: a joint
-// entry with no requested member is someone else's, and interval staging
-// already leaves it alone. Returns the entry's members (sorted).
-fn membership_joint_refusal(
-    partition: &std::collections::BTreeMap<String, MembershipPathBuckets>,
-    path: &str,
-    requested_ids: &[String],
-    begun_outside: &std::collections::HashSet<String>,
-) -> Option<Vec<String>> {
-    let m = partition.get(path)?;
-    m.per_item.iter().find_map(|(members, (a, r))| {
-        let joint = members.len() > 1 && a + r > 0;
-        let has_requested = members.iter().any(|x| requested_ids.contains(x));
-        let has_outside = members.iter().any(|x| begun_outside.contains(x));
-        (joint && has_requested && has_outside).then(|| members.clone())
-    })
-}
-
-// issue-432: membership's joint owners per path, in the shape
-// `joint_owners_from_runs` returns, so the board's `jointWith` and the
-// gate's refusal reason from one model.
-fn membership_joint_owners(
-    partition: &std::collections::BTreeMap<String, MembershipPathBuckets>,
-) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
-    let mut out: std::collections::HashMap<String, std::collections::HashSet<String>> =
-        Default::default();
-    for (path, m) in partition {
-        for (members, (a, r)) in &m.per_item {
-            if members.len() > 1 && a + r > 0 {
-                out.entry(path.clone())
-                    .or_default()
-                    .extend(members.iter().cloned());
-            }
-        }
-    }
-    out
-}
-
-// issue-432: when the joint set was approved, for the refusal message — the
-// latest claim interval whose ids are exactly these members.
-fn joint_click_at_ms(project_root: &Path, members: &[String]) -> Option<i64> {
-    let text =
-        std::fs::read_to_string(resource_relative_path(&project_root, CLAIM_INTERVALS_REL)).ok()?;
-    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut want: Vec<&str> = members.iter().map(|s| s.as_str()).collect();
-    want.sort();
-    doc.get("intervals")?
-        .as_array()?
-        .iter()
-        .filter(|iv| {
-            let mut ids: Vec<&str> = iv
-                .get("ids")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            ids.sort();
-            ids == want
-        })
-        .filter_map(|iv| iv.get("atMs").and_then(|v| v.as_i64()))
-        .max()
 }
 
 // issue-425-gate-routes-by-membership: lines a whole-file commit takes that
@@ -96759,7 +104796,7 @@ fn gate_worktree_snapshot<R: tauri::Runtime>(
 }
 
 fn gate_git(root: &std::path::Path, args: &[String]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = hidden_command("git")
         .current_dir(root)
         .args(args)
         .output()
@@ -96781,7 +104818,8 @@ fn gate_raw_snapshot_in(
     let mut paths: std::collections::BTreeSet<String> = Default::default();
     let mut diff = vec![
         "diff".to_string(),
-        "HEAD".to_string(),
+        // An unborn branch diffs against the empty tree (the first commit).
+        git_base_rev(root),
         "--name-only".to_string(),
         "--no-renames".to_string(),
         "--".to_string(),
@@ -96914,6 +104952,115 @@ mod gate_routes_by_membership_tests {
         let got =
             membership_entangling_owners(&p, &["a.rs".to_string()], &["A".to_string()], &begun);
         assert_eq!(got, vec![("a.rs".to_string(), "B".to_string())]);
+    }
+
+    // issue-504: the one refusal covers a jointly owned line. The partition's
+    // only candidate is a two-member `per_item` key, both members in `owners`.
+    fn joint_partition() -> BTreeMap<String, MembershipPathBuckets> {
+        let mut b = bucket(&["A", "B"], (3, 0), (0, 0));
+        b.per_item
+            .insert(vec!["A".to_string(), "B".to_string()], (3, 0));
+        let mut p = BTreeMap::new();
+        p.insert("shared.rs".to_string(), b);
+        p
+    }
+
+    fn begun_set(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn joint_line_requesting_one_member_names_the_other() {
+        let p = joint_partition();
+        let got = membership_entangling_owners(
+            &p,
+            &["shared.rs".to_string()],
+            &["A".to_string()],
+            &begun_set(&["B"]),
+        );
+        assert_eq!(got, vec![("shared.rs".to_string(), "B".to_string())]);
+        let msg = commit_together_refusal_message(&["B".to_string()], &["shared.rs".to_string()]);
+        assert_eq!(
+            msg,
+            "B is also changing shared.rs. Commit them together, or Drop B first."
+        );
+    }
+
+    #[test]
+    fn joint_line_requesting_both_members_is_not_refused() {
+        let p = joint_partition();
+        let got = membership_entangling_owners(
+            &p,
+            &["shared.rs".to_string()],
+            &["A".to_string(), "B".to_string()],
+            &begun_set(&[]),
+        );
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn joint_line_whose_other_member_is_gone_is_not_refused_issue_432() {
+        let p = joint_partition();
+        let got = membership_entangling_owners(
+            &p,
+            &["shared.rs".to_string()],
+            &["A".to_string()],
+            &begun_set(&[]),
+        );
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn commit_together_message_names_the_owner_and_the_file() {
+        let m = commit_together_refusal_message(
+            &["disjoint-entanglement-bottom".to_string()],
+            &["demo/disjoint-entanglement.txt".to_string()],
+        );
+        assert_eq!(
+            m,
+            "disjoint-entanglement-bottom is also changing demo/disjoint-entanglement.txt. \
+             Commit them together, or Drop disjoint-entanglement-bottom first."
+        );
+        let two = commit_together_refusal_message(
+            &["B".to_string(), "C".to_string()],
+            &["a.rs".to_string(), "b.rs".to_string()],
+        );
+        assert_eq!(
+            two,
+            "B and C are also changing a.rs, b.rs. Commit them together, or Drop B and C first."
+        );
+        // Plain words: none of the internal terms reach the user.
+        for word in ["entangle", "interval", "claim"] {
+            assert!(!two.contains(word));
+        }
+    }
+
+    #[test]
+    fn selecting_both_owners_leaves_no_outside_owner_to_refuse() {
+        // Committing the two items together: each is in the request, so
+        // neither counts as an outside owner and the gate takes the files.
+        let mut p = BTreeMap::new();
+        p.insert("a.rs".to_string(), bucket(&["A", "B"], (10, 0), (10, 0)));
+        let begun: HashSet<String> = ["A".to_string(), "B".to_string()].into_iter().collect();
+        let both = vec!["A".to_string(), "B".to_string()];
+        let outside: HashSet<String> = begun
+            .iter()
+            .filter(|b| !both.contains(b))
+            .cloned()
+            .collect();
+        assert!(
+            membership_entangling_owners(&p, &["a.rs".to_string()], &both, &outside).is_empty()
+        );
+        let only_a = vec!["A".to_string()];
+        let outside: HashSet<String> = begun
+            .iter()
+            .filter(|b| !only_a.contains(b))
+            .cloned()
+            .collect();
+        assert_eq!(
+            membership_entangling_owners(&p, &["a.rs".to_string()], &only_a, &outside).len(),
+            1
+        );
     }
 
     #[test]
@@ -97100,6 +105247,21 @@ fn gate_state_drift(
         .collect()
 }
 
+// The 409 text when a commit would take another started item's lines. The
+// gate commits whole files, so the two ways out are to commit the items
+// together or to Drop the other one.
+fn commit_together_refusal_message(owners: &[String], paths: &[String]) -> String {
+    let who = owners.join(" and ");
+    let verb = if owners.len() == 1 { "is" } else { "are" };
+    format!(
+        "{} {} also changing {}. Commit them together, or Drop {} first.",
+        who,
+        verb,
+        paths.join(", "),
+        who
+    )
+}
+
 fn handle_worklist_commit<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
@@ -97257,19 +105419,16 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     };
     // worklist-commit-refuses-unformatted-rust: keep EVERY commit fmt-clean at
     // the gate, so CI's Format check cannot regress from a commit made without
-    // `cargo fmt` (c2ff3e6a) or via interval staging (which uses commit-tree
-    // and so bypasses any git pre-commit hook). Source repo only, and only
-    // when the commit touches Rust. Gating on the WORKTREE is inductively
-    // sufficient: a clean worktree means the isolated hunks are clean, and
-    // prior gated commits kept HEAD clean, so the reconstructed interval tree
-    // is clean too. Fail-closed + release the claim (commit-refusal-clears-
+    // `cargo fmt` (c2ff3e6a). Source repo only, and only when the commit
+    // touches Rust. The commit is the whole files as they sit in the worktree,
+    // so checking the worktree is the whole check. Fail-closed + release the claim (commit-refusal-clears-
     // claim shape) so `cargo fmt` + retry is the fix. No cargo on PATH → do
     // not block (CI stays the backstop).
     if let Some(root) = project_root(Some(app)) {
         let is_source = root.join(ENHANCE_SOURCE_BUNDLE_REL).exists();
         let touches_rust = files.iter().any(|f| f.ends_with(".rs"));
         if is_source && touches_rust {
-            let unformatted = std::process::Command::new("cargo")
+            let unformatted = hidden_command("cargo")
                 .current_dir(root.join("src-tauri"))
                 .args(["fmt", "--check"])
                 .output()
@@ -97286,26 +105445,9 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             }
         }
     }
-    // issue-336: host-side exclusivity backstop. The pane withholds Commit on
-    // entanglement, but non-pane callers (the Codex intent transport, a
-    // hand-built curl) reach this route without that check, and staging is
-    // whole-file. Refuse when a path this commit stages carries LINES
-    // ATTRIBUTED to a begun item outside the request — the precise dangerous
-    // condition. Deliberately attribution-based rather than declared-files
-    // based: a blunt declared-overlap refusal would break the sanctioned
-    // serialize-entangled flow (committing the first item while the second is
-    // begun but has written nothing), while an owner with attributed lines in
-    // a staged path is positive evidence the commit would take work that is
-    // not this item's. Unattributed lines stay uncaught, honestly — the
-    // attribution machinery never guesses.
-    // issue-327: when a staged path carries lines attributed to a begun item
-    // OUTSIDE this request, whole-file staging would take that item's work.
-    // This used to be a hard 409 (issue-336's interim guard). Now it triggers
-    // INTERVAL STAGING: commit only the requested items' own hunks via a
-    // scratch index, leaving the neighbour's uncommitted work in the worktree.
-    // The 409 survives only as the fallback when there is genuinely no interval
-    // to stage (work predating capture) — the honest baseline.
-    let mut needs_interval_stage = false;
+    // The gate commits whole files only. A commit that would take another
+    // started item's lines is refused below (commit-together), decided by
+    // membership.
     // issue-425-gate-routes-by-membership: the worktree snapshot comes
     // FIRST, so any edit after it — even one membership then sees — shows up
     // as drift at staging instead of being absorbed. Twins are included
@@ -97347,7 +105489,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         release_claim_on_commit_refusal(
             app,
             &ids,
-            "Bram couldn't tell which lines belong to which item",
+            "Bram couldn't check this commit; try Commit again, and if it's refused again, ask the agent why",
         );
         return worklist_json_error(
             409,
@@ -97371,98 +105513,39 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             begun.then(|| id.to_string())
         })
         .collect();
-    {
-        let requested: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-        for path in &files {
-            // issue-356: same-click plural approvals share one capture
-            // boundary, so their lines on a shared path are JOINT and interval
-            // staging cannot split them; the honest answer is the 409.
-            // issue-432: decided by membership (the model the gate routes by
-            // below), not the replay's joint runs — the replay re-resolved a
-            // joint interval from whoever declared the path NOW, so once its
-            // owner committed and was pruned it charged the other partner
-            // (with no changes, not declaring the path) and refused an item
-            // that was never in the click.
-            if let Some(members) = membership_joint_refusal(&partition, path, &ids, &begun_outside)
-            {
-                let partners: Vec<String> = members
-                    .iter()
-                    .filter(|m| !requested.contains(m.as_str()))
-                    .cloned()
-                    .collect();
-                let when = project_root(Some(app))
-                    .and_then(|root| joint_click_at_ms(&root, &members))
-                    .map(|at| {
-                        let mins = (unix_now_ms() - at).max(0) / 60_000;
-                        if mins < 1 {
-                            "just now".to_string()
-                        } else if mins < 120 {
-                            format!("{} min ago", mins)
-                        } else {
-                            format!("{} h ago", mins / 60)
-                        }
-                    });
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    &format!(
-                        "op=refuse-joint-interval path={} ids=[{}] source=membership",
-                        path,
-                        members.join(",")
-                    ),
-                );
-                release_claim_on_commit_refusal(
-                    app,
-                    &ids,
-                    &format!(
-                        "it shares a joint change with {}; commit them together, or Drop {}",
-                        partners.join(" and "),
-                        if partners.len() == 1 { "it" } else { "them" }
-                    ),
-                );
-                // avoid-futile-joint-commit: name the joint ids and the honest
-                // outs. "Separate the hunks by hand" stays out: no hand edit
-                // produces a per-item interval to stage from.
-                return worklist_json_error(
-                    409,
-                    format!(
-                        "commit refused: {} carries work jointly attributed to [{}], which \
-                         were approved together in one click{} and so share a single capture \
-                         boundary; their edits to this path cannot be split per item after \
-                         the fact. Commit [{}] together — every line is accounted for. Or Drop \
-                         [{}] (park its changes first if you want them back: save its patch, \
-                         reverse-apply it, and re-propose it after this commit) — a dropped \
-                         partner no longer blocks. Per-item commits on a shared path require \
-                         approving each item in a SEPARATE click, before any of them begins.",
-                        path,
-                        members.join(", "),
-                        when.map(|w| format!(" ({})", w)).unwrap_or_default(),
-                        members.join(", "),
-                        partners.join(", ")
-                    ),
-                );
-            }
-        }
+    // Another started item that owns lines in a requested file: the gate
+    // commits whole files, so it would take that item's work. Refuse and name
+    // the owner; committing both together or dropping the other is the way out.
+    let entangling =
+        membership_entangling_owners(&partition, &requested_files, &ids, &begun_outside);
+    if !entangling.is_empty() {
+        let mut owners: Vec<String> = entangling.iter().map(|(_, o)| o.clone()).collect();
+        owners.sort();
+        owners.dedup();
+        let mut paths: Vec<String> = entangling.iter().map(|(p, _)| p.clone()).collect();
+        paths.sort();
+        paths.dedup();
+        append_bram_trace_line(
+            app,
+            "worklist-commit",
+            &format!(
+                "op=refuse-commit-together ids={} owners={} paths={} source=membership",
+                ids.join(","),
+                owners.join(","),
+                paths.join(",")
+            ),
+        );
+        release_claim_on_commit_refusal(
+            app,
+            &ids,
+            &format!(
+                "{} is also changing the same files; commit them together",
+                owners.join(" and ")
+            ),
+        );
+        return worklist_json_error(409, commit_together_refusal_message(&owners, &paths));
     }
-    // issue-425-gate-routes-by-membership: entangled iff membership credits
-    // lines on a requested path to a begun item outside the request. Routing
-    // stays request-wide: one entangled path interval-stages every file.
-    for (path, owner) in
-        membership_entangling_owners(&partition, &requested_files, &ids, &begun_outside)
-    {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "worklist-commit",
-                &format!(
-                    "op=entangled-interval-stage path={} owner={} source=membership",
-                    path, owner
-                ),
-            );
-        }
-        needs_interval_stage = true;
-    }
-    // issue-327: per-id declared files, for the interval-staging patch builder.
+    // Per-id declared files, for the untracked-file check after the commit.
     let mut item_files_map: std::collections::HashMap<String, Vec<String>> = Default::default();
     for id in &ids {
         if let Some(item) = items
@@ -97473,343 +105556,297 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         }
     }
 
-    // issue-366: HEAD before either staging path runs, for the universal
-    // no-op-commit backstop below. A commit that does not move HEAD created
-    // nothing; recording the prior sha as the item's commit (and pruning the
-    // item, and possibly queuing a close bound to a stranger's commit) is the
-    // misattribution family's quietest member. Both staging paths converge on
-    // the check, so no future path can reintroduce the lie.
+    // issue-366: HEAD before staging runs, for the no-op-commit backstop
+    // below. A commit that does not move HEAD created nothing; recording the
+    // prior sha as the item's commit (and pruning the item, and possibly
+    // queuing a close bound to a stranger's commit) is the misattribution
+    // family's quietest member.
     let head_before = git_run(app, &["rev-parse", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    // issue-327: interval-staged commit (entangled subset) or whole-file
-    // commit (the default). Both produce `sha` + `committed_paths` and
-    // converge on the shared post-commit tail below.
+    // The whole-file commit produces `sha` + `committed_paths` for the
+    // post-commit tail below.
     let sha: String;
     let committed_paths: Vec<String>;
-    if needs_interval_stage {
-        match interval_stage_commit(app, &ids, message, &item_files_map) {
-            Ok((s, cp)) => {
-                sha = s;
-                committed_paths = cp;
-            }
-            Err(e) if e == "no-interval" => {
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        app,
-                        "worklist-commit",
-                        &format!("op=refuse-no-interval ids={}", ids.join(",")),
-                    );
-                }
-                release_claim_on_commit_refusal(
-                    app,
-                    &ids,
-                    "nothing of its own to stage on its shared files",
-                );
-                return worklist_json_error(
-                    409,
-                    "commit refused: this item's changes are entirely shared with another begun \
-                     item and it has no claim interval to stage from (work predating the capture \
-                     phase). Commit them together, or separate the hunks by hand."
-                        .to_string(),
-                );
-            }
-            Err(e) => {
-                // issue-430: this refusal was untraced; the trace ended at the
-                // staging lines.
-                let failing = git_apply_failed_paths(&e);
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        app,
-                        "worklist-commit",
-                        &format!(
-                            "op=refuse-interval-dependent ids={} paths={}",
-                            ids.join(","),
-                            failing.join(",")
-                        ),
-                    );
-                }
-                release_claim_on_commit_refusal(
-                    app,
-                    &ids,
-                    "its change depends on another item's uncommitted lines; commit them together",
-                );
-                return worklist_json_error(409, e);
-            }
-        }
-    } else {
-        // Whole-file staging: the default path, unchanged. Auto-stage
-        // installed twins of listed canonicals, then git add + git commit
-        // scoped to the item's files.
-        for twin in installed_twins_for(&files) {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    &format!("op=auto-stage-twin path={}", twin),
-                );
-            }
-            files.push(twin);
-        }
-
-        // issue-308: phase progress. A large commit (85 files, >2 min in the
-        // field report) is indistinguishable from a wedged one to a caller
-        // watching a blocked HTTP request, and the route was previously silent
-        // between entry and completion. These three lines — staging,
-        // committing, committed — put the phase edges in the trace so "still
-        // working" and "stuck" can be told apart without touching git state.
-        // Counts and the short sha only; never file contents.
+    // commit-reports-skipped-files: listed paths that matched nothing on disk
+    // or in the index, so this commit doesn't carry them. Reported in the
+    // response; the trace line alone hid a vanished `.bram.json` (bram-studio,
+    // 2026-11-15).
+    let skipped_files: Vec<String>;
+    // Whole-file staging: auto-stage
+    // installed twins of listed canonicals, then git add + git commit
+    // scoped to the item's files.
+    for twin in installed_twins_for(&files) {
         if bram_trace_enabled() {
             append_bram_trace_line(
                 app,
                 "worklist-commit",
-                &format!("op=staging files={}", files.len()),
+                &format!("op=auto-stage-twin path={}", twin),
             );
         }
+        files.push(twin);
+    }
 
-        let staged_before = match git_staged_files(app) {
-            Ok(files) => files,
-            Err(e) => return worklist_json_error(500, e),
-        };
-        if let Err(e) = ensure_no_unrelated_staged_files(&staged_before, &files) {
-            return worklist_json_error(400, e);
-        }
-
-        // Stage per-file, tolerating paths git cannot match at all — even
-        // with `-A`, a pathspec that matches neither the working tree nor
-        // the index (never tracked, or its deletion already committed)
-        // fails the whole add. A stale worklist `files` entry aborted
-        // delete-phase tranche 1's commit four times this way
-        // (worklist-commit-stage-deletions, 2026-07-06). Unmatched paths
-        // are skipped and traced; every other add failure still aborts,
-        // and the staged_after emptiness guard below still refuses a
-        // commit where nothing staged.
-        let mut skipped_unmatched: Vec<String> = Vec::new();
-        for file in &files {
-            let add_args = worklist_commit_add_args(std::slice::from_ref(file));
-            let add_refs: Vec<&str> = add_args.iter().map(|a| a.as_str()).collect();
-            if let Err(e) = worklist_git_lock_retry(app, &add_refs) {
-                if index_lock_gave_up(&e) {
-                    // Files staged earlier in this loop stay staged; the
-                    // next attempt re-adds them and is idempotent.
-                    return worklist_json_error(
-                        500,
-                        format!(
-                            "git add failed: {}. Nothing was committed; files this request already staged stay staged, and a retry picks them up.",
-                            e.trim()
-                        ),
-                    );
-                }
-                if e.contains("did not match any files") {
-                    skipped_unmatched.push(file.clone());
-                    continue;
-                }
-                // issue-373: a path git refuses to stage because .gitignore
-                // excludes it is a CLIENT error — the user fixes it by
-                // correcting the item's `files` list — not a server fault.
-                // Returning 500 made the documented curl (`--retry 3
-                // --retry-delay 1`) silently re-POST the refusal three more
-                // times, because curl retries 5xx and not 4xx. Measured
-                // 2026-09-09: four POSTs at 1.00s spacing for one request,
-                // while a sibling 409 refusal the same session got exactly
-                // one. Joins the route's existing 4xx refusal family
-                // (refuse-empty-commit, refuse-joint-interval,
-                // refuse-entangled).
-                if e.contains("ignored by one of your .gitignore")
-                    || e.contains("Use -f if you really want to add them")
-                {
-                    if bram_trace_enabled() {
-                        append_bram_trace_line(
-                            app,
-                            "worklist-commit",
-                            &format!("op=refuse-ignored-path path={}", file),
-                        );
-                    }
-                    return worklist_json_error(
-                        409,
-                        format!(
-                            "this item declares `{}`, which git will not stage because .gitignore excludes it. Correct the item's files list and retry; nothing was committed.",
-                            file
-                        ),
-                    );
-                }
-                return worklist_json_error(500, format!("git add failed: {}", e.trim()));
-            }
-        }
-        if !skipped_unmatched.is_empty() && bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "worklist-commit",
-                &format!("op=skip-unmatched files={:?}", skipped_unmatched),
-            );
-        }
-        let staged_after = match git_staged_files(app) {
-            Ok(files) => files,
-            Err(e) => return worklist_json_error(500, e),
-        };
-        if let Err(e) = ensure_no_unrelated_staged_files(&staged_after, &files) {
-            return worklist_json_error(400, e);
-        }
-        if staged_after.is_empty() {
-            // issue-366: an empty stage is a no-op commit in waiting — the
-            // item's declared files carry no changes (parked, or already
-            // committed). Refuse before git commit, releasing the claim so the
-            // row does not strand; nothing is pruned, queued, or recorded.
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    "op=refuse-empty-commit stage=whole-file",
-                );
-            }
-            release_claim_on_commit_refusal(app, &ids, "no changes to commit");
-            return worklist_json_error(
-                409,
-                "commit refused: this item's declared files carry no changes to commit \
-                 (its work may be parked or already committed)."
-                    .to_string(),
-            );
-        }
-
-        // issue-425-gate-routes-by-membership: one state for classification
-        // and staging. What was just staged must be exactly what the snapshot
-        // (taken before membership classified the paths) saw; otherwise an
-        // edit landed in between and the commit would carry lines no
-        // classification covered. Unstage and refuse — a retry re-snapshots.
-        // issue-434: decided from raw bytes plus git's own index-vs-file
-        // check, not a predicted staged blob (wrong for CRLF index blobs).
-        let Some(root) = project_root(Some(app)) else {
-            return worklist_json_error(500, "no project root");
-        };
-        let drift_check = match gate_drift_after_staging(&root, &worktree_snapshot, &staged_after) {
-            Ok(d) => d,
-            Err(e) => return worklist_json_error(500, e),
-        };
-        if let Some((reason, drift)) = drift_check {
-            let mut unstage = vec!["reset".to_string(), "-q".to_string(), "--".to_string()];
-            unstage.extend(staged_after.iter().cloned());
-            let unstage_refs: Vec<&str> = unstage.iter().map(|a| a.as_str()).collect();
-            let _ = worklist_git_lock_retry(app, &unstage_refs);
-            append_bram_trace_line(
-                app,
-                "worklist-commit",
-                &format!(
-                    "op=refuse-state-drift reason={} paths={}",
-                    reason,
-                    drift.iter().take(5).cloned().collect::<Vec<_>>().join(",")
-                ),
-            );
-            release_claim_on_commit_refusal(
-                app,
-                &ids,
-                "files changed while the commit was being prepared",
-            );
-            return worklist_json_error(
-                409,
-                format!(
-                    "commit refused: {} changed while the commit was being prepared, so \
-                     the commit would have included edits Bram hadn't checked. Nothing was \
-                     committed and nothing was left staged. Commit again.",
-                    drift.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
-                ),
-            );
-        }
-
-        let mut commit_args = vec![
-            "commit".to_string(),
-            "-m".to_string(),
-            message.to_string(),
-            "--".to_string(),
-        ];
-        // Scope the commit pathspec to what is actually STAGED for the item,
-        // not `files − skipped_unmatched`. A deletion staged before this call
-        // (the apply did `git rm`) makes `git add -A -- <path>` report "did
-        // not match any files" — the path landed in skipped_unmatched and was
-        // dropped from the commit, leaving the staged deletion behind to block
-        // the NEXT commit as an unrelated staged file (pa elections field
-        // report, worklist-commit-omits-staged-deletions). `staged_after`
-        // lists staged deletions, so intersecting with it includes them; a
-        // truly-unmatched path (never tracked, gone) is absent from it and
-        // stays excluded, and `git commit -- <path>` never sees a
-        // nothing-matching pathspec.
-        commit_args.extend(
-            files
-                .iter()
-                .filter(|f| staged_after.iter().any(|s| staged_path_covered_by(f, s)))
-                .cloned(),
+    // issue-308: phase progress. A large commit (85 files, >2 min in the
+    // field report) is indistinguishable from a wedged one to a caller
+    // watching a blocked HTTP request, and the route was previously silent
+    // between entry and completion. These three lines — staging,
+    // committing, committed — put the phase edges in the trace so "still
+    // working" and "stuck" can be told apart without touching git state.
+    // Counts and the short sha only; never file contents.
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "worklist-commit",
+            &format!("op=staging files={}", files.len()),
         );
-        // issue-312 belt-and-braces: the cost of that bug was its silence — ok
-        // plus a sha, the item pruned, and files left in the index for the next
-        // commit to refuse or absorb. Anything the item staged but the pathspec
-        // would not carry is a bug in the scoping above, so say so BEFORE
-        // committing rather than reporting success over it.
-        let commit_pathspec: Vec<String> = commit_args
-            .iter()
-            .skip_while(|a| a.as_str() != "--")
-            .skip(1)
-            .cloned()
-            .collect();
-        let left_behind = staged_paths_left_behind(&commit_pathspec, &staged_after);
-        if !left_behind.is_empty() {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    &format!("op=left-behind count={}", left_behind.len()),
-                );
-            }
-            return worklist_json_error(
-            500,
-            format!(
-                "refusing to commit: {} staged path(s) the approved items declared are not covered by the commit pathspec (e.g. {}). This is a Bram bug, not a policy decision; the index is unchanged.",
-                left_behind.len(),
-                left_behind
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-        }
-        if bram_trace_enabled() {
-            append_bram_trace_line(app, "worklist-commit", "op=committing");
-        }
-        let commit_refs: Vec<&str> = commit_args.iter().map(|a| a.as_str()).collect();
-        if let Err(e) = worklist_git_lock_retry(app, &commit_refs) {
+    }
+
+    let staged_before = match git_staged_files(app) {
+        Ok(files) => files,
+        Err(e) => return worklist_json_error(500, e),
+    };
+    if let Err(e) = ensure_no_unrelated_staged_files(&staged_before, &files) {
+        return worklist_json_error(400, e);
+    }
+
+    // Stage per-file, tolerating paths git cannot match at all — even
+    // with `-A`, a pathspec that matches neither the working tree nor
+    // the index (never tracked, or its deletion already committed)
+    // fails the whole add. A stale worklist `files` entry aborted
+    // delete-phase tranche 1's commit four times this way
+    // (worklist-commit-stage-deletions, 2026-07-06). Unmatched paths
+    // are skipped and traced; every other add failure still aborts,
+    // and the staged_after emptiness guard below still refuses a
+    // commit where nothing staged.
+    let mut skipped_unmatched: Vec<String> = Vec::new();
+    for file in &files {
+        let add_args = worklist_commit_add_args(std::slice::from_ref(file));
+        let add_refs: Vec<&str> = add_args.iter().map(|a| a.as_str()).collect();
+        if let Err(e) = worklist_git_lock_retry(app, &add_refs) {
             if index_lock_gave_up(&e) {
+                // Files staged earlier in this loop stay staged; the
+                // next attempt re-adds them and is idempotent.
                 return worklist_json_error(
                     500,
                     format!(
-                        "git commit failed: {}. Nothing was committed; the items' files are staged, and a retry commits them.",
+                        "git add failed: {}. Nothing was committed; files this request already staged stay staged, and a retry picks them up.",
                         e.trim()
                     ),
                 );
             }
-            return worklist_json_error(500, format!("git commit failed: {}", e.trim()));
-        }
-        sha = match git_run(app, &["rev-parse", "HEAD"]) {
-            Ok(s) => s.trim().to_string(),
-            Err(e) => {
-                return worklist_json_error(
-                    500,
-                    format!("commit created but sha lookup failed: {}", e.trim()),
-                )
+            if e.contains("did not match any files") {
+                skipped_unmatched.push(file.clone());
+                continue;
             }
-        };
-        committed_paths = files
-            .iter()
-            .filter(|f| staged_after.contains(f))
-            .cloned()
-            .collect();
+            // issue-373: a path git refuses to stage because .gitignore
+            // excludes it is a CLIENT error — the user fixes it by
+            // correcting the item's `files` list — not a server fault.
+            // Returning 500 made the documented curl (`--retry 3
+            // --retry-delay 1`) silently re-POST the refusal three more
+            // times, because curl retries 5xx and not 4xx. Measured
+            // 2026-09-09: four POSTs at 1.00s spacing for one request,
+            // while a sibling 409 refusal the same session got exactly
+            // one. Joins the route's existing 4xx refusal family
+            // (refuse-empty-commit, refuse-entangled).
+            if e.contains("ignored by one of your .gitignore")
+                || e.contains("Use -f if you really want to add them")
+            {
+                if bram_trace_enabled() {
+                    append_bram_trace_line(
+                        app,
+                        "worklist-commit",
+                        &format!("op=refuse-ignored-path path={}", file),
+                    );
+                }
+                return worklist_json_error(
+                    409,
+                    format!(
+                        "this item declares `{}`, which git will not stage because .gitignore excludes it. Correct the item's files list and retry; nothing was committed.",
+                        file
+                    ),
+                );
+            }
+            return worklist_json_error(500, format!("git add failed: {}", e.trim()));
+        }
+    }
+    if !skipped_unmatched.is_empty() && bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "worklist-commit",
+            &format!("op=skip-unmatched files={:?}", skipped_unmatched),
+        );
+    }
+    let staged_after = match git_staged_files(app) {
+        Ok(files) => files,
+        Err(e) => return worklist_json_error(500, e),
+    };
+    if let Err(e) = ensure_no_unrelated_staged_files(&staged_after, &files) {
+        return worklist_json_error(400, e);
+    }
+    // A deletion staged before this call also fails `git add` as
+    // unmatched, yet the commit carries it through `staged_after`; only
+    // paths absent from the stage were really left out.
+    skipped_files = skipped_files_left_out(&skipped_unmatched, &staged_after);
+    if staged_after.is_empty() {
+        // issue-366: an empty stage is a no-op commit in waiting — the
+        // item's declared files carry no changes (parked, or already
+        // committed). Refuse before git commit, releasing the claim so the
+        // row does not strand; nothing is pruned, queued, or recorded.
         if bram_trace_enabled() {
             append_bram_trace_line(
                 app,
                 "worklist-commit",
-                &format!("op=committed sha={}", &sha[..sha.len().min(7)]),
+                "op=refuse-empty-commit stage=whole-file",
             );
         }
+        release_claim_on_commit_refusal(app, &ids, "no changes to commit");
+        return worklist_json_error(
+            409,
+            "commit refused: this item's declared files carry no changes to commit \
+             (its work may be parked or already committed)."
+                .to_string(),
+        );
+    }
+
+    // issue-425-gate-routes-by-membership: one state for classification
+    // and staging. What was just staged must be exactly what the snapshot
+    // (taken before membership classified the paths) saw; otherwise an
+    // edit landed in between and the commit would carry lines no
+    // classification covered. Unstage and refuse — a retry re-snapshots.
+    // issue-434: decided from raw bytes plus git's own index-vs-file
+    // check, not a predicted staged blob (wrong for CRLF index blobs).
+    let Some(root) = project_root(Some(app)) else {
+        return worklist_json_error(500, "no project root");
+    };
+    let drift_check = match gate_drift_after_staging(&root, &worktree_snapshot, &staged_after) {
+        Ok(d) => d,
+        Err(e) => return worklist_json_error(500, e),
+    };
+    if let Some((reason, drift)) = drift_check {
+        let mut unstage = vec!["reset".to_string(), "-q".to_string(), "--".to_string()];
+        unstage.extend(staged_after.iter().cloned());
+        let unstage_refs: Vec<&str> = unstage.iter().map(|a| a.as_str()).collect();
+        let _ = worklist_git_lock_retry(app, &unstage_refs);
+        append_bram_trace_line(
+            app,
+            "worklist-commit",
+            &format!(
+                "op=refuse-state-drift reason={} paths={}",
+                reason,
+                drift.iter().take(5).cloned().collect::<Vec<_>>().join(",")
+            ),
+        );
+        release_claim_on_commit_refusal(
+            app,
+            &ids,
+            "files changed while the commit was being prepared; try Commit again",
+        );
+        return worklist_json_error(
+            409,
+            format!(
+                "commit refused: {} changed while the commit was being prepared, so \
+                 the commit would have included edits Bram hadn't checked. Nothing was \
+                 committed and nothing was left staged. Commit again.",
+                drift.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
+
+    let mut commit_args = vec![
+        "commit".to_string(),
+        "-m".to_string(),
+        message.to_string(),
+        "--".to_string(),
+    ];
+    // Scope the commit pathspec to what is actually STAGED for the item,
+    // not `files − skipped_unmatched`. A deletion staged before this call
+    // (the apply did `git rm`) makes `git add -A -- <path>` report "did
+    // not match any files" — the path landed in skipped_unmatched and was
+    // dropped from the commit, leaving the staged deletion behind to block
+    // the NEXT commit as an unrelated staged file (pa elections field
+    // report, worklist-commit-omits-staged-deletions). `staged_after`
+    // lists staged deletions, so intersecting with it includes them; a
+    // truly-unmatched path (never tracked, gone) is absent from it and
+    // stays excluded, and `git commit -- <path>` never sees a
+    // nothing-matching pathspec.
+    commit_args.extend(
+        files
+            .iter()
+            .filter(|f| staged_after.iter().any(|s| staged_path_covered_by(f, s)))
+            .cloned(),
+    );
+    // issue-312 belt-and-braces: the cost of that bug was its silence — ok
+    // plus a sha, the item pruned, and files left in the index for the next
+    // commit to refuse or absorb. Anything the item staged but the pathspec
+    // would not carry is a bug in the scoping above, so say so BEFORE
+    // committing rather than reporting success over it.
+    let commit_pathspec: Vec<String> = commit_args
+        .iter()
+        .skip_while(|a| a.as_str() != "--")
+        .skip(1)
+        .cloned()
+        .collect();
+    let left_behind = staged_paths_left_behind(&commit_pathspec, &staged_after);
+    if !left_behind.is_empty() {
+        if bram_trace_enabled() {
+            append_bram_trace_line(
+                app,
+                "worklist-commit",
+                &format!("op=left-behind count={}", left_behind.len()),
+            );
+        }
+        return worklist_json_error(
+        500,
+        format!(
+            "refusing to commit: {} staged path(s) the approved items declared are not covered by the commit pathspec (e.g. {}). This is a Bram bug, not a policy decision; the index is unchanged.",
+            left_behind.len(),
+            left_behind
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    }
+    if bram_trace_enabled() {
+        append_bram_trace_line(app, "worklist-commit", "op=committing");
+    }
+    let commit_refs: Vec<&str> = commit_args.iter().map(|a| a.as_str()).collect();
+    if let Err(e) = worklist_git_lock_retry(app, &commit_refs) {
+        if index_lock_gave_up(&e) {
+            return worklist_json_error(
+                500,
+                format!(
+                    "git commit failed: {}. Nothing was committed; the items' files are staged, and a retry commits them.",
+                    e.trim()
+                ),
+            );
+        }
+        return worklist_json_error(500, format!("git commit failed: {}", e.trim()));
+    }
+    sha = match git_run(app, &["rev-parse", "HEAD"]) {
+        Ok(s) => s.trim().to_string(),
+        Err(e) => {
+            return worklist_json_error(
+                500,
+                format!("commit created but sha lookup failed: {}", e.trim()),
+            )
+        }
+    };
+    committed_paths = files
+        .iter()
+        .filter(|f| staged_after.contains(f))
+        .cloned()
+        .collect();
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "worklist-commit",
+            &format!("op=committed sha={}", &sha[..sha.len().min(7)]),
+        );
     }
     // issue-410: known as the Worklist's own commit from this instant, so the
     // landed check never reads it as work committed outside the Worklist, even
@@ -97818,9 +105855,8 @@ fn handle_worklist_commit<R: tauri::Runtime>(
 
     // issue-366: the universal backstop. Two no-op shapes are equally the
     // lie — HEAD unmoved (the field case: the prior sha recorded as this
-    // item's commit), and a NEW commit whose tree equals the prior HEAD's (an
-    // interval `commit-tree` over an empty patch mints a fresh sha with no
-    // content). Both are caught by asking git whether the commit actually
+    // item's commit), and a NEW commit whose tree equals the prior HEAD's.
+    // Both are caught by asking git whether the commit actually
     // changed anything: `diff --quiet head_before sha` exits 0 when the trees
     // match. Refuse rather than prune/queue/record; release the claim so the
     // row recovers. (Skipped only for a first-ever commit, where head_before
@@ -97828,14 +105864,6 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     let empty_commit = !head_before.is_empty()
         && (sha == head_before || git_run(app, &["diff", "--quiet", &head_before, &sha]).is_ok());
     if empty_commit {
-        // A new-but-empty commit (sha moved, tree unchanged) can only come
-        // from the interval path's commit-tree/update-ref — the whole-file
-        // path's own is_empty guard fires first — and that path never touched
-        // the worktree or index, so moving the ref back to head_before cleanly
-        // discards the empty commit and leaves no staged residue.
-        if sha != head_before {
-            let _ = worklist_git_lock_retry(app, &["update-ref", "HEAD", &head_before]);
-        }
         if bram_trace_enabled() {
             append_bram_trace_line(app, "worklist-commit", "op=refuse-empty-commit");
         }
@@ -97894,67 +105922,14 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     }
     emit_replayable_signal(app, "git-status-changed");
 
-    // issue-364 residual disclosure: only an interval-staged commit can leave
-    // residue in TRACKED declared files (whole-file staging commits their
-    // entire diff). Diff each declared path against the fresh
-    // HEAD, classify leftovers by attribution, and disclose. A path with
-    // UNOWNED residue means the requesting item's work is probably
-    // incomplete — edited in unclaimed time, so no interval carried it into
-    // the commit — and pruning would orphan it (10fdd12) for a neighbour's
-    // whole-file stage to absorb (bcb2a7e). Such items are RETAINED:
-    // disclosed in the response, auth and claim released exactly as the
-    // prune would have, item left begun-with-changes where the pane's
-    // widened Commit offer is the resume channel.
+    // Declared files that are in no commit: the response names them, and the
+    // item stays on the board (retained) instead of being pruned.
     let mut residual_paths: Vec<serde_json::Value> = Vec::new();
     let mut retained: Vec<String> = Vec::new();
-    if needs_interval_stage {
-        let mut seen: std::collections::BTreeSet<String> = Default::default();
-        for id in &ids {
-            for path in item_files_map.get(id).cloned().unwrap_or_default() {
-                if !seen.insert(path.clone()) {
-                    continue;
-                }
-                let patch = git_run(app, &["diff", "HEAD", "--", &path]).unwrap_or_default();
-                if patch.trim().is_empty() {
-                    continue;
-                }
-                let residual = diff_residual_lines(&patch);
-                // issue-425-retire-replay: classify against membership's
-                // runs, from the gate's own pre-commit partition. Interval
-                // staging never touches the worktree, so present-file line
-                // numbers taken before the commit still hold after it.
-                let runs: Vec<serde_json::Value> = partition
-                    .get(&path)
-                    .map(|b| membership_runs_json(&b.runs))
-                    .unwrap_or_default();
-                let owner = residual_owner_label(&residual, &runs, &begun_outside);
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    &format!("op=residual-disclosed path={} owner={}", path, owner),
-                );
-                if owner == "unowned" {
-                    for rid in &ids {
-                        if item_files_map
-                            .get(rid)
-                            .map_or(false, |fs| fs.contains(&path))
-                            && !retained.contains(rid)
-                        {
-                            retained.push(rid.clone());
-                        }
-                    }
-                }
-                residual_paths.push(serde_json::json!({ "path": path, "owner": owner }));
-            }
-        }
-    }
-    // issue-419: the pass above is blind to a declared file git never
-    // tracked (`git diff HEAD` prints nothing for it), so a new file the
-    // interval path skipped was pruned away silently. Check for declared
-    // paths still untracked after EVERY commit. On the whole-file path
-    // `git add -A` stages new files, so this should never fire there: a
-    // `stage=whole-file` trace line is a tripwire for a new bug. Findings
-    // retain the item exactly as unowned tracked residue does.
+    // issue-419: a declared path git has never tracked is left out of the
+    // commit and, with nothing else to show for it, was pruned away silently.
+    // Check for declared paths still untracked after EVERY commit. `git add -A`
+    // stages new files, so this should rarely fire; findings retain the item.
     if let Some(root) = project_root(Some(app)) {
         let mut declared: Vec<String> = Vec::new();
         for id in &ids {
@@ -97964,18 +105939,13 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 }
             }
         }
-        let stage = if needs_interval_stage {
-            "interval"
-        } else {
-            "whole-file"
-        };
         for path in untracked_declared_paths(&root, &declared) {
             append_bram_trace_line(
                 app,
                 "worklist-commit",
                 &format!(
-                    "op=residual-disclosed path={} owner=unowned untracked=true stage={}",
-                    path, stage
+                    "op=residual-disclosed path={} owner=unowned untracked=true",
+                    path
                 ),
             );
             for rid in &ids {
@@ -98019,30 +105989,30 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // issue-425-gate-routes-by-membership: disclose, don't refuse. A
     // whole-file commit took every line on its paths, including lines
     // membership credits to no item; name them so the agent can say so.
-    // (Interval staging takes only the requested items' own hunks.)
-    if !needs_interval_stage {
-        let taken = membership_unowned_taken(&partition, &committed_paths);
-        if !taken.is_empty() {
-            for (path, a, r) in &taken {
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    &format!(
-                        "op=commit-took-unowned path={} added={} removed={}",
-                        path, a, r
-                    ),
-                );
-            }
-            response["unownedTaken"] = serde_json::Value::Array(
-                taken
-                    .iter()
-                    .map(|(p, a, r)| serde_json::json!({ "path": p, "added": a, "removed": r }))
-                    .collect(),
+    let taken = membership_unowned_taken(&partition, &committed_paths);
+    if !taken.is_empty() {
+        for (path, a, r) in &taken {
+            append_bram_trace_line(
+                app,
+                "worklist-commit",
+                &format!(
+                    "op=commit-took-unowned path={} added={} removed={}",
+                    path, a, r
+                ),
             );
         }
+        response["unownedTaken"] = serde_json::Value::Array(
+            taken
+                .iter()
+                .map(|(p, a, r)| serde_json::json!({ "path": p, "added": a, "removed": r }))
+                .collect(),
+        );
     }
     if !retained.is_empty() {
         response["retained"] = serde_json::json!(retained);
+    }
+    if !skipped_files.is_empty() {
+        response["skipped"] = serde_json::json!(skipped_files);
     }
     if !prune_ids.is_empty() {
         let prune_body = serde_json::json!({
@@ -98066,6 +106036,9 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             }
             if let Some(r) = response.get("retained") {
                 err["retained"] = r.clone();
+            }
+            if let Some(s) = response.get("skipped") {
+                err["skipped"] = s.clone();
             }
             return (
                 status,
@@ -98709,6 +106682,20 @@ mod worklist_authorization_tests {
         // The fixed behavior: the directory covers its contents, nothing left.
         let none = staged_paths_left_behind(&[st("worklist.json"), st("worklist-drafts")], &staged);
         assert!(none.is_empty(), "unexpected leftovers: {none:?}");
+    }
+
+    // commit-reports-skipped-files: only a declared path with nothing staged
+    // under it is reported. A deletion staged before the commit fails `git
+    // add` as unmatched but is committed, so it isn't.
+    #[test]
+    fn worklist_commit_reports_only_paths_left_out() {
+        let unmatched = ids(&[".bram.json", "gone.rs", "dir/"]);
+        let staged = ids(&["gone.rs", "dir/inner.txt", "other.rs"]);
+        assert_eq!(
+            super::skipped_files_left_out(&unmatched, &staged),
+            ids(&[".bram.json"])
+        );
+        assert!(super::skipped_files_left_out(&[], &staged).is_empty());
     }
 
     #[test]
@@ -102347,6 +110334,55 @@ fn opencode_input_delivered(sid: &str, at_ms: i64) {
     }
 }
 
+// esc-strand-missed-arrow-in-message: OpenCode's plugin sees only tool
+// calls, and `session.inbox.delivered` carries the message id, not its text
+// (docs/agent-specimens/opencode/hooks/session.inbox.delivered.json). The
+// delivered message is the session's newest user row in OpenCode's store.
+fn opencode_newest_user_text_in(conn: &rusqlite::Connection, sid: &str) -> Option<String> {
+    let data: String = conn
+        .query_row(
+            "SELECT data FROM session_message WHERE session_id = ?1 AND type = 'user' ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![sid],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let d: serde_json::Value = serde_json::from_str(&data).ok()?;
+    d.get("text").and_then(|v| v.as_str()).map(String::from)
+}
+
+fn opencode_note_delivered_prompt<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str) {
+    let Some(root) = project_root(Some(app)) else {
+        return;
+    };
+    let Some(text) = opencode_open_db().and_then(|c| opencode_newest_user_text_in(&c, sid)) else {
+        return;
+    };
+    note_prompt_for_withdrawn_approval(app, &root, &text, "opencode-inbox-delivered");
+}
+
+// The host-side callers' shared step: check, and trace a withdrawn approval.
+fn note_prompt_for_withdrawn_approval<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    text: &str,
+    source: &str,
+) {
+    if let Some(w) = crate::guard_policy::note_submitted_prompt(root, text, source) {
+        if bram_trace_enabled() {
+            append_bram_trace_line(
+                app,
+                "withdrawn-approval",
+                &format!(
+                    "op=set source={} reason={:?} ids={}",
+                    source,
+                    w.reason,
+                    w.ids.join(",")
+                ),
+            );
+        }
+    }
+}
+
 // opencode-esc-interrupt: what a user Esc does under Claude (pty_menu_clear),
 // done when OpenCode reports the interrupt instead of at the keystroke. The
 // claim clear and H4's fail-closed revocation happen for any interrupt. The
@@ -102376,6 +110412,8 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
         .filter(|(s, _, _)| s == sid)
         .map(|(_, _, input)| input);
     agent_status_emit_finished(app, "opencode", None, None, "opencode-event");
+    token_accounting::sample_opencode_turn_end(app, sid);
+    emit_session_context_changed(app);
     clear_opencode_prompt_claims(app, "opencode-turn-ended", None);
     // search-index-opencode-sessions: no watcher sees OpenCode's database, so
     // a finished turn asks for a sessions pass (which re-exports the changed
@@ -102861,6 +110899,7 @@ fn antigravity_permission_menu(
                     cache_source: None,
                     at_host_ms: None,
                     signature_source: None,
+                    question_count: None,
                 });
             }
         }
@@ -102946,6 +110985,7 @@ fn antigravity_permission_menu(
         cache_source: None,
         at_host_ms: None,
         signature_source: None,
+        question_count: None,
     })
 }
 
@@ -104798,6 +112838,8 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
 ) {
     stop_antigravity_turn_watch();
     agent_status_emit_finished(app, "antigravity", None, None, "osc7501");
+    token_accounting::sample_antigravity_turn_end(app);
+    emit_session_context_changed(app);
     // The finished conversation's transcript has changed; a sessions pass
     // re-projects and indexes it (antigravity-sessions-browser).
     search_index_request(IndexBucket::Sessions);
@@ -105589,7 +113631,10 @@ fn handle_opencode_event<R: tauri::Runtime>(
     }
     match kind.as_str() {
         "session.execution.started" => opencode_turn_started(app, &sid, at_ms),
-        "session.inbox.delivered" => opencode_input_delivered(&sid, at_ms),
+        "session.inbox.delivered" => {
+            opencode_input_delivered(&sid, at_ms);
+            opencode_note_delivered_prompt(app, &sid);
+        }
         "session.execution.succeeded" | "session.execution.failed" => {
             opencode_turn_ended(app, &sid, at_ms)
         }
@@ -106034,6 +114079,156 @@ fn handle_test_drive(path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     }
 }
 
+// ---- loopback-self-probe ---------------------------------------------------
+//
+// tiny_http accepts and reads requests internally, so a request delayed
+// before `handle_http` leaves no trace. A background thread opens a fresh
+// connection to our own loopback every 5 s and times it: connect, first
+// byte, total. Slow probes and failures are traced as `[http] op=self-probe-*`;
+// a heartbeat every 10 minutes says silence means fast, not stopped.
+
+const SELF_PROBE_HEADER: &str = "X-Bram-Probe";
+const SELF_PROBE_INTERVAL_SECS: u64 = 5;
+const SELF_PROBE_TIMEOUT_SECS: u64 = 60;
+const SELF_PROBE_SLOW_MS: u64 = 1000;
+const SELF_PROBE_STARTUP_GRACE_SECS: u64 = 10;
+const SELF_PROBE_HEARTBEAT_SECS: u64 = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeOutcome {
+    Ok {
+        connect_ms: u64,
+        first_byte_ms: u64,
+        total_ms: u64,
+        status: u16,
+    },
+    Fail {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct ProbeStats {
+    n: u64,
+    max_ms: u64,
+}
+
+impl ProbeStats {
+    // Fold one probe in; the trace line it earns, if any (slow or failed).
+    fn record(&mut self, outcome: &ProbeOutcome) -> Option<String> {
+        match outcome {
+            ProbeOutcome::Ok {
+                connect_ms,
+                first_byte_ms,
+                total_ms,
+                status,
+            } => {
+                self.n += 1;
+                self.max_ms = self.max_ms.max(*total_ms);
+                if *total_ms > SELF_PROBE_SLOW_MS {
+                    Some(format!(
+                        "op=self-probe-slow ms={} connectMs={} firstByteMs={} status={}",
+                        total_ms, connect_ms, first_byte_ms, status
+                    ))
+                } else {
+                    None
+                }
+            }
+            ProbeOutcome::Fail { reason } => {
+                self.n += 1;
+                Some(format!("op=self-probe-fail reason={}", reason))
+            }
+        }
+    }
+
+    // The periodic line, then reset. None when no probe ran since the last.
+    fn heartbeat(&mut self) -> Option<String> {
+        if self.n == 0 {
+            return None;
+        }
+        let line = format!("op=self-probe-ok n={} maxMs={}", self.n, self.max_ms);
+        self.n = 0;
+        self.max_ms = 0;
+        Some(line)
+    }
+}
+
+// One probe over a fresh connection. Never panics; errors become `Fail`.
+fn run_self_probe(port: u16) -> ProbeOutcome {
+    let fail = |what: &str, e: &std::io::Error| ProbeOutcome::Fail {
+        reason: format!("{}:{:?}", what, e.kind()),
+    };
+    let timeout = std::time::Duration::from_secs(SELF_PROBE_TIMEOUT_SECS);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let started = std::time::Instant::now();
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(e) => return fail("connect", &e),
+    };
+    let connect_ms = started.elapsed().as_millis() as u64;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = format!(
+        "GET /__inflight HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{}: 1\r\n\r\n",
+        port, SELF_PROBE_HEADER
+    );
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        return fail("write", &e);
+    }
+    let mut first = [0u8; 64];
+    let got = match stream.read(&mut first) {
+        Ok(0) => {
+            return ProbeOutcome::Fail {
+                reason: "closed-before-response".to_string(),
+            }
+        }
+        Ok(n) => n,
+        Err(e) => return fail("read", &e),
+    };
+    let first_byte_ms = started.elapsed().as_millis() as u64;
+    let status = String::from_utf8_lossy(&first[..got])
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut rest = Vec::new();
+    if let Err(e) = stream.read_to_end(&mut rest) {
+        return fail("read", &e);
+    }
+    ProbeOutcome::Ok {
+        connect_ms,
+        first_byte_ms,
+        total_ms: started.elapsed().as_millis() as u64,
+        status,
+    }
+}
+
+fn spawn_self_probe<R: tauri::Runtime>(app: AppHandle<R>, port: u16) {
+    let _ = std::thread::Builder::new()
+        .name("self-probe".to_string())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let mut last_heartbeat = started;
+            let mut stats = ProbeStats::default();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(SELF_PROBE_INTERVAL_SECS));
+                let outcome = run_self_probe(port);
+                let in_grace = started.elapsed().as_secs() < SELF_PROBE_STARTUP_GRACE_SECS;
+                if !(in_grace && matches!(outcome, ProbeOutcome::Fail { .. })) {
+                    if let Some(line) = stats.record(&outcome) {
+                        append_bram_trace_line(&app, "http", &line);
+                    }
+                }
+                if last_heartbeat.elapsed().as_secs() >= SELF_PROBE_HEARTBEAT_SECS {
+                    last_heartbeat = std::time::Instant::now();
+                    if let Some(line) = stats.heartbeat() {
+                        append_bram_trace_line(&app, "http", &line);
+                    }
+                }
+            }
+        });
+}
+
 fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Request) {
     let url = request.url().to_string();
     let method = request.method().as_str().to_uppercase();
@@ -106045,7 +114240,23 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
 
     let route_correlation_id = next_route_correlation_id();
     let route_start = std::time::Instant::now();
-    trace_route_entry(app, &method, path, query, &route_correlation_id);
+    // local-file-links-open-in-browser: the /__open-file token rides in the
+    // query string, so it never reaches the trace.
+    let traced_query = if path == "__open-file" {
+        redact_query_param(query, "t")
+    } else {
+        query.to_string()
+    };
+    // loopback-self-probe: the probe's own requests carry this header and
+    // are answered normally but kept out of [route] tracing, so they add no
+    // line every 5 s.
+    let is_self_probe = request
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv(SELF_PROBE_HEADER) && h.value.as_str().trim() == "1");
+    if !is_self_probe {
+        trace_route_entry(app, &method, path, &traced_query, &route_correlation_id);
+    }
 
     // issue-113-h6: the request Origin drives the CORS response. The agent
     // pane's cross-origin fetches to the loopback send NO Origin (confirmed by
@@ -106102,6 +114313,35 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             "[state-hold] op=refuse-write method={} path=/{} obstacle={}",
             method, path, obstacle
         );
+    }
+
+    // local-file-links-open-in-browser: GET /__open-file streams bytes with its
+    // own headers (Range, Content-Range), which the (status, type, body) route
+    // shape cannot carry, so it answers here and returns. NOT `/__file`: that
+    // older route serves pasted screenshots (no token, ~/.cache/bram allowed),
+    // and answering it here first broke every Transcript screenshot
+    // (open-file-route-stops-shadowing-file, 2026-11-15).
+    if gate_refusal.is_none()
+        && held_refusal.is_none()
+        && path == "__open-file"
+        && (method == "GET" || method == "HEAD")
+    {
+        let range_header: Option<String> = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Range"))
+            .map(|h| h.value.as_str().to_string());
+        let (status, bytes) = serve_file_request(app, request, query, range_header.as_deref());
+        trace_route_exit(
+            app,
+            &method,
+            path,
+            &route_correlation_id,
+            status,
+            bytes as usize,
+            route_start.elapsed().as_millis(),
+        );
+        return;
     }
 
     // POST-only routes (route_request is GET-only).
@@ -106161,6 +114401,15 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_worklist_plan(app, &buf)
         }
+    } else if path == "__worklist/wait" {
+        // item-waiting-on-background-work: see handle_worklist_wait.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            let mut buf = Vec::new();
+            let _ = request.as_reader().read_to_end(&mut buf);
+            handle_worklist_wait(app, &buf)
+        }
     } else if path == "__draft/save" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
@@ -106211,16 +114460,6 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_worklist_clear_landed(app, &buf)
         }
-    } else if path == "__worklist/reanchor" {
-        // gate-names-the-outside-commit-that-strands-an-item: see
-        // handle_worklist_reanchor.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_reanchor(app, &buf)
-        }
     } else if path == "__worklist/reorder" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
@@ -106245,11 +114484,17 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_audit_direct_edit(app, &buf)
         }
-    } else if path == "__pane/flush" {
+    } else if path == "__doorway/stage" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
         } else {
-            handle_pane_flush(app)
+            // doorway-page-context: the optional {"context": …} body.
+            let mut buf = Vec::new();
+            let _ = request
+                .as_reader()
+                .take(DOORWAY_CONTEXT_MAX_BYTES as u64 * 4)
+                .read_to_end(&mut buf);
+            handle_doorway_stage(app, query, &buf)
         }
     } else if path == "__trace/pane" {
         if method != "POST" {
@@ -106301,6 +114546,22 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_agent_subagent_release(app, &buf)
         }
+    } else if path == "__mode" {
+        // freestyle-mode-host (decision 2026-11-22): the first-wake chooser's
+        // Workflow / Freestyle, and the Worklist tab's Switch to workflow.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else if let Some(root) = project_root(Some(app)) {
+            let mut buf = Vec::new();
+            let _ = request.as_reader().read_to_end(&mut buf);
+            handle_mode_choice(app, &root, &buf, unix_now_ms())
+        } else {
+            (
+                409,
+                "application/json; charset=utf-8",
+                b"{\"error\":\"no project root\"}".to_vec(),
+            )
+        }
     } else if path == "__state-dir/decision" {
         // issue-469-mixed-folder-dialog: the banner's Move / Not now.
         if method != "POST" {
@@ -106325,6 +114586,30 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
                 emit_replayable_signal(app, "state-dir-changed");
             }
             out
+        } else {
+            (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            )
+        }
+    } else if path == "__companion-app/propose" {
+        // companion-app-settings: "Propose a change…" stages a request in the
+        // message box.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            handle_companion_app_propose(app)
+        }
+    } else if path == "__launch-run/decision" {
+        // issue-498-launch-run-command: the banner's Allow / Don't allow and
+        // Status's Ask again.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else if let Some(root) = project_root(Some(app)) {
+            let mut buf = Vec::new();
+            let _ = request.as_reader().read_to_end(&mut buf);
+            handle_launch_run_decision(app, &root, &buf)
         } else {
             (
                 500,
@@ -106429,6 +114714,20 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_issue_close_queue_withdraw(app, &buf)
         }
+    } else if path == "__git/init" {
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            handle_git_init(app)
+        }
+    } else if path == "__git/commit" {
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            let mut buf = Vec::new();
+            let _ = request.as_reader().read_to_end(&mut buf);
+            handle_git_commit(app, &buf)
+        }
     } else if path == "__git/pull-rebase" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
@@ -106452,15 +114751,17 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
     };
 
     let body_size = body.len();
-    trace_route_exit(
-        app,
-        &method,
-        path,
-        &route_correlation_id,
-        status,
-        body_size,
-        route_start.elapsed().as_millis(),
-    );
+    if !is_self_probe {
+        trace_route_exit(
+            app,
+            &method,
+            path,
+            &route_correlation_id,
+            status,
+            body_size,
+            route_start.elapsed().as_millis(),
+        );
+    }
 
     let mut response = tiny_http::Response::from_data(body)
         .with_status_code(status)
@@ -106553,19 +114854,35 @@ const STATE_CHANGING_GET_PATHS: &[&str] = &[
 // page's own loopback origin may call them. Hand-kept like its sibling above.
 const READ_ONLY_POST_PATHS: &[&str] = &["query"];
 
+// doorway-stage-a-repo-prompt: POST routes a page this Bram serves may call
+// from its own loopback origin (http://127.0.0.1:<port> or
+// http://localhost:<port>, this port only). Not a same-origin allowance in
+// general: each route here must be safe for any such page to call. The
+// doorway is: a request can only NAME a prompt the repo declared in
+// committed `.bram.json`, and the text is staged in the message box, never
+// sent. Hand-kept like its siblings above.
+const PAGE_ORIGIN_POST_PATHS: &[&str] = &["__doorway/stage"];
+
+fn page_origin_allowed(request_origin: Option<&str>, port: Option<u16>) -> bool {
+    let (Some(origin), Some(port)) = (request_origin, port) else {
+        return false;
+    };
+    let origin = origin.trim().to_ascii_lowercase();
+    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+}
+
 // issue-469-retire-resources step 2: the routes that may still change
 // something while the start is held. None of them writes Bram's state: the
 // hold's own Move / Retry (migrate-relaunch, and Status's decision, which
 // writes the mover's answer into the old folder by its literal name), a
 // self-update (a newer Bram is a way out), the pane's trace (off under a
-// hold), its reload, and the startup-ready signal.
+// hold), and the startup-ready signal.
 const HELD_ALLOWED_PATHS: &[&str] = &[
     "__state-dir/migrate-relaunch",
     "__state-dir/decision",
     "__self-update",
     "__self-update/relaunch",
     "__trace/pane",
-    "__pane/flush",
     "__startup-ready",
 ];
 
@@ -106651,10 +114968,585 @@ fn loopback_gate_refusal(
     if !loopback_host_allowed(request_host, port) {
         return Some("bad-host");
     }
-    if request_changes_state(method, path) && !state_change_origin_allowed(request_origin) {
+    if request_changes_state(method, path)
+        && !state_change_origin_allowed(request_origin)
+        && !(method == "POST"
+            && PAGE_ORIGIN_POST_PATHS.contains(&path)
+            && page_origin_allowed(request_origin, port))
+    {
         return Some("foreign-origin");
     }
     None
+}
+
+// ---- local-file-links-open-in-browser: GET /__open-file --------------------
+//
+// Serves a local file's bytes to the user's browser so a link in the
+// Transcript plays or shows it. Gated three ways: the loopback Host check
+// (above), a per-process token the pane gets from /__app-info (a page in the
+// user's browser cannot guess it), and a scope check on the canonical path.
+
+static FILE_TOKEN: OnceLock<String> = OnceLock::new();
+
+// 32 hex chars from uuid v4, which draws on the OS CSPRNG on every platform.
+fn file_token() -> &'static str {
+    FILE_TOKEN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+fn token_matches(given: &str, expected: &str) -> bool {
+    let (a, b) = (given.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// The query with one parameter's value replaced, for tracing.
+fn redact_query_param(query: &str, name: &str) -> String {
+    let prefix = format!("{}=", name);
+    query
+        .split('&')
+        .map(|pair| {
+            if pair.starts_with(&prefix) {
+                format!("{}<redacted>", prefix)
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+// Fold a path for comparison: `\` to `/`, no `\\?\` prefix, no trailing `/`,
+// and a drive letter lowercased (Windows roots are case-insensitive).
+fn fold_scope_path(p: &str) -> String {
+    let mut s = p.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        if !rest.starts_with("UNC/") {
+            s = rest.to_string();
+        }
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        let lower = (b[0] as char).to_ascii_lowercase();
+        s.replace_range(0..1, &lower.to_string());
+    }
+    s
+}
+
+// The part of `path` below `base`, or None when `path` is not under it.
+fn scope_rest<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+    if path == base {
+        return Some("");
+    }
+    let tail = path.strip_prefix(base)?;
+    if base.ends_with('/') {
+        return Some(tail);
+    }
+    tail.strip_prefix('/')
+}
+
+// Pure scope check over ALREADY-CANONICAL path strings (symlinks and `..`
+// resolved by the caller), so it runs without a filesystem and with Windows
+// spellings on every platform. Allowed: under the project root or the home
+// folder. Refused: the project's `.bram/` state, and any hidden component
+// below the base that matched (~/.ssh, ~/.aws, ~/.config, root/.git).
+fn file_scope_check(path: &str, home: &str, root: &str) -> Result<(), &'static str> {
+    let p = fold_scope_path(path);
+    let h = fold_scope_path(home);
+    let r = fold_scope_path(root);
+    if scope_rest(&p, &format!("{}/.bram", r.trim_end_matches('/'))).is_some() {
+        return Err("bram-state");
+    }
+    let rest = scope_rest(&p, &r)
+        .or_else(|| scope_rest(&p, &h))
+        .ok_or("outside-scope")?;
+    if rest.split('/').any(|c| c.starts_with('.')) {
+        return Err("hidden");
+    }
+    Ok(())
+}
+
+fn path_looks_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with('/')
+        || p.starts_with('\\')
+        || Path::new(p).is_absolute()
+        || (b.len() >= 3 && b[1] == b':' && b[0].is_ascii_alphabetic())
+}
+
+// Windows request spellings the OS can't canonicalize: the Git Bash form
+// `/c/Users/..` and the slash-led drive `/C:/..` both become `C:/..`. Backs
+// developing-bram.md's Paths rule ("accept the Git Bash spelling
+// `/c/Users/...` as `C:/Users/...`"). Elsewhere `/c/..` is a real path.
+fn fold_windows_request_path(requested: &str) -> String {
+    if !cfg!(windows) {
+        return requested.to_string();
+    }
+    let b = requested.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        if b[2] == b'/' {
+            return format!("{}:{}", drive, &requested[2..]);
+        }
+        if b.len() >= 4 && b[2] == b':' && (b[3] == b'/' || b[3] == b'\\') {
+            return format!("{}:{}", drive, &requested[3..]);
+        }
+    }
+    requested.to_string()
+}
+
+// Canonicalize the request and apply the scope check. Err is (status, reason).
+fn resolve_file_request(
+    requested: &str,
+    home: Option<&Path>,
+    root: &Path,
+) -> Result<PathBuf, (u16, &'static str)> {
+    let folded = fold_windows_request_path(requested);
+    let requested = folded.as_str();
+    if requested.is_empty() || !path_looks_absolute(requested) {
+        return Err((400, "not-absolute"));
+    }
+    let canon = std::fs::canonicalize(requested)
+        .map(strip_unc_prefix)
+        .map_err(|_| (404, "not-found"))?;
+    let canon_root =
+        strip_unc_prefix(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let canon_home = home
+        .map(|h| strip_unc_prefix(std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf())));
+    let home_s = canon_home
+        .as_ref()
+        .map(|h| h.to_string_lossy().into_owned())
+        // No home known: only the project root is in scope.
+        .unwrap_or_else(|| canon_root.to_string_lossy().into_owned());
+    file_scope_check(
+        &canon.to_string_lossy(),
+        &home_s,
+        &canon_root.to_string_lossy(),
+    )
+    .map_err(|reason| (403, reason))?;
+    if !canon.is_file() {
+        return Err((404, "not-a-file"));
+    }
+    Ok(canon)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+    // No usable Range header: serve the whole body (200).
+    Full,
+    // Inclusive byte offsets (206).
+    Partial { start: u64, end: u64 },
+    // 416.
+    Unsatisfiable,
+}
+
+// A single `bytes=a-b`, `a-` or `-n`. A malformed or multi-range header is
+// ignored (RFC 9110: a server may ignore Range), so it yields Full.
+fn parse_byte_range(header: Option<&str>, len: u64) -> ByteRange {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+        return ByteRange::Full;
+    };
+    if spec.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((a, b)) = spec.trim().split_once('-') else {
+        return ByteRange::Full;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        let Ok(n) = b.parse::<u64>() else {
+            return ByteRange::Full;
+        };
+        if n == 0 || len == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Partial {
+            start: len.saturating_sub(n),
+            end: len - 1,
+        };
+    }
+    let Ok(start) = a.parse::<u64>() else {
+        return ByteRange::Full;
+    };
+    let end = if b.is_empty() {
+        u64::MAX
+    } else {
+        match b.parse::<u64>() {
+            Ok(e) => e,
+            Err(_) => return ByteRange::Full,
+        }
+    };
+    if end < start {
+        return ByteRange::Full;
+    }
+    if start >= len {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Partial {
+        start,
+        end: end.min(len - 1),
+    }
+}
+
+fn file_content_type(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "m4a" => "audio/mp4",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "md" | "markdown" | "txt" | "log" | "json" | "jsonl" | "rs" | "js" | "mjs" | "ts"
+        | "tsx" | "jsx" | "py" | "sh" | "toml" | "yaml" | "yml" | "css" | "xml" | "csv"
+        | "xmlui" | "xs" | "c" | "h" | "cpp" | "go" | "java" | "rb" | "sql" | "ini" | "cfg" => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+fn http_header(name: &str, value: &str) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes())
+        .unwrap_or_else(|_| tiny_http::Header::from_bytes(&b"X-Bram"[..], &b"1"[..]).unwrap())
+}
+
+// Answers GET/HEAD /__open-file and returns (status, body bytes) for the route
+// trace. Reads only the requested byte range from disk.
+fn serve_file_request<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    request: tiny_http::Request,
+    query: &str,
+    range_header: Option<&str>,
+) -> (u16, u64) {
+    use std::io::{Seek, SeekFrom};
+    let mut file_path = String::new();
+    let mut token = String::new();
+    for pair in query.split('&') {
+        if let Some(enc) = pair.strip_prefix("path=") {
+            file_path = percent_decode(enc);
+        } else if let Some(enc) = pair.strip_prefix("t=") {
+            token = percent_decode(enc);
+        }
+    }
+    let refuse = |request: tiny_http::Request, status: u16, reason: &str| -> (u16, u64) {
+        append_bram_trace_line(
+            app,
+            "file-serve",
+            &format!(
+                "op=refuse reason={} status={} path={}",
+                reason, status, file_path
+            ),
+        );
+        let body = format!("refused: {}", reason).into_bytes();
+        let n = body.len() as u64;
+        let _ = request.respond(
+            tiny_http::Response::from_data(body)
+                .with_status_code(status)
+                .with_header(http_header("Content-Type", "text/plain; charset=utf-8"))
+                .with_header(http_header("Cache-Control", "no-store")),
+        );
+        (status, n)
+    };
+    if !token_matches(&token, file_token()) {
+        return refuse(request, 403, "bad-token");
+    }
+    let root = project_root(Some(app)).unwrap_or_else(|| PathBuf::from("."));
+    let canon = match resolve_file_request(&file_path, home_dir().as_deref(), &root) {
+        Ok(p) => p,
+        Err((status, reason)) => return refuse(request, status, reason),
+    };
+    let shown = canon.to_string_lossy().into_owned();
+    let mut file = match std::fs::File::open(&canon) {
+        Ok(f) => f,
+        Err(_) => return refuse(request, 404, "open-failed"),
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let content_type = file_content_type(&shown);
+    let mut headers = vec![
+        http_header("Content-Type", content_type),
+        http_header("Accept-Ranges", "bytes"),
+        http_header("Cache-Control", "no-store"),
+        http_header("X-Content-Type-Options", "nosniff"),
+    ];
+    // A file's own scripts must not run with this origin's reach.
+    if content_type.starts_with("text/html") || content_type == "image/svg+xml" {
+        headers.push(http_header("Content-Security-Policy", "sandbox"));
+    }
+    let (status, start, count) = match parse_byte_range(range_header, len) {
+        ByteRange::Full => (200u16, 0u64, len),
+        ByteRange::Partial { start, end } => {
+            headers.push(http_header(
+                "Content-Range",
+                &format!("bytes {}-{}/{}", start, end, len),
+            ));
+            (206, start, end - start + 1)
+        }
+        ByteRange::Unsatisfiable => {
+            append_bram_trace_line(
+                app,
+                "file-serve",
+                &format!("op=serve path={} status=416 bytes=0", shown),
+            );
+            let _ = request.respond(
+                tiny_http::Response::from_data(Vec::<u8>::new())
+                    .with_status_code(416)
+                    .with_header(http_header("Content-Range", &format!("bytes */{}", len)))
+                    .with_header(http_header("Cache-Control", "no-store")),
+            );
+            return (416, 0);
+        }
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return refuse(request, 500, "seek-failed");
+    }
+    append_bram_trace_line(
+        app,
+        "file-serve",
+        &format!("op=serve path={} status={} bytes={}", shown, status, count),
+    );
+    let reader: Box<dyn Read + Send> = Box::new(file.take(count));
+    let response = tiny_http::Response::new(
+        tiny_http::StatusCode(status),
+        headers,
+        reader,
+        Some(count as usize),
+        None,
+    );
+    let _ = request.respond(response);
+    (status, count)
+}
+
+#[cfg(test)]
+mod file_serve_tests {
+    use super::{
+        file_content_type, file_scope_check, file_token, fold_windows_request_path,
+        parse_byte_range, redact_query_param, resolve_file_request, token_matches, ByteRange,
+    };
+    use std::path::Path;
+
+    const H: &str = "/Users/jon";
+    const R: &str = "/Users/jon/bram";
+
+    #[test]
+    fn scope_allows_home_and_project() {
+        assert_eq!(
+            file_scope_check("/Users/jon/bram-studio/media/take-3.mp4", H, R),
+            Ok(())
+        );
+        assert_eq!(
+            file_scope_check("/Users/jon/Desktop/handoff.md", H, R),
+            Ok(())
+        );
+        assert_eq!(file_scope_check("/Users/jon/bram/docs/a.md", H, R), Ok(()));
+        // Root outside home is allowed too.
+        assert_eq!(file_scope_check("/srv/proj/a.txt", H, "/srv/proj"), Ok(()));
+    }
+
+    #[test]
+    fn scope_refuses_outside_hidden_and_state() {
+        assert_eq!(file_scope_check("/etc/passwd", H, R), Err("outside-scope"));
+        assert_eq!(
+            file_scope_check("/Users/jonathan/x", H, R),
+            Err("outside-scope")
+        );
+        assert_eq!(
+            file_scope_check("/Users/jon/.ssh/id_rsa", H, R),
+            Err("hidden")
+        );
+        assert_eq!(
+            file_scope_check("/Users/jon/.aws/credentials", H, R),
+            Err("hidden")
+        );
+        assert_eq!(
+            file_scope_check("/Users/jon/.config/x/y", H, R),
+            Err("hidden")
+        );
+        assert_eq!(
+            file_scope_check("/Users/jon/docs/.env", H, R),
+            Err("hidden")
+        );
+        assert_eq!(
+            file_scope_check("/Users/jon/bram/.git/config", H, R),
+            Err("hidden")
+        );
+        assert_eq!(
+            file_scope_check("/Users/jon/bram/.bram/worklist.json", H, R),
+            Err("bram-state")
+        );
+        assert_eq!(
+            file_scope_check("/srv/proj/.bram/x", H, "/srv/proj"),
+            Err("bram-state")
+        );
+    }
+
+    #[test]
+    fn scope_project_under_hidden_home_dir_is_allowed() {
+        // The root's own dotted ancestors are not "below" the root.
+        assert_eq!(
+            file_scope_check("/Users/jon/.local/proj/a.md", H, "/Users/jon/.local/proj"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn scope_windows_spellings() {
+        let (h, r) = (r"C:\Users\jon", r"C:\Users\jon\bram");
+        assert_eq!(file_scope_check(r"C:\Users\jon\Desktop\a.md", h, r), Ok(()));
+        assert_eq!(
+            file_scope_check("c:/users-not/x", h, r),
+            Err("outside-scope")
+        );
+        assert_eq!(file_scope_check(r"c:\Users\jon\Desktop\a.md", h, r), Ok(()));
+        assert_eq!(
+            file_scope_check(r"\\?\C:\Users\jon\Desktop\a.md", h, r),
+            Ok(())
+        );
+        assert_eq!(
+            file_scope_check(r"C:\Users\jon\.ssh\id_rsa", h, r),
+            Err("hidden")
+        );
+        assert_eq!(
+            file_scope_check(r"C:\Users\jon\bram\.bram\worklist.json", h, r),
+            Err("bram-state")
+        );
+        assert_eq!(
+            file_scope_check(r"D:\other\a.md", h, r),
+            Err("outside-scope")
+        );
+        assert_eq!(file_scope_check(r"C:\Users\jon", h, r), Ok(()));
+    }
+
+    #[test]
+    fn fold_windows_request_path_spellings() {
+        for same in ["/Users/x/y.md", r"C:\x\y", "", r"\server\share"] {
+            assert_eq!(fold_windows_request_path(same), same);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                fold_windows_request_path("/c/Users/jon/x"),
+                "C:/Users/jon/x"
+            );
+            assert_eq!(
+                fold_windows_request_path("/C:/Users/jon/x"),
+                "C:/Users/jon/x"
+            );
+            assert_eq!(fold_windows_request_path(r"/c:\x"), r"C:\x");
+            assert_eq!(fold_windows_request_path("/d/x"), "D:/x");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            fold_windows_request_path("/c/Users/jon/x"),
+            "/c/Users/jon/x"
+        );
+    }
+
+    #[test]
+    fn resolve_collapses_traversal_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("bram-file-scope-{}", std::process::id()));
+        let home = base.join("home");
+        let root = home.join("proj");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join(".bram")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("a.txt"), "hi").unwrap();
+        std::fs::write(root.join(".bram/w.json"), "{}").unwrap();
+        std::fs::write(home.join(".ssh/id"), "k").unwrap();
+        std::fs::write(outside.join("s.txt"), "s").unwrap();
+        let r = |p: &Path| resolve_file_request(&p.to_string_lossy(), Some(&home), &root);
+        assert!(r(&root.join("a.txt")).is_ok());
+        // `..` out of the project into a hidden home folder.
+        assert_eq!(r(&root.join("../.ssh/id")), Err((403, "hidden")));
+        assert_eq!(r(&root.join(".bram/w.json")), Err((403, "bram-state")));
+        assert_eq!(r(&outside.join("s.txt")), Err((403, "outside-scope")));
+        assert_eq!(r(&root.join("missing.txt")), Err((404, "not-found")));
+        assert_eq!(r(&root), Err((404, "not-a-file")));
+        assert_eq!(
+            resolve_file_request("relative/a.txt", Some(&home), &root),
+            Err((400, "not-absolute"))
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("s.txt"), root.join("link.txt")).unwrap();
+            assert_eq!(r(&root.join("link.txt")), Err((403, "outside-scope")));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn range_parsing() {
+        let p = |h: &str, len| parse_byte_range(Some(h), len);
+        assert_eq!(parse_byte_range(None, 100), ByteRange::Full);
+        assert_eq!(p("bytes=0-9", 100), ByteRange::Partial { start: 0, end: 9 });
+        assert_eq!(
+            p("bytes=10-", 100),
+            ByteRange::Partial { start: 10, end: 99 }
+        );
+        assert_eq!(
+            p("bytes=-20", 100),
+            ByteRange::Partial { start: 80, end: 99 }
+        );
+        assert_eq!(
+            p("bytes=-500", 100),
+            ByteRange::Partial { start: 0, end: 99 }
+        );
+        assert_eq!(
+            p("bytes=50-5000", 100),
+            ByteRange::Partial { start: 50, end: 99 }
+        );
+        assert_eq!(p("bytes=100-", 100), ByteRange::Unsatisfiable);
+        assert_eq!(p("bytes=200-300", 100), ByteRange::Unsatisfiable);
+        assert_eq!(p("bytes=-0", 100), ByteRange::Unsatisfiable);
+        assert_eq!(p("bytes=0-", 0), ByteRange::Unsatisfiable);
+        // Ignored: wrong unit, multi-range, garbage, reversed.
+        assert_eq!(p("items=0-5", 100), ByteRange::Full);
+        assert_eq!(p("bytes=0-5,10-15", 100), ByteRange::Full);
+        assert_eq!(p("bytes=abc", 100), ByteRange::Full);
+        assert_eq!(p("bytes=x-5", 100), ByteRange::Full);
+        assert_eq!(p("bytes=9-3", 100), ByteRange::Full);
+    }
+
+    #[test]
+    fn content_types_and_token() {
+        assert_eq!(file_content_type("/a/take.MP4"), "video/mp4");
+        assert_eq!(file_content_type("/a/x.m4a"), "audio/mp4");
+        assert_eq!(file_content_type("/a/x.md"), "text/plain; charset=utf-8");
+        assert_eq!(file_content_type("/a/x.html"), "text/html; charset=utf-8");
+        assert_eq!(file_content_type("C:\\a\\x.svg"), "image/svg+xml");
+        assert_eq!(file_content_type("/a/x.bin"), "application/octet-stream");
+        assert_eq!(file_content_type("/a/noext"), "application/octet-stream");
+        let t = file_token();
+        assert_eq!(t.len(), 32);
+        assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(token_matches(t, t));
+        assert!(!token_matches("", t));
+        assert!(!token_matches("nope", t));
+    }
+
+    #[test]
+    fn token_is_redacted_for_trace() {
+        assert_eq!(
+            redact_query_param("path=%2Fa&t=deadbeef", "t"),
+            "path=%2Fa&t=<redacted>"
+        );
+        assert_eq!(redact_query_param("path=%2Ft", "t"), "path=%2Ft");
+    }
 }
 
 #[cfg(test)]
@@ -106758,6 +115650,46 @@ mod cors_origin_tests {
         assert_eq!(
             loopback_gate_refusal("GET", "__enhance/run", Some("http://127.0.0.1:57373"), h, p),
             Some("foreign-origin")
+        );
+        // doorway-stage-a-repo-prompt: the doorway accepts this Bram's own
+        // page origin, at this port only; nothing else widens.
+        for own in ["http://127.0.0.1:5000", "http://localhost:5000"] {
+            assert_eq!(
+                loopback_gate_refusal("POST", "__doorway/stage", Some(own), h, p),
+                None,
+                "{own}"
+            );
+        }
+        for other in [
+            "http://127.0.0.1:5001",
+            "http://localhost:57373",
+            "https://127.0.0.1:5000",
+            "https://evil.example",
+            "bramapp://localhost",
+            "http://bramapp.localhost",
+            "null",
+            "",
+        ] {
+            assert_eq!(
+                loopback_gate_refusal("POST", "__doorway/stage", Some(other), h, p),
+                Some("foreign-origin"),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            loopback_gate_refusal(
+                "POST",
+                "__worklist/reorder",
+                Some("http://127.0.0.1:5000"),
+                h,
+                p
+            ),
+            Some("foreign-origin"),
+            "the page origin opens only the doorway"
+        );
+        assert_eq!(
+            loopback_gate_refusal("POST", "__doorway/stage", None, h, p),
+            None
         );
         // legitimate
         assert_eq!(
@@ -107290,6 +116222,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(AppState::default())
+        .manage(SubagentSpineState::default())
         .manage(WhisperState::default())
         .manage(SpawnedServerState::default())
         .manage(ActiveProjectState(Mutex::new(initial_proj)))
@@ -107388,7 +116321,6 @@ pub fn run() {
                 (lines, state_migrate_moved(&outcome))
             });
             set_shell_window_title(app.handle());
-            set_shell_dock_badge(app.handle());
             // issue-414: --minimized / --open-app, or .bram.json "launch".
             apply_launch_options(app.handle(), startup_project_root.as_deref());
             let previous_port = startup_project_root
@@ -107463,6 +116395,9 @@ pub fn run() {
             trace_whisper_env(app.handle());
             // issue-230 unified search: background Claude-session indexer.
             start_search_indexer(app.handle().clone());
+            // issue-498-launch-run-command: the repo's launch command, if
+            // it has one and the user allowed it here.
+            start_launch_run_at_launch(app.handle());
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     app.handle(),
@@ -107481,6 +116416,7 @@ pub fn run() {
             if state_writable {
                 cleanup_stale_inflight_claim(app.handle());
                 cleanup_stale_turn_context(app.handle());
+                cleanup_stale_worklist_wait(app.handle());
                 // Remove any stale Codex lifecycle intent/result files from a
                 // prior session. Refs #130.
                 cleanup_stale_worklist_intent(app.handle());
@@ -107488,6 +116424,7 @@ pub fn run() {
             // Windows self-update leaves renamed-aside *.exe.old files
             // (clickable-update-from-banner); delete them best-effort.
             cleanup_self_update_leftovers();
+            cleanup_self_update_path_entries(app.handle());
             // warn-when-git-toplevel-above-root: name the enclosing-repo
             // condition once at startup, at the cause (the same family as
             // nestedUnder / strayHomeScaffold). The pane banner keys off
@@ -107650,6 +116587,7 @@ pub fn run() {
                     std::thread::spawn(move || handle_http(&app, request));
                 }
             });
+            spawn_self_probe(app.handle().clone(), port);
             // Publish the loopback port only after the accept loop is
             // actually serving HTTP, and preserve a live same-project owner.
             // Leave the old files in place until this decision: deleting them
@@ -107681,11 +116619,18 @@ pub fn run() {
                         proj.display()
                     );
                 } else if wait_for_loopback_http(port, 5000) {
-                    let publication = git_dir_path(app.handle())
-                        .ok_or_else(|| "could not resolve this project's git directory".to_string())
-                        .and_then(|git_dir| {
-                            publish_bram_port_files(proj, &git_dir, port, started_at_ms)
-                        });
+                    // freestyle-mode-host (decision 2026-11-22): a folder with
+                    // no git directory keeps the owner lock in Bram's own
+                    // state folder instead (the lock is per worktree only so
+                    // worktrees don't share it; a bare folder has none).
+                    let lock_dir = git_dir_path(app.handle()).unwrap_or_else(|| {
+                        resource_relative_path(proj, "bram-port.lock")
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| proj.join(BRAM_STATE_DIR_NEW))
+                    });
+                    let publication =
+                        publish_bram_port_files(proj, &lock_dir, port, started_at_ms);
                     let detail = match publication {
                         Ok(None) => format!(
                             "op=publish port={} pid={} started_at_ms={}",
@@ -107752,7 +116697,13 @@ pub fn run() {
             // containing roots (not the file — the file rotates per session
             // and may not exist at startup) so the tools pane can refetch
             // immediately instead of waiting on fallback polling.
-            let claude_sessions_dir = claude_sessions_dir(&app.handle()).ok();
+            // claude-session-dir-dotted-and-late: keep `found` too. When the
+            // lookup only guessed, the loop below adopts the real leaf when it
+            // appears, instead of treating this project's own session as
+            // foreign until a relaunch.
+            let claude_lookup = claude_sessions_dir_lookup(&app.handle()).ok();
+            let claude_dir_found = claude_lookup.as_ref().map_or(false, |l| l.found);
+            let claude_sessions_dir = claude_lookup.map(|l| l.chosen);
             let codex_sessions_dir = home_dir().map(|h| h.join(".codex").join("sessions"));
             // #212 trace: record the session dirs the watcher resolved at
             // startup. `claude=unresolved` (or a path that doesn't match where
@@ -107842,6 +116793,7 @@ pub fn run() {
             }
             let app_handle = app.handle().clone();
             start_codex_session_poll_fallback(app_handle.clone());
+            start_subagent_spine_tick(app_handle.clone());
             start_claude_turn_stats_poll(app_handle.clone());
             start_git_head_watch(app_handle.clone());
             // membership-precomputed-off-the-render-path: one attempt at
@@ -108020,6 +116972,15 @@ pub fn run() {
                 let claude_sessions_parent: Option<std::path::PathBuf> = claude_sessions_dir
                     .as_ref()
                     .and_then(|sd| sd.parent().map(|p| p.to_path_buf()));
+                // claude-session-dir-dotted-and-late: the leaf can be adopted
+                // once, while the startup lookup only guessed.
+                let mut claude_sessions_dir = claude_sessions_dir;
+                let mut claude_dir_found = claude_dir_found;
+                let claude_project_path =
+                    strip_unc_prefix(proj_root_path.canonicalize().unwrap_or_else(|_| proj_root_path.clone()));
+                let claude_project_cwd = canonical_path_string(&claude_project_path);
+                let mut claude_foreign_leaves: std::collections::HashSet<std::path::PathBuf> =
+                    std::collections::HashSet::new();
                 use std::sync::mpsc::RecvTimeoutError;
                 loop {
                     let res = rx.recv_timeout(Duration::from_millis(100));
@@ -108070,9 +117031,17 @@ pub fn run() {
                     // session-activity emits once the append burst has quieted.
                     if let Some(since) = pending_session_emit_since {
                         if since.elapsed() >= session_emit_debounce {
+                            // subagent-state-spine: a subagent write or a
+                            // parent append (its notices) may move a row;
+                            // the spine decides and emits only on change.
+                            let spine_input =
+                                pending_subagents_emit || !pending_session_emit_paths.is_empty();
                             if pending_subagents_emit {
                                 emit_replayable_signal(&app_handle, "subagents-changed");
                                 pending_subagents_emit = false;
+                            }
+                            if spine_input {
+                                refresh_subagent_spine(&app_handle, "watcher");
                             }
                             if !pending_session_emit_paths.is_empty() {
                                 emit_talk_session_changed_for_path_providers(
@@ -108093,6 +117062,43 @@ pub fn run() {
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
+                    // claude-session-dir-dotted-and-late: while the startup
+                    // lookup only guessed, adopt this project's real leaf
+                    // the first time an event lands in it, then handle that
+                    // event as our own below. Once found, the leaf stays put.
+                    if !claude_dir_found {
+                        if let Some(parent) = claude_sessions_parent.as_ref() {
+                            let adopted = event.paths.iter().find_map(|p| {
+                                claude_adopt_leaf(
+                                    parent,
+                                    &claude_project_path,
+                                    &claude_project_cwd,
+                                    p,
+                                    &mut claude_foreign_leaves,
+                                )
+                            });
+                            if let Some(leaf) = adopted {
+                                // `appeared`: the guess was right and the
+                                // folder now exists. `adopted`: a different
+                                // folder turned out to be ours.
+                                let line = if claude_sessions_dir.as_ref() == Some(&leaf) {
+                                    format!("op=session-dir-appeared path={}", leaf.display())
+                                } else {
+                                    format!(
+                                        "op=session-dir-adopted from={} to={}",
+                                        claude_sessions_dir
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| "unresolved".to_string()),
+                                        leaf.display()
+                                    )
+                                };
+                                append_bram_trace_line(&app_handle, "watcher", &line);
+                                claude_sessions_dir = Some(leaf);
+                                claude_dir_found = true;
+                            }
+                        }
+                    }
                     let state_dir_name = bram_state_dir_name(&proj_root_path);
                     let in_ignored_dir = |p: &std::path::Path| {
                         let igs = [".git", "target", "node_modules", state_dir_name];
@@ -108217,6 +117223,16 @@ pub fn run() {
                                 &format!("path={} change={} dedup=false", rel, change),
                             );
                         }
+                    }
+
+                    // On Linux, inotify reports every open and read as an Access event; FSEvents
+                    // (macOS) and ReadDirectoryChangesW (Windows) never do. Dispatching on Access
+                    // loops: a status refresh reads a file, the read is an event, the event
+                    // triggers a refresh. #511. A write that ends in Access(Close(Write)) has
+                    // already produced its Modify event, so nothing real is lost.
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        trace_dispatch("skip", &[("reason", "access".to_string())]);
+                        continue;
                     }
 
                     if bram_trace_enabled() {
@@ -108402,8 +117418,22 @@ pub fn run() {
                             .as_ref()
                             .map_or(false, |ah| p.starts_with(ah));
                         let in_bram_dir = bram_dir.as_ref().map_or(false, |bd| p.starts_with(bd));
+                        // pane-follow-ups-from-harness-narrative: the status
+                        // also reads Antigravity's hook group and rules and
+                        // OpenCode's plugin and config, but a change there
+                        // never reached the pane (the harness's
+                        // antigravity_reasons flipped antigravityNeedsSetup
+                        // with no banner, 2026-11-22).
+                        let in_agents_dir = p.components().any(|c| c.as_os_str() == ".agents");
+                        let in_opencode_dir = p.components().any(|c| c.as_os_str() == ".opencode");
                         name == "CLAUDE.md"
                             || name == "AGENTS.md"
+                            || (in_agents_dir
+                                && (name == "hooks.json"
+                                    || p.components().any(|c| c.as_os_str() == "rules")))
+                            || (in_opencode_dir
+                                && (name == "opencode.json"
+                                    || p.components().any(|c| c.as_os_str() == "plugins")))
                             || (in_claude_dir
                                 && (name == "settings.json"
                                     || name == "settings.local.json"
@@ -108735,6 +117765,11 @@ pub fn run() {
             // loop without ExitRequested or a traced window destruction, so
             // the last event, Exit, runs the same idempotent cleanup.
             tauri::RunEvent::Exit => shutdown_children(app, "exit"),
+            // issue-403-dock-badge: on Ready, not in setup. In dev builds
+            // Tauri sets its own Dock icon on Ready (tauri-2.11.0
+            // src/app.rs:2556) before calling this handler, which replaced an
+            // icon drawn during setup. Drawing here lands on top.
+            tauri::RunEvent::Ready => set_shell_dock_badge(app),
             _ => {}
         });
 }
@@ -109740,7 +118775,7 @@ mod claim_interval_tests {
 
 #[cfg(test)]
 mod claim_interval_prune_tests {
-    use super::{claim_intervals_partition, GhostOwnerIndex};
+    use super::{claim_intervals_partition, prune_store_then_refs, PruneStoreOutcome};
     use serde_json::json;
     use std::collections::HashSet;
 
@@ -109749,6 +118784,60 @@ mod claim_interval_prune_tests {
     }
     fn live(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("bram-prune493-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn failed_store_write_deletes_no_ref() {
+        let d = tmp_dir("fail");
+        // Parent directory does not exist, so the temp write fails.
+        let sidecar = d.join("missing").join(".claim-intervals.json");
+        let mut doc = json!({"intervals": [rec("refs/a", &["A"]), rec("refs/b", &["B"])]});
+        let keep = vec![rec("refs/a", &["A"])];
+        let retire = vec!["refs/b".to_string()];
+        let mut calls = Vec::new();
+        let out = prune_store_then_refs(&sidecar, &mut doc, &keep, &retire, |r| {
+            calls.push(r.to_string());
+            true
+        });
+        assert_eq!(out, PruneStoreOutcome::StoreWriteFailed);
+        assert!(calls.is_empty(), "no ref may be deleted: {calls:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refs_are_deleted_only_after_the_store_holds_keep() {
+        let d = tmp_dir("ok");
+        let sidecar = d.join(".claim-intervals.json");
+        let mut doc = json!({"intervals": [rec("refs/a", &["A"]), rec("refs/b", &["B"])]});
+        let keep = vec![rec("refs/a", &["A"])];
+        let retire = vec!["refs/b".to_string(), "refs/c".to_string()];
+        let mut seen_in_store = Vec::new();
+        let out = prune_store_then_refs(&sidecar, &mut doc, &keep, &retire, |r| {
+            let on_disk: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+            seen_in_store.push(on_disk["intervals"].as_array().unwrap().len());
+            r != "refs/c"
+        });
+        assert_eq!(
+            seen_in_store,
+            vec![1, 1],
+            "store held keep before each delete"
+        );
+        assert_eq!(
+            out,
+            PruneStoreOutcome::Pruned {
+                deleted: vec!["refs/b".to_string()],
+                failed: vec!["refs/c".to_string()],
+            }
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     // The hazard the rule exists for: r2 begins B's interval but ENDS A's, so
@@ -109835,42 +118924,10 @@ mod claim_interval_prune_tests {
         assert!(retire.is_empty());
         assert_eq!(keep.len(), 1);
     }
-
-    fn ghost_idx(live: &[&str]) -> GhostOwnerIndex {
-        GhostOwnerIndex {
-            live: live.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn live_owner_passes_through_untouched() {
-        let idx = ghost_idx(&["A"]);
-        assert_eq!(idx.strip_ghost(Some("A".into())), (Some("A".into()), None));
-        assert_eq!(idx.strip_ghost(None), (None, None));
-    }
-
-    // ghost-reassignment-inflates-totals: a departed owner strips to unowned
-    // EVERYWHERE — never reassigned to a surviving item. Both cleverer
-    // resolutions lied in production the day they shipped: stale ghost
-    // patches broke staging ("patch does not apply" ×3), and display-only
-    // reassignment inflated a survivor's totals with already-committed
-    // content (+802 against a true ~+290).
-    #[test]
-    fn ghost_strips_to_unowned() {
-        let idx = ghost_idx(&["B"]);
-        assert_eq!(
-            idx.strip_ghost(Some("dead".into())),
-            (None, Some("dead".into()))
-        );
-    }
 }
 
 #[cfg(test)]
 mod claim_attribution_tests {
-    use super::{
-        item_joint_with, membership_joint_owners, membership_joint_refusal, MembershipPathBuckets,
-    };
-
     // joint-interval-files-disambiguation: per-(interval, path) resolution.
     #[test]
     fn joint_interval_resolves_by_sole_declarer_and_stays_joint_otherwise() {
@@ -109915,125 +118972,6 @@ mod claim_attribution_tests {
             resolve_interval_path_owner(&ids[..1], "anything.txt", &declared),
             IntervalPathOwner::Single(ref s) if s == "a"
         ));
-    }
-
-    // avoid-futile-joint-commit: joint_owners_from_runs / item_joint_with feed
-    // both the board's `jointWith` field and (indirectly, same logic) the
-    // commit-time op=refuse-joint-interval refusal, so this pins the shape
-    // both depend on: a path with an itemIds run ties its members together,
-    // a path with a plain itemId run ties nobody, and an item's jointWith
-    // never mentions a path it doesn't itself declare.
-    // issue-432: the same-click joint refusal reads membership. Builds a
-    // one-path partition from (members, lines) entries.
-    fn joint_partition(
-        entries: &[(&[&str], (usize, usize))],
-    ) -> std::collections::BTreeMap<String, MembershipPathBuckets> {
-        let mut m = MembershipPathBuckets::default();
-        for (members, counts) in entries {
-            let key: Vec<String> = members.iter().map(|s| s.to_string()).collect();
-            m.owners.extend(key.iter().cloned());
-            m.per_item.insert(key, *counts);
-        }
-        let mut p = std::collections::BTreeMap::new();
-        p.insert("Globals.xs".to_string(), m);
-        p
-    }
-
-    fn set(ids: &[&str]) -> std::collections::HashSet<String> {
-        ids.iter().map(|s| s.to_string()).collect()
-    }
-
-    fn strs(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn joint_refusal_ignores_a_replay_only_partner_issue_432() {
-        // #432: membership credits Globals.xs to spec-token-terms alone; the
-        // replay's stale one-member joint [revendor] has no counterpart here.
-        let p = joint_partition(&[(&["spec-token-terms"], (5, 1))]);
-        assert_eq!(
-            membership_joint_refusal(
-                &p,
-                "Globals.xs",
-                &strs(&["spec-token-terms"]),
-                &set(&["revendor-xmlui-runtime"]),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn joint_refusal_fires_for_a_requested_member_with_a_begun_partner() {
-        // criterion 6 / #356: committing one member of a same-click joint alone.
-        let p = joint_partition(&[(&["a", "b"], (3, 0))]);
-        assert_eq!(
-            membership_joint_refusal(&p, "Globals.xs", &strs(&["a"]), &set(&["b"])),
-            Some(strs(&["a", "b"]))
-        );
-        // Committing the whole joint set together is fine.
-        assert_eq!(
-            membership_joint_refusal(&p, "Globals.xs", &strs(&["a", "b"]), &set(&[])),
-            None
-        );
-    }
-
-    #[test]
-    fn joint_refusal_skips_a_joint_the_request_is_not_in() {
-        let p = joint_partition(&[(&["b", "c"], (3, 0)), (&["a"], (2, 0))]);
-        assert_eq!(
-            membership_joint_refusal(&p, "Globals.xs", &strs(&["a"]), &set(&["b", "c"])),
-            None
-        );
-    }
-
-    #[test]
-    fn joint_refusal_and_joint_with_skip_an_empty_joint_entry() {
-        let p = joint_partition(&[(&["a", "b"], (0, 0))]);
-        assert_eq!(
-            membership_joint_refusal(&p, "Globals.xs", &strs(&["a"]), &set(&["b"])),
-            None
-        );
-        assert!(membership_joint_owners(&p).is_empty());
-        let p = joint_partition(&[(&["a", "b"], (1, 0))]);
-        let owners = membership_joint_owners(&p);
-        assert_eq!(
-            item_joint_with("a", &strs(&["Globals.xs"]), &owners),
-            vec!["b"]
-        );
-    }
-
-    #[test]
-    fn joint_with_reflects_only_declared_shared_paths() {
-        // issue-425-retire-replay: from membership, as the board serves it.
-        let mut shared = MembershipPathBuckets::default();
-        shared
-            .per_item
-            .insert(vec!["a".to_string(), "b".to_string()], (4, 0));
-        let mut solo = MembershipPathBuckets::default();
-        solo.per_item.insert(vec!["a".to_string()], (2, 0));
-        let mut partition = std::collections::BTreeMap::new();
-        partition.insert("shared.xmlui".to_string(), shared);
-        partition.insert("solo.xmlui".to_string(), solo);
-        let joint = membership_joint_owners(&partition);
-
-        // "a" declares both files: the joint one names "b" back; the
-        // single-owner one names nobody.
-        let a_files = vec!["shared.xmlui".to_string(), "solo.xmlui".to_string()];
-        assert_eq!(item_joint_with("a", &a_files, &joint), vec!["b"]);
-
-        // "b" declares only the shared file.
-        let b_files = vec!["shared.xmlui".to_string()];
-        assert_eq!(item_joint_with("b", &b_files, &joint), vec!["a"]);
-
-        // "c" declares the shared PATH but is not a member of that path's
-        // joint set (e.g. it merely lists the file in `files`, with no
-        // captured interval there) — no phantom relationship.
-        let c_files = vec!["shared.xmlui".to_string()];
-        assert!(item_joint_with("c", &c_files, &joint).is_empty());
-
-        // An item that declares neither file has nothing to report.
-        assert!(item_joint_with("a", &[], &joint).is_empty());
     }
 }
 
@@ -110380,7 +119318,10 @@ mod host_note_tests {
 // status-untracked-undeclared-hint: the Status row's counting and ranking.
 #[cfg(test)]
 mod untracked_undeclared_tests {
-    use super::{group_thousands, untracked_undeclared_row, untracked_undeclared_summary};
+    use super::{
+        enforce_status_actions, group_thousands, set_missing_action, status_rows_missing_action,
+        untracked_undeclared_row, untracked_undeclared_summary,
+    };
     use std::collections::HashMap;
 
     fn paths(v: &[&str]) -> Vec<String> {
@@ -110438,6 +119379,71 @@ mod untracked_undeclared_tests {
         assert_eq!(small["level"], "none");
         assert!(!small["detail"].as_str().unwrap().contains(".gitignore"));
         assert_eq!(untracked_undeclared_row(0, &[], 0)["level"], "ok");
+    }
+
+    // status-warns-only-with-an-action: a warn/error row must name an action.
+    #[test]
+    fn warning_rows_name_an_action() {
+        let top = vec![("spike-envs/".to_string(), 28265)];
+        let warn_row = untracked_undeclared_row(28265, &top, 0);
+        assert_eq!(warn_row["level"], "warn");
+        assert!(
+            status_rows_missing_action(&[warn_row]).is_empty(),
+            "a builder's warn row carries an action"
+        );
+        let bare = serde_json::json!({
+            "signal": "Example", "level": "warn", "state": "x", "detail": "y", "seen": ""
+        });
+        let blank = serde_json::json!({
+            "signal": "Blank", "level": "error", "state": "x", "detail": "y", "seen": "",
+            "action": "  "
+        });
+        let fine = serde_json::json!({
+            "signal": "Fine", "level": "warn", "state": "x", "detail": "y", "seen": "",
+            "action": "Run Setup"
+        });
+        let calm = serde_json::json!({
+            "signal": "Calm", "level": "ok", "state": "x", "detail": "y", "seen": ""
+        });
+        assert_eq!(
+            status_rows_missing_action(&[bare, blank, fine, calm]),
+            vec!["Example".to_string(), "Blank".to_string()]
+        );
+    }
+
+    #[test]
+    fn served_rows_never_warn_without_an_action() {
+        let mut sections = vec![serde_json::json!({
+            "title": "T",
+            "rows": [
+                {"signal": "A", "level": "warn", "state": "s", "detail": "d", "seen": ""},
+                {"signal": "B", "level": "warn", "state": "s", "detail": "d", "seen": "",
+                 "action": "Relaunch Bram"},
+                {"signal": "C", "level": "ok", "state": "s", "detail": "d", "seen": "",
+                 "action": "stray"},
+            ]
+        })];
+        let demoted = enforce_status_actions(&mut sections);
+        assert_eq!(demoted, vec!["A".to_string()]);
+        let rows = sections[0]["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["level"], "none");
+        assert_eq!(rows[1]["level"], "warn");
+        assert_eq!(rows[1]["action"], "Relaunch Bram");
+        assert!(rows[2].get("action").is_none());
+        assert!(status_rows_missing_action(rows).is_empty());
+    }
+
+    #[test]
+    fn set_missing_action_fills_only_warnings() {
+        let mut rows = vec![
+            serde_json::json!({"signal": "A", "level": "warn"}),
+            serde_json::json!({"signal": "B", "level": "ok"}),
+            serde_json::json!({"signal": "C", "level": "warn", "action": "Own"}),
+        ];
+        set_missing_action(&mut rows, "Run Setup");
+        assert_eq!(rows[0]["action"], "Run Setup");
+        assert!(rows[1].get("action").is_none());
+        assert_eq!(rows[2]["action"], "Own");
     }
 
     // untracked-count-excludes-bram-files: Bram's own working files are left
@@ -110937,9 +119943,15 @@ mod preview_shim_tests {
 #[cfg(test)]
 mod push_withheld_tests {
     use super::push_withheld_branches;
+    use std::collections::HashMap;
 
     fn v(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    // Local branches and whether each has an upstream.
+    fn locals(xs: &[(&str, bool)]) -> HashMap<String, bool> {
+        xs.iter().map(|(n, u)| (n.to_string(), *u)).collect()
     }
 
     #[test]
@@ -110948,8 +119960,9 @@ mod push_withheld_tests {
             v(&["main", "pr-fix"]),
             v(&["main", "pr-fix", "origin/pr-fix"]),
         ];
+        let l = locals(&[("main", true), ("pr-fix", true)]);
         assert_eq!(
-            push_withheld_branches("main", "main", &c),
+            push_withheld_branches("main", "main", &c, &l),
             v(&["origin/pr-fix", "pr-fix"])
         );
     }
@@ -110957,26 +119970,63 @@ mod push_withheld_tests {
     #[test]
     fn withheld_when_only_some_ride_a_branch() {
         let c = vec![v(&["main"]), v(&["main", "pr-fix"])];
-        assert_eq!(push_withheld_branches("main", "main", &c), v(&["pr-fix"]));
+        let l = locals(&[("main", true), ("pr-fix", true)]);
+        assert_eq!(
+            push_withheld_branches("main", "main", &c, &l),
+            v(&["pr-fix"])
+        );
     }
 
     #[test]
     fn not_withheld_off_the_default_branch() {
         let c = vec![v(&["pr-fix", "other"])];
-        assert!(push_withheld_branches("pr-fix", "main", &c).is_empty());
+        let l = locals(&[("pr-fix", true), ("other", true)]);
+        assert!(push_withheld_branches("pr-fix", "main", &c, &l).is_empty());
     }
 
     // #329's shape: plain work on main, no other branch. Push stays live.
     #[test]
     fn not_withheld_for_plain_work_on_main() {
         let c = vec![v(&["main"]), v(&["main"])];
-        assert!(push_withheld_branches("main", "main", &c).is_empty());
+        let l = locals(&[("main", true)]);
+        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
     }
 
     #[test]
     fn default_and_origin_head_are_not_another_branch() {
         let c = vec![v(&["main", "origin/main", "origin/HEAD", "origin"])];
-        assert!(push_withheld_branches("main", "main", &c).is_empty());
+        let l = locals(&[("main", true)]);
+        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
+    }
+
+    // push-withheld-ignores-local-only-branches, the 2026-11-12 case: main
+    // fast-forwarded to a local branch that was never pushed. No review can
+    // happen through it, so Push stays live.
+    #[test]
+    fn local_only_branch_does_not_withhold() {
+        let c = vec![v(&["main", "issue-483-save-as-task"])];
+        let l = locals(&[("main", true), ("issue-483-save-as-task", false)]);
+        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
+    }
+
+    // A local branch pushed without tracking still counts, because
+    // origin/<name> holds the commit.
+    #[test]
+    fn untracked_local_branch_counts_when_origin_has_it() {
+        let c = vec![v(&["main", "pr-fix", "origin/pr-fix"])];
+        let l = locals(&[("main", true), ("pr-fix", false)]);
+        assert_eq!(
+            push_withheld_branches("main", "main", &c, &l),
+            v(&["origin/pr-fix", "pr-fix"])
+        );
+    }
+
+    // A local branch name with a slash is still local, not remote-tracking.
+    #[test]
+    fn local_branch_with_a_slash_is_still_local() {
+        let c = vec![v(&["main", "feature/x"])];
+        let l = locals(&[("main", true), ("feature/x", false)]);
+        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
     }
 }
 
@@ -111528,15 +120578,18 @@ mod index_lock_retry_tests {
         })
     }
 
+    // A 300 ms hold was gone before a loaded Windows had even spawned git
+    // (Indigo, 2026-11-21: "expected at least one traced wait" in 3 of 8
+    // full runs), so hold it long enough that the first attempt must wait.
     #[test]
     fn add_succeeds_after_a_short_lock_is_released() {
         let root = scratch_repo("short");
-        let holder = hold_lock(&root, 300);
+        let holder = hold_lock(&root, 1200);
         let mut waits = 0u32;
         let out = retry_on_index_lock(
             || git_add(&root),
             Duration::from_millis(100),
-            Duration::from_millis(2000),
+            Duration::from_millis(4000),
             |_| waits += 1,
         );
         holder.join().unwrap();
@@ -111656,6 +120709,9 @@ struct TaskCandidatesReport {
     sessions: usize,
     excluded: [usize; 5], // bramProtocol, forge, git, shell, notACommand
     candidates: Vec<TaskCandidate>,
+    // task-protocol-filter-sees-url-variables: the agents' calls to Bram's own
+    // routes, clustered by route (and op), ranked like `candidates`.
+    bram_routes: Vec<TaskCandidate>,
     excluded_steps: Vec<(String, &'static str, usize)>,
     // issue-483-save-as-task: `make <target>` steps in the walk, by target
     // name ("" for a bare `make`, the default goal): runs and sessions.
@@ -111897,6 +120953,179 @@ fn task_is_bram_protocol(step: &str) -> bool {
         return true;
     }
     false
+}
+
+// task-protocol-filter-sees-url-variables: whether the text just before a
+// `/__` makes it a Bram route: `127.0.0.1:<port>`, `localhost:<port>`, or a
+// shell variable (`$U`, `${U}`) standing for the base URL. A public host
+// (`example.org/__x`) is not.
+fn task_route_prefix_ok(before: &str) -> bool {
+    let digits = before.trim_end_matches(|c: char| c.is_ascii_digit());
+    if digits.len() < before.len() {
+        if let Some(h) = digits.strip_suffix(':') {
+            if h.ends_with("127.0.0.1") || h.ends_with("localhost") {
+                return true;
+            }
+        }
+    }
+    if let Some(h) = before.strip_suffix('}') {
+        if let Some(p) = h.rfind("${") {
+            let name = &h[p + 2..];
+            return !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        }
+        return false;
+    }
+    let head = before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let name = &before[head.len()..];
+    head.ends_with('$') && !name.is_empty()
+}
+
+// The route a `curl` step calls on Bram, as `/__worklist/mutate` (at most two
+// path segments, query and quotes cut), or None when the step is no curl or
+// its URL isn't Bram's.
+fn task_bram_route(step: &str) -> Option<String> {
+    let curls = step.split_whitespace().any(|t| {
+        let t = t.trim_start_matches(|c| matches!(c, '$' | '(' | '`' | '"' | '\''));
+        t.rsplit('/').next() == Some("curl")
+    });
+    if !curls {
+        return None;
+    }
+    for (pos, _) in step.match_indices("/__") {
+        if !task_route_prefix_ok(&step[..pos]) {
+            continue;
+        }
+        let rest = &step[pos + 3..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '?' | '#' | '"' | '\'' | ')' | '\\' | ';' | '|' | '&' | '>' | '<'
+                    )
+            })
+            .unwrap_or(rest.len());
+        let mut segs: Vec<&str> = Vec::new();
+        for seg in rest[..end].split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if !seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                || !seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                break;
+            }
+            segs.push(seg);
+            if segs.len() == 2 {
+                break;
+            }
+        }
+        if segs.is_empty() {
+            continue;
+        }
+        return Some(format!("/__{}", segs.join("/")));
+    }
+    None
+}
+
+fn task_basename(tok: &str) -> String {
+    let t = tok.trim_matches(|c| c == '"' || c == '\'');
+    t.rsplit('/').next().unwrap_or(t).to_string()
+}
+
+// The `op` a request body names: `"op":"advance"`, `\"op\":\"advance\"` or a
+// jq object `{op:"advance"}`.
+fn task_op_in(text: &str) -> Option<String> {
+    let s: String = text
+        .chars()
+        .filter(|c| *c != '\\' && !c.is_whitespace())
+        .collect();
+    for pat in ["\"op\":\"", "{op:\"", ",op:\""] {
+        if let Some(p) = s.find(pat) {
+            let op: String = s[p + pat.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            if !op.is_empty() {
+                return Some(op);
+            }
+        }
+    }
+    None
+}
+
+// The file a step's `>` / `>>` writes (its last path component).
+fn task_redirect_file(text: &str) -> Option<String> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    for (i, t) in toks.iter().enumerate() {
+        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        let target = if rest == ">" || rest == ">>" {
+            toks.get(i + 1).copied()
+        } else {
+            rest.strip_prefix(">>").or_else(|| rest.strip_prefix('>'))
+        };
+        if let Some(f) = target.filter(|f| !f.is_empty() && !f.starts_with('&')) {
+            if f != "/dev/null" {
+                return Some(task_basename(f));
+            }
+        }
+    }
+    None
+}
+
+// The file a curl step sends as its body (`--data @…/body.json`).
+fn task_data_file(text: &str) -> Option<String> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    for (i, t) in toks.iter().enumerate() {
+        if matches!(*t, "-d" | "--data" | "--data-binary" | "--data-raw") {
+            let n = toks.get(i + 1)?.trim_matches(|c| c == '"' || c == '\'');
+            if let Some(f) = n.strip_prefix('@') {
+                return Some(task_basename(f));
+            }
+        } else if let Some(f) = t.strip_prefix("--data=@") {
+            return Some(task_basename(f));
+        }
+    }
+    None
+}
+
+// A Bram route call's cluster key: the route, plus ` op=<op>` when the body
+// names one (inline, or from a body file this session wrote earlier).
+fn task_bram_route_key(
+    step: &str,
+    session: &str,
+    body_ops: &HashMap<(String, String), String>,
+) -> Option<String> {
+    let route = task_bram_route(step)?;
+    // A body file's op is trusted only for the route that takes one.
+    let op = task_op_in(step).or_else(|| {
+        if !route.ends_with("/mutate") {
+            return None;
+        }
+        task_data_file(step).and_then(|f| body_ops.get(&(session.to_string(), f)).cloned())
+    });
+    Some(match op {
+        Some(op) => format!("{} op={}", route, op),
+        None => route,
+    })
+}
+
+// The placeholder name for a route key: `bram-search`, `worklist-advance`.
+fn task_bram_route_name(key: &str) -> String {
+    let (route, op) = match key.split_once(" op=") {
+        Some((r, o)) => (r, Some(o)),
+        None => (key, None),
+    };
+    let route = route.trim_start_matches("/__");
+    match (route, op) {
+        ("search", _) => "bram-search".to_string(),
+        ("worklist/mutate", Some(op)) => task_slug(&format!("worklist-{}", op)),
+        ("worklist/commit", _) => "worklist-commit".to_string(),
+        (r, Some(op)) => task_slug(&format!("bram-{}-{}", r, op)),
+        (r, None) => task_slug(&format!("bram-{}", r)),
+    }
 }
 
 // A path under a temp or scratch directory, or under a shell variable that
@@ -112679,6 +121908,10 @@ fn task_candidates_core_with(
     let mut sessions: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut clusters: std::collections::HashMap<String, TaskCluster> =
         std::collections::HashMap::new();
+    let mut route_clusters: std::collections::HashMap<String, TaskCluster> =
+        std::collections::HashMap::new();
+    // (session, file name) -> the `op` a step in that session wrote into it.
+    let mut body_ops: HashMap<(String, String), String> = HashMap::new();
     let mut excluded: std::collections::HashMap<(String, usize), usize> =
         std::collections::HashMap::new();
     for rec in steps {
@@ -112707,21 +121940,55 @@ fn task_candidates_core_with(
                     e.1.insert(rec.session.clone());
                 }
             }
-            let bucket = forced.or_else(|| task_bucket(&text)).or_else(|| {
-                let toks = task_tokens(&text);
-                let first = toks.first().copied().unwrap_or("");
-                (task_step_is_data(&toks) || !runnable(first)).then_some(TASK_BUCKET_NOT_A_COMMAND)
-            });
+            // A request body written for a later `--data @file`.
+            if forced.is_none() {
+                if let Some(file) = task_redirect_file(&text) {
+                    let key = (rec.session.clone(), file);
+                    match task_op_in(&text) {
+                        Some(op) => {
+                            body_ops.insert(key, op);
+                        }
+                        // Rewritten with no op: the old one no longer applies.
+                        None => {
+                            body_ops.remove(&key);
+                        }
+                    }
+                }
+            }
+            let route_key = if forced.is_none() {
+                task_bram_route_key(&text, &rec.session, &body_ops)
+            } else {
+                None
+            };
+            let bucket = forced
+                .or_else(|| route_key.is_none().then(|| task_bucket(&text)).flatten())
+                .or_else(|| {
+                    if route_key.is_some() {
+                        return None;
+                    }
+                    let toks = task_tokens(&text);
+                    let first = toks.first().copied().unwrap_or("");
+                    (task_step_is_data(&toks) || !runnable(first))
+                        .then_some(TASK_BUCKET_NOT_A_COMMAND)
+                });
             if let Some(b) = bucket {
                 report.excluded[b] += 1;
                 *excluded.entry((text, b)).or_insert(0) += 1;
                 continue;
             }
-            let key = task_recipe_key(&text);
+            let key = match route_key {
+                Some(k) => k,
+                None => task_recipe_key(&text),
+            };
             if key.is_empty() {
                 continue;
             }
-            let c = clusters.entry(key).or_default();
+            let target = if key.starts_with("/__") {
+                &mut route_clusters
+            } else {
+                &mut clusters
+            };
+            let c = target.entry(key).or_default();
             c.runs += 1;
             c.sessions.insert(rec.session.clone());
             c.agents.insert(rec.agent.clone());
@@ -112737,6 +122004,25 @@ fn task_candidates_core_with(
         }
     }
     report.sessions = sessions.len();
+    report.candidates = task_finish_clusters(clusters, false);
+    report.bram_routes = task_finish_clusters(route_clusters, true);
+    let mut ex: Vec<(String, &'static str, usize)> = excluded
+        .into_iter()
+        .map(|((t, b), n)| (t, TASK_BUCKETS[b], n))
+        .collect();
+    ex.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    ex.truncate(TASK_EXCLUDED_STEPS_MAX);
+    report.excluded_steps = ex;
+    report
+}
+
+// Clusters of at least TASK_MIN_RUNS runs, as ranked rows. `routes` names
+// spellings by the route key instead of the command words.
+fn task_finish_clusters(
+    clusters: std::collections::HashMap<String, TaskCluster>,
+    routes: bool,
+) -> Vec<TaskCandidate> {
+    let mut out: Vec<TaskCandidate> = Vec::new();
     for (key, c) in clusters {
         if c.runs < TASK_MIN_RUNS {
             continue;
@@ -112745,7 +122031,11 @@ fn task_candidates_core_with(
             .spellings
             .into_iter()
             .map(|(text, runs)| TaskSpelling {
-                name: task_suggest_name(&key, &text),
+                name: if routes {
+                    task_bram_route_name(&key)
+                } else {
+                    task_suggest_name(&key, &text)
+                },
                 text,
                 runs,
                 now: None,
@@ -112762,7 +122052,7 @@ fn task_candidates_core_with(
                 sp.name = format!("{}-{}", sp.name, n);
             }
         }
-        report.candidates.push(TaskCandidate {
+        out.push(TaskCandidate {
             key,
             runs: c.runs,
             sessions: c.sessions.len(),
@@ -112774,8 +122064,7 @@ fn task_candidates_core_with(
             saved_lines: None,
         });
     }
-    report
-        .candidates
+    out
         // Ranked by breadth, not volume (tasks-page-prioritizes, 2026-11-09):
         // the command typed many ways in many sessions is the one a saved
         // command fixes; 21 runs of a one-afternoon loop in one session are
@@ -112787,15 +122076,8 @@ fn task_candidates_core_with(
                 .then_with(|| b.runs.cmp(&a.runs))
                 .then_with(|| a.key.cmp(&b.key))
         });
-    report.candidates.truncate(TASK_CANDIDATES_MAX);
-    let mut ex: Vec<(String, &'static str, usize)> = excluded
-        .into_iter()
-        .map(|((t, b), n)| (t, TASK_BUCKETS[b], n))
-        .collect();
-    ex.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    ex.truncate(TASK_EXCLUDED_STEPS_MAX);
-    report.excluded_steps = ex;
-    report
+    out.truncate(TASK_CANDIDATES_MAX);
+    out
 }
 
 // Wire rows for `/__tasks/candidates`. The doc is assembled as a
@@ -112859,16 +122141,8 @@ struct TaskRunnerState {
     targets: Vec<TaskRunnerTarget>,
 }
 
-fn task_report_json(
-    root: &str,
-    report: &TaskCandidatesReport,
-    runner: &TaskRunnerState,
-    all: bool,
-    ms: u128,
-) -> serde_json::Value {
-    let candidates: Vec<TaskCandidateRow> = report
-        .candidates
-        .iter()
+fn task_candidate_rows(list: &[TaskCandidate]) -> Vec<TaskCandidateRow> {
+    list.iter()
         .map(|c| TaskCandidateRow {
             key: c.key.clone(),
             runs: c.runs,
@@ -112889,7 +122163,18 @@ fn task_report_json(
             saved_as: c.saved_as.clone(),
             saved_lines: c.saved_lines,
         })
-        .collect();
+        .collect()
+}
+
+fn task_report_json(
+    root: &str,
+    report: &TaskCandidatesReport,
+    runner: &TaskRunnerState,
+    all: bool,
+    ms: u128,
+) -> serde_json::Value {
+    let candidates = task_candidate_rows(&report.candidates);
+    let bram_routes = task_candidate_rows(&report.bram_routes);
     let mut doc = serde_json::json!({
         "root": root,
         "sessions": report.sessions,
@@ -112904,6 +122189,7 @@ fn task_report_json(
         },
         "runner": runner,
         "candidates": candidates,
+        "bramRoutes": bram_routes,
         "ms": ms as u64,
     });
     if all {
@@ -113348,7 +122634,11 @@ fn task_apply_makefile(
             not_tasks.insert(task_normalize_step(spelling, root));
         }
     }
-    for c in report.candidates.iter_mut() {
+    for c in report
+        .candidates
+        .iter_mut()
+        .chain(report.bram_routes.iter_mut())
+    {
         let mut saved: Vec<String> = Vec::new();
         for sp in c.spellings.iter_mut() {
             if let Some((invocation, targets)) = replaces.get(&sp.text) {
@@ -114042,6 +123332,78 @@ mod task_candidates_tests {
         task_bucket(&task_normalize_step(cmd, "/r")).map(|b| TASK_BUCKETS[b])
     }
 
+    fn route_report(cmds: &[&str]) -> TaskCandidatesReport {
+        let steps: Vec<TaskStep> = cmds.iter().map(|c| step(c, "s1")).collect();
+        task_candidates_core("/r", &steps)
+    }
+
+    #[test]
+    fn bram_route_keys() {
+        let none = HashMap::new();
+        let key = |c: &str| task_bram_route_key(&task_normalize_step(c, "/r"), "s", &none);
+        assert_eq!(
+            key("curl -4 -sS -X POST -H \"Content-Type: application/json\" --data @$T/p4.json \"$U/__worklist/plan\" >/dev/null"),
+            Some("/__worklist/plan".to_string())
+        );
+        assert_eq!(
+            key("curl -4 -sS \"$U/__app-info\" | jq -c '{cur:.current}'"),
+            Some("/__app-info".to_string())
+        );
+        assert_eq!(
+            key("curl -4 -sS \"http://127.0.0.1:61455/__search?q=foo&limit=20\""),
+            Some("/__search".to_string())
+        );
+        assert_eq!(
+            key("curl -4 -sS \"${U}/__sessions/list?x=1\""),
+            Some("/__sessions/list".to_string())
+        );
+        assert_eq!(
+            key("curl -4 -sS -X POST --data '{\"op\":\"advance\",\"ids\":[\"a\"]}' http://localhost:9/__worklist/mutate"),
+            Some("/__worklist/mutate op=advance".to_string())
+        );
+        assert_eq!(key("curl https://example.org/__x"), None);
+        assert_eq!(key("cat .bram/worklist.json"), None);
+    }
+
+    #[test]
+    fn bram_routes_cluster_apart_from_candidates() {
+        let mut cmds: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            cmds.push("jq -n '{op:\"advance\",ids:[1]}' > $T/body.json".into());
+            cmds.push("curl -4 -sS -X POST --data @$T/body.json \"$U/__worklist/mutate\"".into());
+            cmds.push("curl -4 -sS http://127.0.0.1:61455/__search?q=a".into());
+            cmds.push("curl https://example.org/__x".into());
+            cmds.push("cat .bram/worklist.json".into());
+        }
+        let refs: Vec<&str> = cmds.iter().map(|s| s.as_str()).collect();
+        let r = route_report(&refs);
+        let keys: Vec<&str> = r.bram_routes.iter().map(|c| c.key.as_str()).collect();
+        assert!(
+            keys.contains(&"/__worklist/mutate op=advance"),
+            "{:?}",
+            keys
+        );
+        assert!(keys.contains(&"/__search"), "{:?}", keys);
+        let adv = r
+            .bram_routes
+            .iter()
+            .find(|c| c.key.ends_with("op=advance"))
+            .unwrap();
+        assert_eq!(adv.runs, 3);
+        assert_eq!(adv.spellings[0].name, "worklist-advance");
+        let search = r.bram_routes.iter().find(|c| c.key == "/__search").unwrap();
+        assert_eq!(search.spellings[0].name, "bram-search");
+        // The public URL is an ordinary curl candidate; routes aren't.
+        let cands: Vec<&str> = r.candidates.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(cands, vec!["curl"]);
+        // State-folder reads stay excluded.
+        assert_eq!(r.excluded[0], 3);
+        // The wire field carries the same row shape.
+        let doc = task_report_json("/r", &r, &TaskRunnerState::default(), false, 1);
+        assert_eq!(doc["bramRoutes"].as_array().unwrap().len(), 2);
+        assert!(doc["bramRoutes"][0]["spellings"][0]["name"].is_string());
+    }
+
     #[test]
     fn exclusion_buckets() {
         assert_eq!(
@@ -114185,7 +123547,10 @@ mod task_candidates_tests {
         steps.push(step("curl http://127.0.0.1:1/__x", "s0"));
         let r = task_candidates_core("/r", &steps);
         assert_eq!(r.commands, 11);
-        assert_eq!(r.excluded, [1, 1, 1, 1, 0]);
+        // The Bram route call is no longer excluded: it is a route cluster
+        // (1 run, under the minimum, so not listed).
+        assert_eq!(r.excluded, [0, 1, 1, 1, 0]);
+        assert!(r.bram_routes.is_empty());
         assert_eq!(r.candidates.len(), 1);
         let c = &r.candidates[0];
         assert_eq!(c.key, "cargo test");
@@ -114681,5 +124046,573 @@ mod iterate_delegation_note_tests {
             iterate_turn_with_delegation_note("iterate: {oops", &b),
             None
         );
+    }
+}
+
+// self-update-staging-left-on-path: the PATH filter, from Jon's Windows
+// user PATH (2026-11-12, 10 staging entries).
+#[cfg(test)]
+mod self_update_path_tests {
+    use super::*;
+
+    #[test]
+    fn staging_entries_are_recognized_and_only_they() {
+        assert!(is_self_update_staging_dir(
+            r"C:\Users\jon\AppData\Local\Temp\bram-self-update-30076\staged"
+        ));
+        assert!(is_self_update_staging_dir(
+            r"C:\Users\jon\AppData\Local\Temp\bram-self-update-30076\staged\"
+        ));
+        assert!(is_self_update_staging_dir(
+            "/tmp/bram-self-update-22376/staged"
+        ));
+        assert!(is_self_update_staging_dir(
+            r"C:\TEMP\Bram-Self-Update-1\Staged"
+        ));
+        // Not staging folders.
+        assert!(!is_self_update_staging_dir(r"C:\Users\jon\bin"));
+        assert!(!is_self_update_staging_dir(
+            r"C:\Temp\bram-self-update-30076"
+        ));
+        assert!(!is_self_update_staging_dir(
+            r"C:\Temp\bram-self-update-\staged"
+        ));
+        assert!(!is_self_update_staging_dir(
+            r"C:\Temp\bram-self-update-12ab\staged"
+        ));
+        assert!(!is_self_update_staging_dir(
+            r"C:\Temp\my-bram-self-update-1-staged"
+        ));
+        assert!(!is_self_update_staging_dir(""));
+    }
+
+    #[test]
+    fn path_loses_only_the_staging_entries_in_order() {
+        let path = r"C:\Users\jon\bin;C:\Temp\bram-self-update-1\staged;C:\Program Files\nodejs;C:\Temp\bram-self-update-22\staged\;C:\Users\jon\.cargo\bin";
+        assert_eq!(
+            path_without_self_update_staging(path),
+            Some((
+                r"C:\Users\jon\bin;C:\Program Files\nodejs;C:\Users\jon\.cargo\bin".to_string(),
+                2
+            ))
+        );
+        assert_eq!(
+            path_without_self_update_staging(r"C:\Users\jon\bin;C:\x"),
+            None
+        );
+        assert_eq!(path_without_self_update_staging(""), None);
+    }
+}
+
+#[cfg(test)]
+mod hidden_spawn_tests {
+    // Line numbers of `git`/`gh`/`glab` spawns outside `#[cfg(test)]` items.
+    // A bare Command::new of these opens a console window on Windows when
+    // Bram is GUI-subsystem; hidden_command is the only sanctioned way.
+    fn unhidden_spawns(src: &str) -> Vec<usize> {
+        let needles: Vec<String> = ["git", "gh", "glab"]
+            .iter()
+            .map(|p| format!("Command::new({:?})", p))
+            .collect();
+        let lines: Vec<&str> = src.lines().collect();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].trim() == "#[cfg(test)]" {
+                let indent = &lines[i][..lines[i].len() - lines[i].trim_start().len()];
+                let mut j = i + 1;
+                while lines[j].trim_start().starts_with("#[") {
+                    j += 1;
+                }
+                let opens = lines[j].matches('{').count();
+                let closes = lines[j].matches('}').count();
+                if lines[j].trim_end().ends_with(';') || (opens > 0 && opens == closes) {
+                    i = j + 1;
+                    continue;
+                }
+                let end = format!("{indent}}}");
+                let mut k = j + 1;
+                while k < lines.len()
+                    && !(lines[k].starts_with(&end)
+                        && matches!(lines[k][end.len()..].trim(), "" | ";"))
+                {
+                    k += 1;
+                }
+                i = k + 1;
+                continue;
+            }
+            if needles.iter().any(|n| lines[i].contains(n.as_str())) {
+                found.push(i + 1);
+            }
+            i += 1;
+        }
+        found
+    }
+
+    #[test]
+    fn git_gh_glab_spawns_go_through_hidden_command() {
+        for (file, src) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("token_accounting.rs", include_str!("token_accounting.rs")),
+        ] {
+            let bad = unhidden_spawns(src);
+            assert!(
+                bad.is_empty(),
+                "{file}: use hidden_command(..) for git/gh/glab, not Command::new, at line(s) {bad:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod self_probe_tests {
+    use super::*;
+
+    fn ok(total_ms: u64) -> ProbeOutcome {
+        ProbeOutcome::Ok {
+            connect_ms: 1,
+            first_byte_ms: total_ms.saturating_sub(1),
+            total_ms,
+            status: 200,
+        }
+    }
+
+    #[test]
+    fn fast_probe_earns_no_line() {
+        let mut s = ProbeStats::default();
+        assert_eq!(s.record(&ok(12)), None);
+        assert_eq!(s.record(&ok(SELF_PROBE_SLOW_MS)), None);
+    }
+
+    #[test]
+    fn slow_probe_traces_all_fields() {
+        let mut s = ProbeStats::default();
+        let line = s
+            .record(&ProbeOutcome::Ok {
+                connect_ms: 1200,
+                first_byte_ms: 1300,
+                total_ms: 1301,
+                status: 200,
+            })
+            .unwrap();
+        assert_eq!(
+            line,
+            "op=self-probe-slow ms=1301 connectMs=1200 firstByteMs=1300 status=200"
+        );
+    }
+
+    #[test]
+    fn failed_probe_traces_reason() {
+        let mut s = ProbeStats::default();
+        let line = s
+            .record(&ProbeOutcome::Fail {
+                reason: "connect:TimedOut".to_string(),
+            })
+            .unwrap();
+        assert_eq!(line, "op=self-probe-fail reason=connect:TimedOut");
+    }
+
+    #[test]
+    fn heartbeat_reports_count_and_max_then_resets() {
+        let mut s = ProbeStats::default();
+        assert_eq!(s.heartbeat(), None);
+        s.record(&ok(5));
+        s.record(&ok(40));
+        s.record(&ok(7));
+        assert_eq!(
+            s.heartbeat().as_deref(),
+            Some("op=self-probe-ok n=3 maxMs=40")
+        );
+        assert_eq!(s.heartbeat(), None);
+        s.record(&ok(9));
+        assert_eq!(
+            s.heartbeat().as_deref(),
+            Some("op=self-probe-ok n=1 maxMs=9")
+        );
+    }
+
+    #[test]
+    fn probe_host_passes_the_loopback_gate() {
+        let port = 5000u16;
+        let host = format!("127.0.0.1:{port}");
+        assert_eq!(
+            loopback_gate_refusal("GET", "__inflight", None, Some(&host), Some(port)),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod stage_manager_tests {
+    use super::*;
+
+    #[test]
+    fn stage_manager_splits_only_when_all_conditions_hold() {
+        assert!(stage_manager_splits_companion(true, true, true, false));
+        assert!(!stage_manager_splits_companion(false, true, true, false));
+        assert!(!stage_manager_splits_companion(true, false, true, false));
+        assert!(!stage_manager_splits_companion(true, true, false, false));
+        assert!(!stage_manager_splits_companion(true, true, true, true));
+    }
+
+    // issue-500-stage-manager-banner-plain-words: no banner until Bram has
+    // actually opened the app with Stage Manager on (no test sets the flag).
+    #[test]
+    fn stage_manager_banner_waits_for_an_actual_open() {
+        assert!(!stage_manager_splits_companion_now(None));
+    }
+
+    fn cfg_open(v: Option<serde_json::Value>) -> LaunchConfig {
+        LaunchConfig {
+            open_app: v,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn placement_rect_even_width() {
+        assert_eq!(
+            placement_rect(0, 0, 1600, 900, Placement::Left),
+            (0, 0, 800, 900)
+        );
+        assert_eq!(
+            placement_rect(0, 0, 1600, 900, Placement::Right),
+            (800, 0, 800, 900)
+        );
+    }
+
+    #[test]
+    fn placement_rect_odd_width_tiles_exactly() {
+        let l = placement_rect(0, 0, 1601, 900, Placement::Left);
+        let r = placement_rect(0, 0, 1601, 900, Placement::Right);
+        assert_eq!(l, (0, 0, 800, 900));
+        assert_eq!(r, (800, 0, 801, 900));
+        assert_eq!(l.0 + l.2 as i32, r.0);
+        assert_eq!(l.2 + r.2, 1601);
+    }
+
+    #[test]
+    fn placement_rect_nonzero_origin() {
+        assert_eq!(
+            placement_rect(-1920, 25, 1920, 1055, Placement::Left),
+            (-1920, 25, 960, 1055)
+        );
+        assert_eq!(
+            placement_rect(-1920, 25, 1920, 1055, Placement::Right),
+            (-960, 25, 960, 1055)
+        );
+    }
+
+    #[test]
+    fn placement_cli_flag_and_config() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_launch_flags(&args(&["bram", "--placement", "left"])).placement,
+            Some(Placement::Left)
+        );
+        assert_eq!(
+            parse_launch_flags(&args(&["bram", "--placement=right"])).placement,
+            Some(Placement::Right)
+        );
+        assert_eq!(
+            parse_launch_flags(&args(&["bram", "--placement=up"])).placement,
+            None
+        );
+    }
+
+    #[test]
+    fn resolved_open_app_cli_wins_over_config() {
+        let cli = LaunchOpts {
+            open_app: Some(Some("/cli".to_string())),
+            ..Default::default()
+        };
+        let cfg = cfg_open(Some(serde_json::json!("/cfg")));
+        assert_eq!(
+            resolved_open_app(&cli, &cfg),
+            Some(Some("/cli".to_string()))
+        );
+    }
+
+    #[test]
+    fn resolved_open_app_reads_config_forms() {
+        let cli = LaunchOpts::default();
+        assert_eq!(
+            resolved_open_app(&cli, &cfg_open(Some(serde_json::json!(true)))),
+            Some(None)
+        );
+        assert_eq!(
+            resolved_open_app(&cli, &cfg_open(Some(serde_json::json!("/x")))),
+            Some(Some("/x".to_string()))
+        );
+        assert_eq!(
+            resolved_open_app(&cli, &cfg_open(Some(serde_json::json!("")))),
+            None
+        );
+        assert_eq!(
+            resolved_open_app(&cli, &cfg_open(Some(serde_json::json!(false)))),
+            None
+        );
+        assert_eq!(resolved_open_app(&cli, &cfg_open(None)), None);
+    }
+}
+
+#[cfg(test)]
+mod landed_by_merge_tests {
+    use super::*;
+
+    // "All history" must be a real timestamp: git reads `--since=@0` as now
+    // (`git rev-parse --since=@0` prints `--max-age=<now>`; small numbers
+    // are not epochs to its date parser), so a zero only found a merge made
+    // in the same second as the query (Indigo, 2026-11-21: 5 of 6 full runs
+    // failed, every run alone passed). 2001-09-09, well before any test repo.
+    const SINCE_ALL: i64 = 1_000_000_000;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn write(dir: &Path, name: &str, body: &str) {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+
+    // main: base. feature: edits a, b, c. main meanwhile edits a and b.
+    // Merge main into feature keeping feature's content (`-s ours`), so the
+    // merge equals its FIRST parent on those paths (the #497 shape).
+    fn repo_with_merge(message: &str, touch_paths: bool) -> (PathBuf, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("bram-497-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        git_in(&dir, &["config", "user.email", "t@example.com"]);
+        git_in(&dir, &["config", "user.name", "t"]);
+        git_in(&dir, &["config", "commit.gpgsign", "false"]);
+        for f in ["a.txt", "b.txt", "c.txt", "other.txt"] {
+            write(&dir, f, "base\n");
+        }
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-q", "-m", "base"]);
+        git_in(&dir, &["checkout", "-q", "-b", "feature"]);
+        if touch_paths {
+            for f in ["a.txt", "b.txt", "c.txt"] {
+                write(&dir, f, "feature\n");
+            }
+        }
+        write(&dir, "other.txt", "feature\n");
+        git_in(&dir, &["commit", "-q", "-am", "branch work"]);
+        git_in(&dir, &["checkout", "-q", "main"]);
+        if touch_paths {
+            for f in ["a.txt", "b.txt"] {
+                write(&dir, f, "main\n");
+            }
+        }
+        write(&dir, "main-only.txt", "m\n");
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-q", "-m", "main work"]);
+        git_in(&dir, &["checkout", "-q", "feature"]);
+        git_in(
+            &dir,
+            &[
+                "merge", "-q", "--no-ff", "-s", "ours", "main", "-m", message,
+            ],
+        );
+        (
+            dir,
+            vec![
+                "a.txt".to_string(),
+                "b.txt".to_string(),
+                "c.txt".to_string(),
+            ],
+        )
+    }
+
+    #[test]
+    fn merge_naming_the_item_lands_it_though_equal_to_first_parent() {
+        let (dir, paths) = repo_with_merge("Merge main into feature\n\nItem: my-item", true);
+        // The ordinary pathspec query sees no merge (history simplification).
+        let mut args = vec!["log", "--merges", "--format=%H", "--"];
+        args.extend(paths.iter().map(|p| p.as_str()));
+        assert!(git_in(&dir, &args).trim().is_empty());
+        let got = landed_by_merge_in(&dir, SINCE_ALL, "my-item", &paths, &|_| false)
+            .expect("landed by merge");
+        // Differs from the second parent (main) on a, b (main edited them
+        // differently) and c (only feature edited it): all three.
+        assert_eq!(got.2, 3);
+        assert!(got.1.starts_with("Merge main into feature"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_without_the_id_does_not_land_it() {
+        let (dir, paths) = repo_with_merge("Merge main into feature", true);
+        assert!(landed_by_merge_in(&dir, SINCE_ALL, "my-item", &paths, &|_| false).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_naming_the_id_but_changing_no_item_path_does_not_land_it() {
+        let (dir, paths) = repo_with_merge("Merge main into feature\n\nItem: my-item", false);
+        assert!(landed_by_merge_in(&dir, SINCE_ALL, "my-item", &paths, &|_| false).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_merge_is_skipped() {
+        let (dir, paths) = repo_with_merge("Merge\n\nItem: my-item", true);
+        assert!(landed_by_merge_in(&dir, SINCE_ALL, "my-item", &paths, &|_| true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod st_project_files_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bram-st-project-files-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("figures")).unwrap();
+        d
+    }
+
+    fn canon(p: &Path) -> String {
+        strip_unc_prefix(p.canonicalize().unwrap())
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    #[test]
+    fn st_project_files_bash_heredoc_names_script_and_figure() {
+        let root = temp_root("bash");
+        std::fs::write(root.join("figures/a.png"), b"x").unwrap();
+        std::fs::write(root.join("s.py"), b"x").unwrap();
+        let input = serde_json::json!({
+            "command": "cat > s.py <<'EOF'\nplt.savefig('figures/a.png')\nEOF\npython s.py /etc/passwd.png"
+        });
+        let got = st_project_files_named("Bash", &input, None, &root);
+        assert_eq!(got.len(), 2);
+        let png = got.iter().find(|f| f.repo_path == "figures/a.png").unwrap();
+        assert!(png.image);
+        assert_eq!(png.path, canon(&root.join("figures/a.png")));
+        let py = got.iter().find(|f| f.repo_path == "s.py").unwrap();
+        assert!(!py.image);
+        assert!(!got.iter().any(|f| f.path.contains("passwd")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn st_project_files_assistant_text_code_spans() {
+        let root = temp_root("text");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("figures/a.png"), b"x").unwrap();
+        std::fs::write(root.join("scripts/x.py"), b"x").unwrap();
+        let v = serde_json::Value::String("I wrote `scripts/x.py` and `figures/a.png`.".into());
+        let got = st_project_files_named("", &v, None, &root);
+        let repo: Vec<&str> = got.iter().map(|f| f.repo_path.as_str()).collect();
+        assert_eq!(repo, vec!["scripts/x.py", "figures/a.png"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn st_project_files_dotdot_accepted_only_within_root() {
+        let root = temp_root("dotdot");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("figures/a.png"), b"x").unwrap();
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("bram-outside-{}.png", std::process::id()));
+        std::fs::write(&outside, b"x").unwrap();
+        let sub = root.join("sub");
+        let inside = serde_json::json!({ "command": "ls ../figures/a.png" });
+        let got = st_project_files_named("Bash", &inside, Some(&sub), &root);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, canon(&root.join("figures/a.png")));
+        let esc = serde_json::json!({ "command": format!("ls ../../{}", outside.file_name().unwrap().to_string_lossy()) });
+        assert!(st_project_files_named("Bash", &esc, Some(&sub), &root).is_empty());
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn st_project_files_wire_shape() {
+        let f = NamedFile {
+            path: "/p/figures/a.png".into(),
+            repo_path: "figures/a.png".into(),
+            image: true,
+            via: "wrote".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&f).unwrap(),
+            r#"{"path":"/p/figures/a.png","repoPath":"figures/a.png","image":true,"via":"wrote"}"#
+        );
+    }
+
+    #[test]
+    fn st_project_files_via_from_one_bash_heredoc() {
+        let root = temp_root("via");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("figures/a.png"), b"x").unwrap();
+        std::fs::write(root.join("scripts/plot.py"), b"x").unwrap();
+        std::fs::write(root.join("data/survey.csv"), b"x").unwrap();
+        let input = serde_json::json!({
+            "command": "mkdir -p figures && cat > scripts/plot.py <<'EOF'\nimport matplotlib.pyplot as plt\nplt.savefig('figures/a.png')\nEOF\npython3 scripts/plot.py && head data/survey.csv"
+        });
+        let got = st_project_files_named("Bash", &input, None, &root);
+        let via = |p: &str| got.iter().find(|f| f.repo_path == p).unwrap().via.clone();
+        assert_eq!(via("scripts/plot.py"), "wrote");
+        assert_eq!(via("figures/a.png"), "named");
+        assert_eq!(via("data/survey.csv"), "read");
+        let ran = serde_json::json!({ "command": "python3 scripts/plot.py" });
+        let got = st_project_files_named("Bash", &ran, None, &root);
+        assert_eq!(got[0].via, "ran");
+        let rd = serde_json::json!({ "file_path": "figures/a.png" });
+        let got = st_project_files_named("Read", &rd, None, &root);
+        assert_eq!(got[0].via, "read");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // transcript-file-rows-bare-basename-false-match: a bare basename that
+    // the command never addressed as a local file (here, a path inside
+    // another repository, used to build a URL) is not a row, even when a
+    // file of that name exists at the project root. The same basename after
+    // a file-taking command word still is.
+    #[test]
+    fn st_project_files_bare_basename_needs_a_file_command() {
+        let root = temp_root("bare");
+        std::fs::write(root.join("README.md"), b"x").unwrap();
+        std::fs::write(root.join("s.py"), b"x").unwrap();
+        let url_only = serde_json::json!({
+            "command": "for f in README.md docs/demo-runbook.md; do gh api \"repos/o/r/contents/$f\" --jq .content | base64 -d > \"$S/lab/$(basename $f)\"; done"
+        });
+        assert!(st_project_files_named("Bash", &url_only, None, &root).is_empty());
+        let echoed = serde_json::json!({ "command": "echo README.md" });
+        assert!(st_project_files_named("Bash", &echoed, None, &root).is_empty());
+        for cmd in [
+            "cat README.md",
+            "wc -l README.md",
+            "python3 s.py",
+            "cp README.md s.py",
+        ] {
+            let input = serde_json::json!({ "command": cmd });
+            assert!(
+                !st_project_files_named("Bash", &input, None, &root).is_empty(),
+                "{cmd}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

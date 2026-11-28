@@ -16,11 +16,10 @@ are honored. The user-facing contract is identical for every agent.
 `iterate:`, but it authorizes a direct edit rather than a lifecycle
 transition; the PreToolUse hook allows the edits.
 
-**A direct commit strands a begun item.** When a direct commit changes a
-file a begun item has already changed, the item's own patch no longer
-applies to HEAD, and its row names the commit. Commit the item first, or
-re-anchor it afterwards (`POST /__worklist/reanchor {"ids": [...]}`,
-accepted once the file's uncommitted lines are all that item's).
+**A direct commit changes what an item has left.** When a direct commit
+takes some of a file a begun item has also changed, the item's whole-file
+diff against the new HEAD is simply what remains of its work. Nothing is
+re-anchored; the item commits what is left, or Drop it if nothing is.
 
 - **Claude, prose opt-out.** Claude's guard matches `_OPT_OUT_PATTERNS`
   against `transcript_path` on every `PreToolUse` and allows inline.
@@ -118,6 +117,13 @@ Authorization and execution are separate records:
   every turn's work attributed, and the gate is locked exactly while
   something is running.
 
+**One started item per file.** Start, Start & commit and a plan's
+`start` step are refused for an item whose `files` overlap (equal path,
+or a directory covering a file) those of any started item still on the
+board (`applied`, or `begunAtMs` set), and a single click starting items
+that overlap each other starts none. Nothing is written when refused.
+Commit or Drop the item in the way, or send the change to it as feedback.
+
 On the ordinary apply path, `resolve` is unnecessary because the host
 sets the claim at approval time. If the installed provider instructions
 require resolve, use that flow and capture its response. An approved
@@ -137,42 +143,62 @@ returns `POST only`, and an empty body returns
 non-empty `remaining` means the call resolved only part of a multi-id
 claim, not that it failed.
 
-## Interval staging and entangled commits
+## Declaring a wait on background work
 
-When a commit would stage a path carrying lines attributed to a begun
-item *outside the request* — decided by line-level membership (each
-changed line credited to the claim window that last wrote it), not by
-which items merely declare the path — `worklist-commit` doesn't refuse — it
-stages only the requested items' OWN hunks: their claim-interval
-patches applied to a scratch index seeded from `HEAD`, committed via
-`git commit-tree` + `update-ref`, with the worktree and the real index
-**never touched**. The neighbour's uncommitted work stays in the
-worktree (`git diff HEAD` then shows exactly it). The commit is
-hunk-exact, preserving per-item authorship in git history (trace:
-`op=entangled-interval-stage` then `op=interval-staged`).
+The claim ends with your turn. If the item's work is still running in the
+background when you end it, for example a long measurement, a build, or a
+watch whose result the item still needs, the board would otherwise show
+the item as stopped or ready to commit. The user may then commit half the
+work. Before ending the turn, declare the wait:
 
-Order-independence is decided by git, not enforced: the interval patch
-is gated with `git apply --check` against the HEAD-seeded index.
-Success means any order is fine; failure means the requested item's
-change is *defined relative to* another begun item's work not in the
-request, and the response names the item to commit first. `--3way` is
-deliberately not used (it writes conflict markers and succeeds).
+```
+{"ids":["<item id>"],"note":"what is running","untilMs":<expected end, epoch ms>}
+```
 
-The **409 refusal survives only** when an entangled item has NO claim
-interval to stage from — work predating the capture phase, or done
-with no claim live (the `no-interval` fallback). Then commit the items
-together (safe: every line is accounted for by an id in that commit) or
-separate the hunks by hand.
+POST it to `/__worklist/wait`, with the same transport as the other
+worklist routes.
 
-So the pane offers Commit on any begun item with changes of its own
-(exclusive or shared), and the strip's `unique:` figure is what a
-commit takes on a contended path.
+- **What the user sees:** the gate reads "The agent is waiting on `x`
+  (note), expected by …; Commit opens when the wait ends.", and Commit
+  holds. The line doesn't assume a running task, so the note should say
+  what the wait is for: "the compile on/off comparison", "a release build",
+  or "your normal use with compilation off". Past `untilMs` the line says it's overdue
+  and offers Drop or a message to you. The pane stops honoring a wait 30
+  minutes past `untilMs`.
+- **Name only the items the work is for.** A wait is tied to the ids you
+  list and spreads nowhere else. (Subagents, by contrast, are bound to the
+  whole claim, #478.)
+- **Clear it yourself when the work lands:** post `{"ids":[]}`. It also
+  clears when the user Starts/Resumes (`approved:`) or Drops the item,
+  when the item leaves the board, and at Bram's startup. Feedback
+  (`iterate:`) doesn't clear it: a question about a waiting item is
+  conversation, and the work is still running.
+- **Not for subagents:** Bram already sees them and keeps their items
+  locked.
 
-**The dangerous default is the opposite of the intuition:** committing
-all N entangled items **together** is safe — every changed line is
-accounted for by an id in that commit — while committing **one of N**
-is what can absorb a neighbour's work. Separation is the risky
-operation, not aggregation.
+## Commit together
+
+The gate commits whole files only. When a commit would take a file that
+another started item also changes (membership credits that item with
+lines in a requested path, whether or not it merely declares the path),
+`worklist-commit` refuses with a 409 and names it:
+
+> `<owner>` is also changing `<file>`. Commit them together, or Drop
+> `<owner>` first.
+
+Trace: `op=refuse-commit-together ids=… owners=… paths=… source=membership`.
+The refusal releases the claim and commits nothing. There are two ways out:
+
+- **Commit both together**, in one `worklist-commit` with both ids. Every
+  changed line is accounted for by an id in that commit, so nothing is
+  taken under the wrong name. The pane offers Commit on such an item only
+  with its partner ticked, and says "Commits only together with X".
+- **Drop the other item** (park its changes first if you want them back),
+  then commit this one. A dropped item no longer owns lines.
+
+Committing **one of N** is what can absorb a neighbour's work; the gate
+refuses it rather than guess. Don't split a shared file by hand to get
+around the refusal unless the user asks for separate commits.
 
 **Commit-gate requirements.** The host verifies approved auth, requires
 every requested id to be `applied` (relaxed to also accept `proposed`
@@ -183,19 +209,6 @@ apply-and-commit triggers (the one-click **Start & commit** and the plain
 **Commit** on a begun `proposed` item) are always available; the widening
 is only in when the pane *offers* the button, not in what the host
 accepts.
-
-**`split-shared-files`.** To commit entangled items one at a time:
-isolate one item's hunks on disk, call `worklist-commit` for that id,
-restore the next item's isolated hunks, and repeat. The interval-diff
-route serves each item's own patch, and `git apply --check` (forward
-and reverse) gates each step. **Build-gate every intermediate state
-before committing it**: hunk isolation can produce a tree that compiles
-in neither direction, and a non-building intermediate commit poisons
-`git bisect`. Each successful subset call retires only those ids from
-the authorization and inflight claim; the remaining ids and embedded
-bodies stay live for later commits, and the final call consumes the
-record. A same-click joint interval can't be split this way — see
-*Serializing entangled items approved together*.
 
 ## Commit timeouts: never re-POST
 
@@ -337,8 +350,8 @@ for Claude. Trace each drain by grepping `[worklist-intent]` in
 
 ## Incremental claim and authorization retirement
 
-A claim can cover more than one id — approving several unentangled
-items in one click writes one claim listing all of them. Resolving just
+A claim can cover more than one id — approving several items that share no file
+in one click writes one claim listing all of them. Resolving just
 one of those ids is normal, not refused: `mutate op:"advance"`,
 `op:"prune"`, and `worklist-commit` (which delegates a prune to the same
 path) each retire exactly the ids they resolved and rewrite the claim
@@ -353,10 +366,8 @@ sentinel", that is the one-id case.)
 An unconsumed authorization record retires by the same named subset. Until the
 last id resolves it keeps `consumedAtMs` empty, removes the completed
 ids and their embedded bodies, and traces
-`[auth-record] op=consume-shrink resolved=[...] remaining=[...]`. This
-is load-bearing for `split-shared-files`: one plural Commit approval
-can produce several sequential `worklist-commit` calls without the first
-commit consuming authority for the rest. The original `issuedAtMs` and
+`[auth-record] op=consume-shrink resolved=[...] remaining=[...]`. Named-subset
+retirement still serves sequential commits of one plural approval. The original `issuedAtMs` and
 interrupt flag remain unchanged: TTL still bounds the whole sequence,
 and an interruption blocks publication while allowing reconciliation.
 If an approved resolve has already consumed the whole record, the
@@ -388,6 +399,13 @@ Parallelize the *work*; serialize the *gates*.
   batch, not independent concurrent claimants. An approved resolve
   consumes the whole record for later resolver reads. Keep lifecycle
   calls in the orchestrator so those effects stay coordinated.
+- **Name the item id in the subagent's description or brief.** A
+  subagent starts bound to every item of the claim it was spawned
+  under; once its description (or, failing that, its brief) names some
+  of those ids, the binding narrows to them, so its row label, the
+  Commit and Drop lock, and early release follow the one item it works
+  on. Naming none, or every id, keeps the whole claim, so forgetting
+  costs over-locking, never safety.
 - Before delegating in parallel, intersect the `files` lists of the
   candidate items. **Non-empty intersection → do not parallelize those
   two**; run them in sequence.
@@ -437,6 +455,12 @@ Parallelize the *work*; serialize the *gates*.
   lines, and you can advance and commit once the subagent has returned.
   Other providers don't bind yet, so for them the old advice stands:
   commit delegated items together.
+- **Start also refuses on shared files.** The gate refuses Start and
+  Start & commit on an item whose `files` overlap those of any started
+  item still on the board. When a running subagent holds that item the
+  op is `refuse-shared-files-busy`; otherwise
+  `refuse-shared-files-started`. Start it after the busy item is
+  committed.
 - **The pane's view.** Running subagents appear as buttons; the user
   activates one to follow its transcript. The roster reads running /
   waiting / finished, and a resumed subagent reads running again
@@ -457,62 +481,9 @@ Parallelize the *work*; serialize the *gates*.
   by the guard as unreadable
   (`crossboundary-unparsed:body-file-unreadable`). Write the literal path.
 
-## Serializing entangled items approved together
+## Items that share a file
 
-One gate click can approve multiple items whose `files` intersect. The
-parallel-delegation rule forbids working those concurrently; this is
-the discipline for completing them serially.
-
-- **Complete them strictly in sequence, committing the first before
-  applying the second**, so the shared file never carries two items'
-  hunks. Each commit then stages a clean per-item diff with no hunk
-  surgery, and the second item's changes become exclusive the moment
-  the first commit lands.
-- **A same-click plural approval cannot split its shared files at the
-  gate.** One click writes ONE claim and one capture boundary, so both
-  items' edits to a shared declared path land in a JOINT interval that
-  per-item staging has nothing to stage from. A `split-shared-files`
-  commit of one such id is **refused** (409, `op=refuse-joint-interval`,
-  claim released), naming the joint ids. Commit the joint items
-  **together** (safe — every changed line is accounted for by an id in
-  that commit), or separate the hunks by hand. When per-item commits on
-  a shared file are the goal, approve the items in **separate clicks**:
-  each gets its own claim and boundary, and interval staging splits
-  them correctly.
-- **The satisfiable third out for an existing joint: the
-  park/drop/re-propose dance.** This is CONTENT surgery, not in-place
-  hand-separation — editing the worktree alone can never clear the
-  refusal, because the joint attribution is recorded, not derived from
-  the diff. In order: (1) the agent parks one item's entire diff (save
-  its patch — the interval-diff route or `git diff` scoped to its
-  regions — then reverse-apply, keeping the patch file); (2) the user
-  **Drops** that item — the step that dissolves the block, since a
-  dropped partner is no longer begun and staging then follows current
-  content; (3) commit the surviving item (whole-file, clean; cut a
-  branch first when each item drives its own PR); (4) the agent
-  restores the patch and re-proposes the dropped item — same id, same
-  draft, its history honestly reading drop → re-propose; (5) the user
-  Starts & commits it under its own fresh boundary. Every line lands
-  under its right id; the cost is one extra Drop and one extra Start.
-  The host's `op=refuse-joint-interval` message names this path; don't
-  undo a correctly parked worktree because the refusal fired before the
-  Drop.
-- **A live claim locks row selection**, and the locked selection is
-  where the Commit button lives. The claim retires on its own when your
-  turn ends, so ending the turn to hand the user a commit decision is
-  enough. Only if you hand over the decision and keep working in the
-  same turn, release it early with `POST /__worklist/end` naming the
-  still-claimed ids.
-- **Don't plan to resume the later item on the claim or the
-  authorization record.** Both are single-slot and displaceable: the
-  user's next gate click — typically the very commit being waited
-  for — writes a fresh authorization that displaces the surviving one,
-  and a later `mutate op:"advance"` is denied `id not in auth`. The
-  durable resume state is `begunAtMs` plus the on-disk diff. After the
-  first commit cleans the shared file, the later item's changes are
-  exclusive and the pane's plain **Commit** offer on a begun `proposed`
-  item is the legitimate resume channel; a fresh **Start** click is the
-  fallback when the later item's edits don't exist yet.
+One click can't start items that share a file: Start is refused while another started item declares the same file. A pair started before that rule commits together, or one of them is dropped first. When per-item commits on one file are the goal, approve the items in separate clicks, committing the first before starting the second.
 
 ## Close-on-push and partial landings
 
@@ -559,32 +530,39 @@ the discipline for completing them serially.
   carries the same bytes). `closesIssues` is the *offer* that makes the
   gate render the tick and stays set even when the user unticks, so
   narrating from it reports intent as outcome.
-- **Partial landings.** An interval-staged commit stages only the lines
-  the requested item's claim intervals attribute. Work the item owns but
-  that was edited in *unclaimed time* (no claim live, e.g. a redo after
-  the item had already advanced) has no interval and stays in the
-  worktree. The success body then carries `residualPaths: [{path,
-  owner}]` for each declared path with leftover diffs — `owner` naming
-  the begun neighbour whose staying work accounts for them (normal,
-  nothing to do) or `"unowned"` — and `retained: [ids]` for requested
-  items with unowned residue, which the host does **not** prune: the row
-  stays on the board with its changes, and the pane's Commit offer (a
-  fresh gate click) is the resume channel. Report the partial landing
-  instead of announcing completion, and don't re-POST: the approval is
-  consumed and the claim released.
+- **Partial landings.** The commit takes whole files, so the only thing it
+  can leave out is a declared path git has never tracked (see *Untracked
+  residue* below). The success body then carries `residualPaths: [{path,
+  owner: "unowned", untracked: true}]` and `retained: [ids]` for the
+  requested items, which the host does **not** prune: the row stays on
+  the board, and the pane's Commit offer (a fresh gate click) is the
+  resume channel. If `retained` is non-empty, say in one sentence which
+  item still has changes and that it stays on the board, instead of
+  announcing completion. Don't re-POST: the approval is consumed and the
+  claim released.
+- **Skipped files.** A declared path that matches nothing on disk or in
+  the index is skipped, not refused, so a commit that includes a
+  deletion still goes through. A deletion already staged is still
+  committed and isn't reported. The success body carries `skipped:
+  [paths]` for the paths the commit left out. Say in one plain sentence
+  which listed files weren't in the commit, and check whether that was
+  intended. A vanished file is the case this exists for: in bram-studio
+  (2026-11-15) a `.bram.json` that Bram had moved away was silently
+  missing from a commit the agent reported as complete.
 - **Lines taken that no item wrote.** A whole-file commit takes every
   line on its paths. When some of those lines belong to no item (chat-turn
   edits, edits between claim windows, a neighbour's lines on a file it
   doesn't declare), the success body carries `unownedTaken: [{path, added,
   removed}]`. The commit went through: this is a disclosure, not a refusal.
-  Tell the user which files carried lines no item wrote and that they
-  landed in this commit, so the history doesn't silently credit them to
-  the item.
+  Record it in the commit message (next bullet), so the history doesn't
+  silently credit those lines to the item. In chat, say at most one
+  clause ("it also included edits made outside any item in `f`"), or
+  nothing.
 - **Write the commit message from the prediction, not from memory.**
   Before posting `worklist-commit`, read the item's `willCommit` from
-  `GET /__worklist`: it follows the gate's routing (whole-file on every
-  declared path unless another begun item owns lines on one of them,
-  then the item's own hunks on all of them). `willCommitUnowned`
+  `GET /__worklist`: it is the whole-file take on every declared path.
+  If another begun item owns lines on one of them, the gate refuses the
+  commit (see *Commit together*) and the row carries `commitDependsOn`. `willCommitUnowned`
   (`[{path, added, removed}]`) lists the lines no item wrote that a
   whole-file commit would take; say so in the message. An agent that
   wrote "the new file and the top hunk only" before a whole-file commit
@@ -592,20 +570,18 @@ the discipline for completing them serially.
   case this prevents.
 - **Committing several items at once: read the selection's prediction,
   not the rows.** Each item's `willCommit` assumes it commits alone. The
-  gate routes the whole request at once, so together the items can
-  commit differently: two owners of one file, committed together, leave
-  no outside owner, and the gate takes the file whole, including lines
-  neither row counted. For a commit of more than one id, read
+  gate looks at the whole request at once: two owners of one file,
+  committed together, leave no outside owner, and the gate takes the file
+  whole, including lines neither row counted. For a commit of more than one id, read
   `GET /__worklist/will-commit?ids=<id1>,<id2>`:
   - `mode: "whole-file"`: `added` / `removed` for the files taken whole,
     plus `unowned: [{path, added, removed}]`, the lines no item wrote that
     ride along (the success body's `unownedTaken` will name the same).
-  - `mode: "interval"`: the selection's own lines, `added` / `removed`,
-    with `entangledWith` naming the outside owners whose lines stay.
-  - `dependentPaths` present: the combined patch doesn't apply alone, and
-    the gate will refuse; `entangledWith` names whose work it depends on.
-  - `ready: false` or `stale: true`: membership isn't current yet; read
-    again in a moment.
+  - `entangledWith` present, with `ready: false`: another started item
+    outside the selection also changes these files, and the gate will
+    refuse; `entangledWith` names it. Tick it too, or Drop it.
+  - `ready: false` with no `entangledWith`, or `stale: true`: membership
+    isn't current yet; read again in a moment.
 
   Write the message from that answer. Summing the rows' `willCommit` is
   the mistake this prevents (Codex's review of issue-425-retire-replay:
@@ -621,14 +597,13 @@ the discipline for completing them serially.
   the commit (it is still untracked). It always comes with
   `"owner":"unowned"` and the item in `retained`. Tell the user which
   files were left out and that the row is still on the board. This check
-  runs after every commit, not only interval-staged ones. **Here the
-  Commit offer is not yet a working resume channel:** while another begun
-  item is still credited with lines in one of the item's files, a second
-  Commit is refused ("entirely shared with another begun item and it has
-  no claim interval to stage from"), and that reason is misleading. Say
-  so rather than sending the user to click Commit, and ask how they want
-  the left-out files landed (a direct commit of exactly those files, at
-  the user's direction, is what has worked). Tracked on judell/bram#419.
+  runs after every commit. **Here the Commit offer is not yet a working
+  resume channel:** while another begun item is still credited with lines
+  in one of the item's files, a second Commit is refused (see *Commit
+  together*). Say so rather than sending the user to click Commit, and ask
+  how they want the left-out files landed (a direct commit of exactly those
+  files, at the user's direction, is what has worked). Tracked on
+  judell/bram#419.
 - **`[bram: …]` notes** are host-written, e.g. `[bram: the queued close
   of #21 (commit 94f7666) was withdrawn … it will NOT fire on Push, and
   #21 stays open]`. They ride only plain message turns, never
@@ -674,11 +649,23 @@ routes.
 - **The host checks it and refuses, naming the id,** if an id isn't on the
   board, a commit id hasn't started (nothing to commit), or an id is named
   in more than one step.
+- **The host checks that you posted one.** When a turn answering "What's my
+  next move? (a, b, ...)" for two or more items ends with no plan posted
+  for those items, the host sends one follow-up turn asking for a plan, or
+  one line on why none applies. It is sent once per question.
 - **The pane shows it above the gate row** as "Recommended: Drop a, b ·
   Commit c", with **Do recommended** and a dismiss ×. It's shown only while
+  two or more items are ticked, every item the plan names is among them, and
   the board is unchanged since you posted it: any board change (a prune, an
   advance, a reorder) makes it stale, and it disappears. Post again if it
   still applies.
+- **Post a plan only for the selection the user asked about** (the ids in a
+  "What's my next move? (...)" turn). For a single item, or an item the user
+  hasn't ticked, post no plan; name the button in chat ("tick `x` and click
+  **Start**"). A plan the pane hides leaves "Do recommended" pointing at
+  nothing: in `~/xmlui` on 2026-11-15, an agent posted a one-step plan for a
+  freshly added, unticked item and told the user to click **Do recommended**,
+  which never appeared.
 - **The plan grants nothing.** **Do recommended** runs the gate buttons' own
   paths for exactly those ids. Drops happen at once, host-direct, like a
   feedback-less **Drop**. Commits arrive as an ordinary `approved:` commit
@@ -687,6 +674,24 @@ routes.
   reasoning. Don't post a plan the user hasn't seen described.
 - An empty `steps` list clears the plan. Push, PRs and other non-board steps
   don't belong in it.
+
+**When the next move names an item blocked by edits made outside any item**
+(the Commit tooltip reads "Edits made outside any item in `f` are in the way",
+#478), recommend in this order, in plain words:
+
+1. If the begun item sharing the file already has its work committed (its
+   commits show in `git log`, or its row reads "Looks already committed"),
+   recommend **Drop** on that item first. The lines it is credited with may
+   really be this item's work (#495). Then this item's Commit takes its
+   files whole.
+2. If another begun item shares any file with this item, commit that item
+   first, then this one. The commit then takes this item's files whole,
+   including those outside edits, disclosed in the "Also includes other
+   edits" ⓘ.
+3. Otherwise, offer to put the outside edits under this item or a new one, or to
+   revert or stash them.
+
+Don't say "unowned" or "entangled" to the user.
 
 **Recommending Start.** A `{"verb": "start", "ids": [...]}` step starts
 items that haven't begun, so "Commit `a`, then Start `b`" is one click:
@@ -705,11 +710,22 @@ items that haven't begun, so "Commit `a`, then Start `b`" is one click:
   commit retires only its own ids (§Incremental claim and authorization
   retirement), so the started items' approval survives it.
 - **The host refuses**, naming the id:
-  - a start on an item that has already begun;
+  - a start on an item that has already begun (post a `resume` step instead);
   - a start beside a commit of an item that isn't `applied`. That commit
     needs apply-and-commit consent, which is per approval, so the started
     item would share it. Post that commit alone, then the start.
   - a start beside a `feedback` step: each starts an agent turn.
+
+**Recommending Resume.** A `{"verb": "resume", "ids": [...]}` step resumes
+items that have begun but aren't `applied`, which is what the row's **Resume**
+button does. The line reads "Resume a, b". **Do recommended** sends them in the
+same `approved:` turn as any starts, each with `gate: "to apply"`, and you
+handle them as resumed work: make the remaining edits, then
+`mutate op:"advance"`. A resume follows a start's rules: it can sit beside
+commits of `applied` items and beside starts, but not beside a commit of
+unapplied work or a `feedback` step. The host refuses a resume on an item
+that hasn't begun (use `start`) or is `applied` (use `commit`), and a start
+on begun work (use `resume`).
 
 **The plan line shows only while two or more items are ticked.** A sequence
 only matters for a multi-item selection, so a plan posted while one item (or
@@ -718,8 +734,8 @@ item; say the one click in chat.
 
 **Explain the plan in `why`: why this order and not another.** Markdown,
 briefly. For each ordering choice, say what would go wrong the other way:
-which lines would entangle, which commit would be refused, which work would
-be wasted. **Where the order doesn't matter, say so, and say which you'll
+which commits would get mixed together, which commit would be refused, which
+work would be wasted. **Where the order doesn't matter, say so, and say which you'll
 do** ("the start can go first or last. We'll do it last."). Don't recite the steps, what each item is, or that work
 is done: the line already shows the steps, and "A comes first because A is
 done" explains nothing (Jon, 2026-11-08: "You tautologically recite the
@@ -729,14 +745,22 @@ button opens it in a modal, so the reasoning stays on the board after the
 chat scrolls away. Without it, **Why?** shows `summary`.
 
 **"What's my next move? (a, b, …)"** is what the gate bar's **What's my next
-move?** button sends, as chat, when two or more items are ticked; the
+move?** button sends, as chat, when two or more items are ticked (or one
+stuck item; see below); the
 parentheses name them. Answer with the order for those items, then post it
 as a plan with a `why`. Order by what the board shows:
 
 - commit a committable item before starting one whose `files` overlap it
-  (it would entangle);
+  (they share a file, so the second can't start until the first is committed);
 - finish begun work before starting proposed work;
 - recommend Drop for an item that turned out to need nothing.
+
+**One item ticked.** The **What's my next move?** button shows only when
+two or more items are ticked. A single item that shares a file with
+another started item reads "Commits only together with X" on its row
+(`commitDependsOn`): the move is to commit them together, or Drop the
+other. Keep engine words out of the answer: not "interval" or
+"membership". Say what the user will see change.
 
 **Look for delegation.** When two or more ticked items can be worked at once,
 say so in the answer and in the plan's `why`. Both lead with the batches as
@@ -767,7 +791,7 @@ Make this offer only when the agent answering is one whose subagents Bram
 can show and bind: Claude today. A Codex, OpenCode or Antigravity session
 answers the next move without it.
 
-A step a plan can't hold (Resume, Start & commit, Push) goes in the chat
+A step a plan can't hold (Start & commit, Push) goes in the chat
 answer as a click to make.
 
 **Recommending feedback.** When you'd tell the user to tick an item and send
@@ -807,7 +831,9 @@ started** (its work was done in a "just do it" turn) counts from when the row
 first appeared on the board instead, and only if the landing commit's message
 **names the item id**. Never-started rows such as proposals and reminders
 often list busy files, so without the id an unrelated commit could look like
-their landing. It lists any others as refused. Rows it refuses still need the user's Drop. Cleared rows are
+their landing. A merge commit counts as landing a started row when its message names
+the item id and it changed at least one of the item's files compared with
+either parent. It lists any others as refused. Rows it refuses still need the user's Drop. Cleared rows are
 recorded in history under *Items cleared*, linked to the landing commit.
 
 **When you commit an item's work yourself outside the gate** (a "just do
@@ -854,10 +880,10 @@ need an authorized continuation with a claim, normally feedback on the
 item. Apply-and-commit turns have no intermediate advance.
 
 Unowned lines can ride with a later whole-file commit, disclosed as
-`unownedTaken`; an entangled commit uses the membership partition and
-can leave residual work. Neither outcome makes unrelated chat edits
-belong to the item. Inspect what the gate will commit and report retained
-ids/residual paths; see Interval staging and entangled commits.
+`unownedTaken`; a commit never takes another started item's lines (the gate
+refuses; see Commit together). Neither outcome makes unrelated chat edits
+belong to the item. Inspect what the gate will commit, and say in plain
+words if an item stays on the board.
 
 With the user's explicit go-ahead for an outside-gate recovery commit,
 clear the landed rows using the verified cleanup path described above.
@@ -1031,6 +1057,12 @@ the session; the reminder carries it across.
 
 ## Flagging feedback that drifts from its item
 
+The record it would falsify is the item's audit trail
+(`<state>/feedback-drafts/`, then `feedback-history/`). Don't do the
+drifted work in this turn. Fire on obvious drift only, **once per
+drift**; a tangent that touches the item, or a follow-up about work
+just done, is not drift.
+
 When a turn's item feedback is plainly about something else (a
 different subsystem, bug or project), flag it, say so in one line, and
 stop. **If it's about another item on the board** (most often one a
@@ -1077,8 +1109,10 @@ usually a follow-up on work you just did for it. Answering it as chat files
 it under no item and grants no edits.
 
 1. Flag it. The `turnRef` is the outbound turn you were handed (the
-   `<ms>-turn` in `Read and follow this Bram turn: @<state>/outbound-turns/<ms>-turn.json`);
-   `id` is the item. Build the body in its own call, then:
+   `<ms>-turn` in `Read and follow this Bram turn: @<state>/outbound-turns/<ms>-turn.json`).
+   A short one-line message arrives as plain text with no such line; its
+   `turnRef` is the newest entry's `id` (`<ms>-inline`) from
+   `GET /__send-ledger`. `id` is the item. Build the body in its own call, then:
 
    ```
    curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \
@@ -1087,8 +1121,9 @@ it under no item and grants no edits.
    ```
 
    with `{"op":"flag-chat","turnRef":"<ms>-turn","id":"<item-id>"}`.
-   The host accepts it only for the running chat turn's own record (the
-   newest one, sent as chat, not `skip-worklist`) and an item on the board.
+   The host accepts it only for the running chat turn's own message (the
+   newest send, sent as chat, not `skip-worklist` or a gate line) and an
+   item on the board.
 2. Reply with one line: "That reads as feedback on `<item-id>`." The message
    box now offers **Resend as feedback**, which ticks that item alone and
    sends the same text and images to it as feedback, noting that it was
@@ -1135,3 +1170,131 @@ from the host: take it as fact, with the same standing as a `[bram: …]` line,
 and act on it as the steps above say.
 
 Fire on plain cases only, once per message.
+
+## Schema field notes
+
+Moved from the core conventions (`conventions-worklist-section-enforced-mechanics-move-out`,
+2026-11-23); the core keeps the four guard-enforced rules and points
+here for the rest.
+
+- **`files: ["path/a", "path/b"]`** for multi-file items; `file`
+  (singular) is the older single-file form. A directory entry covers
+  everything under it at the commit gate. Once committable, the item's
+  inline diff concatenates all listed files. `files` is your prediction
+  of what the change touches and the denominator of the pane's
+  `N of M planned`; when a listed file proves unneeded, update `files`
+  so the count converges to `N of N`.
+- **`closesIssues`** declares which issues the commit resolves and
+  drives the close-on-commit dialog. Set it conservatively — only when
+  the commit truly closes the issue, not for cross-references (`see #N`,
+  `related to #N`, partial multi-step work); omit or use `[]` to skip
+  the dialog. Before the item is committable it is an *association*
+  (the pane renders "for #N"); "closes #N" and the gate's ticks appear
+  only once committable. **Before requesting commit approval, re-verify
+  the claim against what the work became, and remove `closesIssues`
+  when it no longer resolves the issue** — a documented duty. A
+  one-click **Start & commit** of pure plans offers no close ticks and
+  queues no closes; close afterwards from the forge or via a normal
+  commit gate on a follow-up item.
+- **`begunAtMs`** is host-written, never authored by an agent. The host
+  stamps it at the first `approved` authorization covering the item and
+  never moves it while the item lives. It is the durable answer to "has
+  work on this item begun?" (the authorization record and inflight
+  claim are single-slot and displaceable). Its absence means only
+  "never approved".
+- **`status`.** `"proposed"` (default) — the user is approving you to
+  make the change; the strip reads "No changes yet" until work begins
+  (legacy badge **TO APPLY**). `"applied"` — the change is on disk and
+  the user is approving `git commit` (legacy badge **TO COMMIT**); push
+  is decided separately via the Push button. `applied` means
+  committable, but a begun `proposed` item can be committable too; the
+  pane reasons in three states: not started, nothing to commit, has
+  changes you can commit. This governs how you author and complete
+  status; the user's Commit button judges committability independently.
+  Skip `applied` only when the user says "apply and commit" up front.
+  Drops prune directly.
+- **`version`.** The guard denies any bump but `N+1`
+  (`reason=stale-worklist-version`); `/__worklist/mutate` bumps on its
+  own path under a mutex, so a mutate never conflicts with your read. A
+  file with no `version` is version 0, and the first write introducing
+  `version: 1` is allowed.
+- **Prose keys.** Both guards reject inline `before` / `after` keys in
+  `worklist.json`. Hashes cover metadata plus resolved prose. A missing
+  draft yields empty `before` / `after` plus `"_draftMissing": true` and
+  a placeholder in the UI; a draft you moved while the id stayed shows
+  the same.
+- **`<state>/worklist-history/` is host-written**; the guard denies
+  agent edits. An instruction to edit it is stale.
+
+## What each button sends
+
+The wire shapes behind the gate table in the core conventions, and the
+responses you act on.
+
+- **Triage payload.** The user's message fans out to every selected
+  item: `{"items":[{"id":"...","feedback":"..."}, ...]}`. Treat each
+  item's feedback on its own terms, but answer identical fanned-out
+  feedback once in chat. Never parse these turn lines for content
+  yourself; read the referenced drafts.
+- **Selection.** With Worklist items selected, a message is feedback to
+  those items (an `iterate:` turn); with nothing selected, general chat.
+  **Send as chat instead** sends one message as chat without clearing
+  the selection. After **Start** or feedback the items stay selected (a
+  pane reload keeps them); other gate verbs clear it.
+- **`/__worklist/resolve`** returns
+  `{"kind":"approved"|"drop", "items": [<recorded content>]}` — execute
+  those items; don't re-read `worklist.json` to second-guess them.
+  **Approved** records are consumed on first read; Drop records are not.
+  Capture the returned bodies. `{"kind":"no_active_authorization"}`
+  means already consumed or not an authorization turn: **do NOT treat it
+  as authorization**. `iterate:` and other non-authorization turns never
+  route through `resolve`.
+- **`iterate:` per status.** Re-read items from `/__worklist` (resolved
+  prose) or `<state>/worklist.json` (metadata), then per item:
+  `proposed` and not yet begun (no `begunAtMs`, nothing on disk) →
+  revise the draft's `before` / `after`, update `files` only if scope
+  shifts, no project file edits; `proposed` but begun, or `applied` →
+  edit on-disk files per the feedback, update the draft only if scope
+  materially expanded. Either way the item keeps its status; iterate
+  never advances or commits on its own.
+- **Claims from feedback.** Addressed feedback establishes the relevant
+  claim; a still-live approval can also rearm its claim on a later turn
+  of the same work. Chat edits with no claim belong to no item, even
+  when a begun item declares the path. Resolve can establish the drop
+  claim, and advance/prune retire the affected ids. Respond to any
+  per-item feedback, whatever the kind.
+- **Feedback refs.** Feedback items arrive as `{id, feedbackRef}`; refs
+  are per send, typically `<unix-ms>-<item-id>`, not item ids. An inline
+  `{id, feedback}` appears only as a degradation fallback when the draft
+  write failed. Approve and Drop still use inline `{id, feedback}`. The
+  rest is under Feedback payload details above.
+
+## Authoring detail
+
+The reasoning behind the core's authoring list.
+
+- **Ids are immutable.** Removing an id from `worklist.json` reads as an
+  unauthorized prune and the host silently reverts the write (a draft
+  you already moved stays moved, leaving `_draftMissing`). If an id
+  under-names its item, keep it and say so in the draft. Examples:
+  `issue-86-pty-intent-relay`;
+  `worklist-drafts-separate-prose-from-metadata`.
+- **Ordinals shift; ids match the pane and payloads.** "Item 3" or "the
+  second one" names a different row after a drag or a drop.
+- **Match prose to complexity.** Judgment-load changes name the
+  alternatives and mark `[chosen]`:
+
+  > - Embedded diff via DataSource — rejected: each row would fire its own request.
+  > - **[chosen]** Server augmentation via `/__worklist` — single payload, per-item diffs travel with each row.
+
+  Rule of thumb: could a reader six months on reconstruct the decision
+  from code + git log alone? Yes → short. No → fulsome.
+- **Markdown renders in item prose:** `- ` per bullet (not inline
+  `(a) … (b) …`), backticks, fenced blocks, blank lines between
+  paragraphs, `**strong**` sparingly.
+- **Minimize the bytes of each edit.** Prose tweaks touch only the
+  draft; prune/advance go through `/__worklist/mutate`, not rewrites.
+  `worklist.json` is one line, so `grep -n` on it returns the whole
+  file; use `Read` with `offset`/`limit` or `jq`.
+- **Don't update `after` on every iterate.** Only when scope materially
+  expands (a new file in `files`, or the intent shifts).
